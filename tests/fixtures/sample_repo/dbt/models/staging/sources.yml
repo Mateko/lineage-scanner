@@ -1,0 +1,7 @@
+version: 2
+sources:
+  - name: oms
+    schema: raw_oms
+    tables:
+      - name: orders
+      - name: fills

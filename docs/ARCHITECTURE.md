@@ -1,0 +1,137 @@
+# Architecture
+
+`lineage-scanner` is a hexagonal ("ports and adapters") application. A small, framework-free **domain**
+sits in the middle; everything that knows about a file format, a parser or an output format is an adapter
+behind a port. Dependencies point inwards only.
+
+```mermaid
+flowchart TB
+  subgraph Adapters_in["Driving adapters"]
+    CLI[cli/app.py<br/>Typer]
+    API[lineage_scanner.scan()]
+  end
+  subgraph App["Application"]
+    SC[pipeline.Scanner<br/>facade + process pool]
+    REG[extractors.registry<br/>composition root]
+  end
+  subgraph Ports["Ports"]
+    EXT[[Extractor]]
+    FE[[Frontend]]
+    EXP[[Exporter]]
+  end
+  subgraph Domain["Domain (pure)"]
+    M[models: Dataset, Job, Access, Flow, ColumnMapping]
+    N[naming: DatasetResolver]
+    RD[redaction]
+    G[LineageGraph / Builder]
+  end
+  subgraph Adapters_out["Driven adapters"]
+    X1[Code / SQL / Notebook / Config / ApiSpec / Terraform / Shell extractors]
+    X2[python-ast / tree-sitter / lexical frontends]
+    X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown]
+  end
+  CLI --> SC
+  API --> SC
+  SC --> REG --> EXT
+  X1 -.implements.-> EXT
+  X2 -.implements.-> FE
+  X3 -.implements.-> EXP
+  EXT --> Domain
+  SC --> G
+  CLI --> EXP
+```
+
+## Layers
+
+| Layer | Package | Depends on | Responsibility |
+|---|---|---|---|
+| Domain | `domain/` | stdlib, networkx | Immutable value objects, dataset naming, secret redaction, graph aggregate and traversal |
+| Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage, literal classification, data-flow |
+| Extraction | `extractors/` | analysis, domain | Map a file family to accesses/flows; registry wires shared services |
+| Application | `pipeline/` | extractors, discovery, domain | Orchestrate discovery -> parallel extraction -> graph |
+| Presentation | `exporters/`, `cli/` | domain | Render graphs, user interface |
+
+## Design patterns and principles
+
+| Pattern | Where | Why |
+|---|---|---|
+| Hexagonal architecture | whole project | Parsers and formats change; the domain does not |
+| Value objects (frozen, slotted dataclasses) | `domain/models.py` | Hashable, de-duplicable, safe to share across processes |
+| Strategy | `Frontend`, `Exporter`, `ModeStrategy`, `ValueFilter` | Interchangeable algorithms chosen at runtime |
+| Adapter | tree-sitter / lexical / `ast` frontends -> `CodeModel` | One downstream analysis for every language |
+| Chain of responsibility | `ExtractorRegistry.select` | The most specific extractor (OpenAPI before generic YAML) wins |
+| Interpreter / data-driven rules | `CallRule` + `RuleEngine` | New libraries are data, not code (Open/Closed) |
+| Facade | `Scanner`, `lineage_scanner.scan()` | One call hides discovery, pooling and graph building |
+| Builder | `LineageGraphBuilder` | Incremental merge, de-duplication, inference before freezing |
+| Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
+| Plugin (entry points) | rules, extractors, exporters | Extension without forking |
+
+SOLID in practice: every extractor/exporter has a single reason to change; adding rules or formats never
+edits the engine; extractors depend on the `ExtractionContext` abstraction; ports are narrow (`supports` /
+`extract`, `parse`, `render`).
+
+## Domain model
+
+```mermaid
+classDiagram
+  class Dataset { namespace; name; kind; id() }
+  class Job { namespace; name; language }
+  class Access { dataset; mode; job; location; detector; confidence; evidence; attributes }
+  class Flow { source; target; job; location; detector; confidence; columns }
+  class ColumnMapping { target_column; source_column; transformation }
+  Access --> Dataset
+  Access --> Job
+  Flow --> Dataset : source
+  Flow --> Dataset : target
+  Flow --> ColumnMapping
+```
+
+* `Dataset` identity is `(namespace, name)` only - the same S3 object seen by Terraform and by Python collapses
+  into one node regardless of the `kind` each detector assigned.
+* `Access.mode` is `read`, `write`, `read_write` or `reference` (declared but not exercised: configs, IaC,
+  connection objects).
+* A `Job` is a source file; functions/cells are recorded in `Access.attributes["scope"|"cell"]`.
+
+## Code analysis pipeline
+
+1. **Frontend** (`analysis/code/frontends`) produces a `CodeModel`: call sites with arguments (resolved values,
+   keywords, list values, referenced names, nested call ids), assignments, returns, function definitions and
+   string literals, all stamped with an evaluation-order id.
+   * `python_ast` - import aliases, instance tracking, constant propagation, two-pass parameter constants.
+   * `treesitter` - grammar-agnostic walker: call = node with an `arguments` child; assignment = node with
+     `name|left|pattern` and `value|right`; composite literals (`pkg.Type{Field: v}`) are calls.
+   * `lexical` - regex lexer with per-language `SyntaxProfile` (comments, strings, interpolation), call frames,
+     fluent chains, generic calls, constants, wrappers (`Paths.get`, `URI.create`, `Arrays.asList`), Go struct
+     literals and assignments inside callbacks.
+2. **RuleEngine** indexes rules by the last callee segment, evaluates the highest-priority tier that yields a
+   target, resolves templates (`"s3://{Bucket}/{Key|1}"`) and the access mode.
+3. **SQL** found in arguments goes through `SqlLineageMapper` -> `SqlAnalyzer` (sqlglot): statement splitting
+   with line numbers, dialect fallbacks, shape per statement type, column lineage via `sqlglot.lineage`, regex
+   fallback.
+4. **LiteralClassifier** reports unconsumed literals that are URIs, connection strings, SQL or data paths.
+5. **DataflowAnalyzer** propagates taint (sets of datasets and symbolic parameters) through events; function
+   summaries (`returns`, `writes depending on params`) are iterated to a fixpoint, giving inter-procedural
+   flows within a module. Calls that both read and write (`upload_file`, `aws s3 cp`) produce direct flows.
+6. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
+   low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
+
+## Concurrency
+
+`Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
+builds its registry once (pool initializer). Results are plain picklable value objects; `Attributes` is a
+custom immutable mapping precisely because `MappingProxyType` cannot be pickled.
+
+## Error handling
+
+A single bad file never aborts a scan: `extract_file` converts exceptions into `Diagnostic` objects;
+frontends raise `FrontendError` so the factory can fall back (python-ast -> lexical, tree-sitter -> lexical);
+SQL parse failures fall back to regex extraction and are reported as info diagnostics.
+
+## Security
+
+* Credentials are never part of a dataset identity (userinfo, query strings and fragments are dropped) and every
+  evidence snippet passes through `domain.redaction.redact`.
+* The HTML report escapes `</script>` sequences in embedded JSON and renders all user data through
+  `textContent`.
+* XML is parsed with the stdlib parser, which does not resolve external entities.
+* The only network access is the opt-in `emit` command.

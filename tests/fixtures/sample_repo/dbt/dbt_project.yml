@@ -1,0 +1,4 @@
+name: quant_marts
+version: "1.0.0"
+profile: quant
+model-paths: ["models"]

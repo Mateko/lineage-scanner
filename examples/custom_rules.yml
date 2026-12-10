@@ -1,0 +1,27 @@
+# In-house libraries the scanner does not know yet.
+rules:
+  - id: acme.feeds.prices
+    patterns: ["acme.feeds.load_prices", "*.load_prices"]
+    kind: market_data
+    mode: read
+    target: "{symbol|0}"
+    namespace: acme-feed
+    description: Internal market data gateway
+
+  - id: acme.lake.write
+    patterns: ["acme.lake.write_table", "*.write_to_lake"]
+    kind: object_store
+    mode: write
+    target: "s3://acme-lake/{table|0}"
+
+  - id: acme.risk.query
+    patterns: ["acme.risk.run_query"]
+    kind: table
+    mode: sql
+    target: "{sql|0}"
+    filter: sql_or_table
+
+assignment_rules:
+  - id: acme.table_constants
+    targets: ["*_TABLE"]
+    kind: table

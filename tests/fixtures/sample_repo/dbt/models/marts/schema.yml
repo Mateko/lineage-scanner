@@ -1,0 +1,6 @@
+version: 2
+models:
+  - name: fct_positions
+    columns:
+      - name: account
+      - name: position

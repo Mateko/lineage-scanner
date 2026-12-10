@@ -1,0 +1,147 @@
+"""Translate :class:`SqlAnalysis` results into domain accesses and flows."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from lineage_scanner.analysis.sql.analyzer import SqlAnalysis, SqlAnalyzer, SqlStatementLineage
+from lineage_scanner.domain.models import (
+    Access,
+    AccessMode,
+    ColumnMapping,
+    Confidence,
+    Dataset,
+    DatasetKind,
+    Diagnostic,
+    Flow,
+    Job,
+    Severity,
+    SourceLocation,
+    freeze_attributes,
+)
+from lineage_scanner.domain.naming import DatasetResolver
+from lineage_scanner.domain.redaction import evidence
+
+
+@dataclass(slots=True)
+class SqlFindings:
+    accesses: list[Access] = field(default_factory=list)
+    flows: list[Flow] = field(default_factory=list)
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+    def extend(self, other: SqlFindings) -> None:
+        self.accesses.extend(other.accesses)
+        self.flows.extend(other.flows)
+        self.diagnostics.extend(other.diagnostics)
+
+
+@dataclass(frozen=True, slots=True)
+class SqlContext:
+    """Where a piece of SQL was found."""
+
+    job: Job
+    path: str
+    line: int = 1
+    detector: str = "sql"
+    confidence: float = Confidence.HIGH
+    system: str | None = None
+    attributes: Mapping[str, str] = field(default_factory=dict)
+    relative_lines: bool = True
+
+
+class SqlLineageMapper:
+    """Shared by every extractor that meets SQL (files, code, notebooks, shell, configs)."""
+
+    def __init__(self, analyzer: SqlAnalyzer, resolver: DatasetResolver) -> None:
+        self._analyzer = analyzer
+        self._resolver = resolver
+
+    @property
+    def analyzer(self) -> SqlAnalyzer:
+        return self._analyzer
+
+    def map_sql(self, sql: str, context: SqlContext) -> SqlFindings:
+        return self.map_analysis(self._analyzer.analyze(sql), context)
+
+    def map_analysis(self, analysis: SqlAnalysis, context: SqlContext) -> SqlFindings:
+        findings = SqlFindings()
+        for statement in analysis.statements:
+            findings.extend(self._map_statement(statement, context))
+        for error in analysis.errors:
+            findings.diagnostics.append(
+                Diagnostic(SourceLocation(context.path, context.line), error, Severity.INFO, "sql")
+            )
+        return findings
+
+    def _map_statement(self, statement: SqlStatementLineage, context: SqlContext) -> SqlFindings:
+        findings = SqlFindings()
+        line = context.line + statement.line - 1 if context.relative_lines else context.line
+        location = SourceLocation(context.path, line)
+        confidence = context.confidence if statement.parsed else min(context.confidence, Confidence.MEDIUM)
+        attributes = freeze_attributes({**context.attributes, "statement": statement.statement_type})
+        snippet = evidence(statement.text)
+
+        def access(dataset: Dataset, mode: AccessMode) -> Access:
+            return Access(
+                dataset=dataset,
+                mode=mode,
+                job=context.job,
+                location=location,
+                detector=context.detector,
+                confidence=confidence,
+                evidence=snippet,
+                attributes=attributes,
+            )
+
+        sources = self._tables(statement.sources, context.system)
+        sources += self._locations(statement.external_sources)
+        targets = self._tables(statement.targets, context.system)
+        targets += self._locations(statement.external_targets)
+        target_mode = AccessMode.WRITE if statement.writes_data else AccessMode.REFERENCE
+        findings.accesses.extend(access(d, AccessMode.READ) for d in sources)
+        findings.accesses.extend(access(d, target_mode) for d in targets)
+        if target_mode is AccessMode.WRITE:
+            columns = self._columns_by_source(statement, context.system)
+            for target in targets:
+                for source in sources:
+                    findings.flows.append(
+                        Flow(
+                            source=source,
+                            target=target,
+                            job=context.job,
+                            location=location,
+                            detector=context.detector,
+                            confidence=confidence,
+                            columns=columns.get(source.id, ()) if target == targets[0] else (),
+                        )
+                    )
+        return findings
+
+    def _tables(self, names: tuple[str, ...], system: str | None) -> list[Dataset]:
+        datasets = (self._resolver.table(name, system) for name in names)
+        return list(dict.fromkeys(d for d in datasets if d is not None))
+
+    def _locations(self, locations: tuple[str, ...]) -> list[Dataset]:
+        datasets: list[Dataset] = []
+        for location in locations:
+            if location.startswith("@"):
+                datasets.append(Dataset("stage", location.lstrip("@"), DatasetKind.OBJECT_STORE))
+                continue
+            dataset = self._resolver.resolve(location, DatasetKind.FILE)
+            if dataset is not None:
+                datasets.append(dataset)
+        return list(dict.fromkeys(datasets))
+
+    def _columns_by_source(
+        self, statement: SqlStatementLineage, system: str | None
+    ) -> dict[str, tuple[ColumnMapping, ...]]:
+        grouped: dict[str, list[ColumnMapping]] = {}
+        for column in statement.columns:
+            dataset = self._resolver.table(column.source_table, system)
+            if dataset is None:
+                continue
+            grouped.setdefault(dataset.id, []).append(
+                ColumnMapping(column.target_column, column.source_column, column.transformation)
+            )
+        return {key: tuple(dict.fromkeys(value)) for key, value in grouped.items()}

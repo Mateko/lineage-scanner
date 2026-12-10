@@ -1,0 +1,144 @@
+"""End-to-end: scan the polyglot sample repository and check the lineage that matters."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from lineage_scanner import scan
+from lineage_scanner.cli.app import app
+from lineage_scanner.config import ScanConfig
+from lineage_scanner.pipeline.scanner import Scanner, ScanResult
+
+SECRETS = ("SuperSecret123", "TopSecretPwd", "password=pw&", "password=secret")
+
+
+@pytest.fixture(scope="module")
+def result(sample_repo: Path) -> ScanResult:
+    return Scanner(ScanConfig(load_plugins=False, workers=1)).scan(sample_repo)
+
+
+def _edges(result: ScanResult) -> set[tuple[str, str]]:
+    return {(f.source.id, f.target.id) for f in result.graph.flows}
+
+
+def test_every_file_is_handled(result: ScanResult) -> None:
+    assert result.graph.files_scanned == len(result.files) == 20
+    assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    [
+        "https://api.pricevendor.com/v2/eod/{day}",  # python requests
+        "yfinance://SPY",  # market data vendor
+        "warehouse://ref.instruments",  # pandas.read_sql
+        "s3://quant-lake/trades",  # spark (python)
+        "warehouse://mart.daily_pnl",  # sql file
+        "warehouse://stg_fills",  # dbt
+        "kafka://exec.reports.v1",  # java kafka + yaml config
+        "postgres://oms-db.prod:5432/oms",  # jdbc url
+        "https://md.exchange-feed.io/v1/quotes/{symbol}",  # typescript axios
+        "warehouse://pos.positions",  # go database/sql
+        "s3://quant-lake/prices/latest.parquet",  # go aws sdk struct literal
+        "s3://quant-lake/risk/exposure_usd",  # scala spark
+        "file://data/factors/fama_french.csv",  # R
+        "postgres://warehouse.internal:5439/analytics",  # .env
+        "https://positions.quant.internal/api/positions/{account}",  # openapi
+        "postgres://research",  # terraform
+        "file://data/raw/eod_latest.csv",  # shell
+        "redis://cache",  # docker compose
+        "warehouse://research.signals",  # notebook %%sql
+    ],
+)
+def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> None:
+    assert dataset in result.graph.datasets
+
+
+@pytest.mark.parametrize(
+    "edge",
+    [
+        ("warehouse://raw.trades", "warehouse://mart.daily_pnl"),
+        ("warehouse://oms.fills", "warehouse://stg_fills"),
+        ("warehouse://stg_fills", "warehouse://fct_positions"),
+        ("s3://quant-lake/trades", "warehouse://risk.exposures"),
+        ("warehouse://exposures_v", "warehouse://risk.var_inputs"),
+        ("warehouse://oms.exec_reports", "warehouse://oms.fills"),
+        ("warehouse://ref.instruments", "file://data/curated/prices/{day}.parquet"),
+        ("file://data/curated/prices/{day}.parquet", "s3://quant-lake/prices/{day}.parquet"),
+        ("s3://vendor-drop/eod/latest.csv", "file://data/raw/eod_latest.csv"),
+        ("s3://quant-lake/signals/momentum.parquet", "file://output/signals_review.csv"),
+        ("warehouse://ticks.quotes_stage", "warehouse://ticks.quotes"),
+    ],
+)
+def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
+    assert edge in _edges(result)
+
+
+def test_cross_language_impact_analysis(result: ScanResult) -> None:
+    downstream = {d.id for d in result.graph.downstream("warehouse://raw.eod_prices")}
+    assert {"warehouse://staging.prices", "warehouse://mart.daily_prices", "warehouse://risk.exposures"} <= downstream
+    upstream = {d.id for d in result.graph.upstream("warehouse://fct_positions")}
+    assert {"warehouse://stg_fills", "warehouse://oms.fills", "warehouse://oms.exec_reports"} <= upstream
+
+
+def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:
+    (flow,) = result.graph.flows_between("warehouse://raw.trades", "warehouse://mart.daily_pnl")
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} >= {
+        ("pnl", "qty", "AGGREGATION"),
+        ("trade_date", "trade_date", "IDENTITY"),
+    }
+
+
+def test_no_secret_leaks_in_any_format(sample_repo: Path, tmp_path: Path) -> None:
+    runner = CliRunner()
+    outcome = runner.invoke(
+        app,
+        [
+            "scan", str(sample_repo), "-o", str(tmp_path), "-q", "--workers", "1",
+            *[arg for name in ("json", "html", "csv", "markdown", "openlineage", "mermaid", "dot") for arg in ("-f", name)],
+        ],
+    )  # fmt: skip
+    assert outcome.exit_code == 0, outcome.output
+    for path in tmp_path.iterdir():
+        content = path.read_text(encoding="utf-8")
+        for secret in SECRETS:
+            assert secret not in content, f"{secret} leaked into {path.name}"
+        assert not re.search(r"://[^/\s:@]+:[^/\s@*]+@", content), f"credentials in URI inside {path.name}"
+
+
+def test_parallel_and_sequential_scans_agree(
+    sample_repo: Path, result: ScanResult, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("lineage_scanner.pipeline.scanner._PARALLEL_THRESHOLD", 1)
+    parallel = scan(sample_repo, config=ScanConfig(load_plugins=False, workers=2))
+    assert set(parallel.graph.datasets) == set(result.graph.datasets)
+    assert _edges(parallel) == _edges(result)
+
+
+def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
+    runner = CliRunner()
+    scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
+    assert scanned.exit_code == 0, scanned.output
+    report = tmp_path / "lineage.json"
+    assert json.loads(report.read_text())["stats"]["files"] == 20
+
+    impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
+    assert impact.exit_code == 0 and "mart.daily_prices" in impact.output
+    upstream = runner.invoke(app, ["impact", str(report), "fct_positions", "--upstream"])
+    assert "oms.fills" in upstream.output
+    ambiguous = runner.invoke(app, ["impact", str(report), "quant-lake"])
+    assert ambiguous.exit_code == 1
+
+    inventory = runner.invoke(app, ["inventory", str(sample_repo), "--json", "--kind", "market_data"])
+    assert inventory.exit_code == 0
+    assert {row["id"] for row in json.loads(inventory.output)} >= {"yfinance://SPY", "quantmod://AAPL"}
+
+    for command in (["rules", "--search", "yfinance"], ["languages"], ["formats"], ["--version"]):
+        outcome = runner.invoke(app, command)
+        assert outcome.exit_code == 0, (command, outcome.output)
+    assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2

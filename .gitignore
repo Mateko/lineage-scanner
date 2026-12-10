@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Scanner output
+lineage-report/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local secrets (fixtures under tests/ are intentional, fake credentials)
+.env
+!tests/fixtures/**/.env
+.claude/settings.local.json

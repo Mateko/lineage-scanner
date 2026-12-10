@@ -1,0 +1,43 @@
+"""lineage-scanner: static data-source discovery and data lineage for polyglot codebases.
+
+Quick start::
+
+    from lineage_scanner import scan
+
+    result = scan("path/to/repo", sql_dialect="snowflake")
+    graph = result.graph
+    for dataset in graph.downstream("warehouse://raw.trades"):
+        print(dataset.id)
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+__version__ = "0.1.0"
+
+if TYPE_CHECKING:
+    from lineage_scanner.config import ScanConfig
+    from lineage_scanner.pipeline.scanner import Scanner, ScanResult
+
+
+def scan(path: Any, config: ScanConfig | None = None, **overrides: Any) -> ScanResult:
+    """Scan ``path`` and return a :class:`~lineage_scanner.pipeline.scanner.ScanResult`."""
+    from lineage_scanner.pipeline.scanner import scan as _scan  # noqa: PLC0415 - keep import light
+
+    return _scan(path, config, **overrides)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "Scanner":
+        from lineage_scanner.pipeline.scanner import Scanner  # noqa: PLC0415
+
+        return Scanner
+    if name == "ScanConfig":
+        from lineage_scanner.config import ScanConfig  # noqa: PLC0415
+
+        return ScanConfig
+    raise AttributeError(name)
+
+
+__all__ = ["ScanConfig", "ScanResult", "Scanner", "__version__", "scan"]

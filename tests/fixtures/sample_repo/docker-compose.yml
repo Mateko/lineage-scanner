@@ -1,0 +1,9 @@
+services:
+  warehouse:
+    image: postgres:16
+  cache:
+    image: redis:7
+  broker:
+    image: confluentinc/cp-kafka:7.6.0
+  app:
+    image: quant/app:latest

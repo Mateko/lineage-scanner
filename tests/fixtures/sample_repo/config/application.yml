@@ -1,0 +1,14 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://oms-db.prod:5432/oms
+    username: svc
+    password: ${OMS_DB_PASSWORD}
+kafka:
+  bootstrap-servers: kafka-1:9092
+  input_topic: exec.reports.v1
+  output_topic: orders.accepted.v1
+storage:
+  s3_bucket: quant-lake
+  archive_path: s3://quant-archive/oms/
+reports:
+  target_table: mart.oms_daily

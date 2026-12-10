@@ -1,0 +1,13 @@
+openapi: 3.0.3
+info:
+  title: Positions API
+  version: "1.0"
+servers:
+  - url: https://positions.quant.internal/api
+paths:
+  /positions/{account}:
+    get:
+      operationId: getPositions
+  /orders:
+    post:
+      operationId: createOrder

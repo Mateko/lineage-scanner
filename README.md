@@ -1,0 +1,289 @@
+# lineage-scanner
+
+**Static data-source discovery and column-level data lineage for polyglot codebases.**
+
+`lineage-scanner` reads a repository - Python, SQL/dbt, notebooks, JVM, JS/TS, Go, .NET, Rust, Ruby, PHP, R,
+Julia, MATLAB, shell, YAML/JSON/TOML/XML configs, OpenAPI/AsyncAPI specs and Terraform - and answers two
+questions without running anything:
+
+1. **Where does data come from and go to?** An inventory of every database, table, file, bucket, API, topic,
+   queue and market-data feed the code touches, with exact file:line evidence.
+2. **How does it flow?** A lineage graph (`dataset -> dataset`) with column-level mappings for SQL, cross-language
+   joins on shared datasets, impact analysis and OpenLineage export.
+
+```text
+$ lineage-scan scan ./platform -f html -f openlineage
+ lineage-scanner - platform (0.1s)
+ Files scanned             20
+ Data sources (datasets)   68
+ Lineage flows             37
+ Column mappings           21
+```
+
+Built with quant / trading platforms in mind: Bloomberg, Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link,
+Polygon, Databento, CCXT, Alpaca, IBKR, QuantConnect, WRDS, kdb+, ArcticDB are first-class sources, and order
+routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
+
+---
+
+## Contents
+
+- [Highlights](#highlights)
+- [Install](#install)
+- [Usage](#usage)
+- [What is detected](#what-is-detected)
+- [How it works](#how-it-works)
+- [Outputs](#outputs)
+- [Configuration](#configuration)
+- [Extending](#extending)
+- [Limitations](#limitations)
+- [Development](#development)
+
+## Highlights
+
+- **Every language, one model.** Python is parsed with `ast`; other languages with tree-sitter (optional) or a
+  dependency-free universal lexer. Both produce the same intermediate `CodeModel`, so ~300 declarative rules
+  work everywhere.
+- **Real SQL lineage.** [sqlglot](https://github.com/tobymao/sqlglot) parses 20+ dialects: sources, targets, CTEs,
+  `MERGE`, `COPY`, `read_parquet()`, views, `SELECT INTO`, and column lineage classified as `IDENTITY`,
+  `TRANSFORMATION` or `AGGREGATION`. dbt `ref()`/`source()`/`config()` and Jinja are understood.
+- **Data-flow, not just grep.** Constant propagation (f-strings, `os.path.join`, `Path /`, `.format`,
+  `os.getenv` defaults, concatenated Java strings), instance tracking (`s3 = boto3.client("s3")`), and taint
+  analysis with inter-procedural function summaries connect `read -> transform -> write` across helper functions.
+- **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
+  keep only host/database, evidence snippets are redacted.
+- **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
+  Marquez, DataHub, OpenMetadata, Atlan or Dataplex), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
+- **Fast.** Parallel extraction across processes; ~900 files/2s on a laptop.
+- **Extensible.** Add a library with a few lines of YAML; ship extractors, rules or exporters as entry-point
+  plugins.
+
+## Install
+
+Requires Python 3.12+.
+
+```bash
+uv tool install "git+https://github.com/Mateko/lineage-scanner.git"              # CLI only
+uv tool install "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+# or, inside a project
+uv add "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+```
+
+The `treesitter` extra adds exact parsers for Java, Kotlin, Scala, JS/TS, Go, C#, Rust, Ruby and PHP. Without it
+the universal lexer is used - it is less precise but covers every language.
+
+## Usage
+
+```bash
+# Scan and write reports (default: lineage.json + lineage.html) into ./lineage-report
+lineage-scan scan path/to/repo
+
+# Pick formats, SQL dialect and confidence threshold
+lineage-scan scan . -f html -f openlineage -f mermaid --dialect snowflake --min-confidence 0.6 -o out/
+
+# Quick inventory in the terminal (or --json for scripting)
+lineage-scan inventory . --kind market_data
+
+# Impact analysis on a saved report: what breaks if raw.trades changes?
+lineage-scan impact lineage-report/lineage.json raw.trades
+lineage-scan impact lineage-report/lineage.json fct_positions --upstream
+
+# Push OpenLineage events to Marquez / DataHub / OpenMetadata
+lineage-scan emit lineage-report/lineage.json --url http://localhost:5000
+
+# Introspection
+lineage-scan rules --search kafka
+lineage-scan languages
+lineage-scan formats
+```
+
+### Python API
+
+```python
+from lineage_scanner import scan
+
+result = scan("path/to/repo", sql_dialect="bigquery")
+graph = result.graph
+
+for dataset in graph.downstream("warehouse://raw.trades"):
+    print(dataset.id, dataset.kind)
+
+for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.daily_pnl"):
+    for column in flow.columns:
+        print(column.target_column, "<-", column.source_column, column.transformation)
+```
+
+## What is detected
+
+| Area | Examples |
+|---|---|
+| SQL & dbt | `.sql/.hql/...` files, dbt models (`ref`, `source`, `config`), embedded SQL in any language, Jupyter `%%sql` |
+| Dataframes | pandas, polars, pyarrow, dask, modin, cudf, duckdb, numpy, xarray, h5py/netCDF, geopandas |
+| Spark | DataFrameReader/Writer in Python/Scala/Java (`read.format().load`, `saveAsTable`, `insertInto`, JDBC, Delta, temp views, `spark.sql`) |
+| Databases | SQLAlchemy, DB-API drivers, JDBC, Spring/JPA (`@Table`, `@Query`), Hibernate, MyBatis XML, EF Core, Dapper, ADO.NET, Go `database/sql`/pgx/gorm, sqlx/diesel, ActiveRecord, PDO/mysqli, DBI (R), LibPQ (Julia), MongoDB, Redis, Elasticsearch, Cassandra, Neo4j, InfluxDB, kdb+, ArcticDB |
+| Cloud storage | S3 (boto3, AWS SDK v3 / Go), GCS, Azure Blob, fsspec/s3fs/smart_open, `s3://`/`gs://`/`abfss://` literals, BigQuery load jobs |
+| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI specs; exposed endpoints (FastAPI/Flask/Express/Spring) are marked `role=provides` |
+| Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI specs |
+| Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
+| Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
+| Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
+| Infrastructure | Terraform: S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent |
+| Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
+
+Anything else is still caught by low-priority heuristics: any call receiving SQL text, an absolute URL or a
+data-file path / object-store URI, plus free-standing literals (connection strings, URIs, SQL, data paths).
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Discovery
+    A[FileDiscovery<br/>.gitignore aware] --> B[Language detection]
+  end
+  subgraph Extraction["Extraction (parallel, per file)"]
+    B --> R{ExtractorRegistry<br/>chain of responsibility}
+    R --> C[CodeExtractor]
+    R --> S[SqlFileExtractor<br/>dbt]
+    R --> N[NotebookExtractor]
+    R --> K[ConfigFileExtractor]
+    R --> O[ApiSpecExtractor]
+    R --> T[TerraformExtractor]
+    R --> H[ShellExtractor]
+    C --> F["Frontends<br/>python-ast | tree-sitter | lexical"]
+    F --> M[(CodeModel)]
+    M --> E[RuleEngine<br/>~300 declarative rules]
+    M --> L[LiteralClassifier]
+    M --> D[DataflowAnalyzer<br/>taint + summaries]
+    E --> Q[SqlAnalyzer<br/>sqlglot]
+    S --> Q
+  end
+  subgraph Domain
+    E & L & D & Q & K & O & T & H --> G[LineageGraphBuilder]
+    G --> LG[(LineageGraph)]
+  end
+  LG --> X[Exporters<br/>JSON - OpenLineage - HTML - Mermaid - DOT - CSV - MD]
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
+[docs/RESEARCH.md](docs/RESEARCH.md) for the research and design decisions behind it.
+
+### Confidence
+
+Every access and flow carries a confidence score so consumers can choose precision vs. recall:
+
+| Score | Meaning |
+|---|---|
+| 0.9 | Specific rule with a statically resolved identifier, parsed SQL, IaC declaration |
+| 0.6 | Templated identifier (`f"s3://lake/{day}.parquet"`), regex-fallback SQL, generic heuristics, config literals |
+| 0.35 | Free-standing data paths, co-occurrence inference (a write whose inputs could not be traced), dynamic sources (`pd.read_csv(path)` where `path` is only known at runtime) |
+
+## Outputs
+
+| Format | File | Use |
+|---|---|---|
+| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets |
+| `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
+| `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
+| `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
+| `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools |
+| `markdown` | `lineage.md` | Summary for pull-request comments |
+
+Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.daily_pnl`,
+`postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
+`kafka://exec.reports.v1`, `bloomberg://SPX Index`, `dynamic://etl.py:42:path`.
+
+An example generated from the bundled sample repository is in [docs/example-lineage.md](docs/example-lineage.md).
+
+## Configuration
+
+CLI flags override the config file, which is `--config PATH` or the first of `.lineage-scanner.yml`,
+`.lineage-scanner.yaml`, `.lineage-scanner.toml` or `[tool.lineage-scanner]` in `pyproject.toml`:
+
+```yaml
+# .lineage-scanner.yml
+project: trading-platform          # job namespace (default: folder name)
+sql_dialect: snowflake             # tried first, other dialects are fallbacks
+sql_namespace: snowflake://acme    # namespace for tables whose system is unknown
+exclude: ["tests/**", "**/fixtures/**"]
+parser_backend: auto               # auto | lexical | treesitter
+min_confidence: 0.0
+include_dynamic: true              # report runtime-only sources as dynamic://...
+include_literals: true             # classify free-standing string literals
+infer_cooccurrence: true           # low-confidence flows for unexplained writes
+workers: 8
+rule_files: [lineage-rules.yml]
+disabled_rules: ["generic.*"]      # glob over rule ids, see `lineage-scan rules`
+```
+
+A complete example lives in [examples/.lineage-scanner.yml](examples/.lineage-scanner.yml).
+
+## Extending
+
+**Add a library with YAML** - no code required ([docs/RULES.md](docs/RULES.md) documents the full syntax):
+
+```yaml
+# lineage-rules.yml
+rules:
+  - id: acme.feeds.prices
+    patterns: ["acme.feeds.load_prices", "*.load_prices"]
+    kind: market_data
+    mode: read
+    target: "{symbol|0}"          # keyword `symbol` or first positional argument
+    namespace: acme-feed
+  - id: acme.lake.write
+    patterns: ["*.write_to_lake"]
+    kind: object_store
+    mode: write
+    target: "s3://acme-lake/{table|0}"
+```
+
+**Plugins** - publish a package with any of these entry points:
+
+```toml
+[project.entry-points."lineage_scanner.rules"]
+acme = "acme_lineage:rules"            # callable returning CallRule / AssignmentRule objects
+[project.entry-points."lineage_scanner.extractors"]
+cobol = "acme_lineage:CobolExtractor"  # Extractor subclass (takes ExtractionContext)
+[project.entry-points."lineage_scanner.exporters"]
+collibra = "acme_lineage:CollibraExporter"
+```
+
+## Limitations
+
+Static analysis cannot see everything; the scanner is explicit about what it guesses.
+
+- Values only known at runtime (config services, CLI args, user input) appear as `dynamic://` datasets or
+  `{placeholder}` templates rather than concrete names.
+- Data-flow is intra-file: functions are linked through summaries inside a module; across modules, datasets are
+  joined by identity (the same table/path/topic), not by call graphs.
+- Branches are not modelled (straight-line, last-assignment-wins semantics).
+- `SELECT *` column lineage requires schema information, which is not inferred.
+- Stored procedures with procedural control flow fall back to regex extraction.
+
+## Development
+
+```bash
+uv sync --all-extras          # runtime + tree-sitter + dev tools
+make check                    # ruff + mypy --strict + pytest with coverage
+make demo                     # scan tests/fixtures/sample_repo into ./lineage-report
+pre-commit install
+```
+
+Project layout:
+
+```text
+src/lineage_scanner/
+  domain/       immutable model, naming (OpenLineage style), redaction, LineageGraph
+  discovery/    file walking (.gitignore), language detection
+  analysis/
+    sql/        sqlglot analyzer, templating (dbt/Jinja/params), SQL -> domain mapper
+    code/       CodeModel, frontends (python-ast, tree-sitter, lexical), rules, literals, dataflow
+  extractors/   one adapter per file family + registry (composition root)
+  pipeline/     Scanner facade, parallel execution
+  exporters/    JSON, OpenLineage, HTML, Mermaid, DOT, CSV, Markdown
+  cli/          Typer application
+tests/          unit + integration tests, polyglot sample repository fixture
+```
+
+License: proprietary - private repository, all rights reserved.

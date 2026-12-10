@@ -1,0 +1,23 @@
+# Example configuration - copy to the root of the repository you scan.
+project: trading-platform
+sql_dialect: snowflake            # tried first; postgres, bigquery, tsql, spark ... are fallbacks
+sql_namespace: warehouse          # namespace for tables whose system is unknown
+include: []                       # gitignore-style globs; empty = everything
+exclude:
+  - "tests/**"
+  - "**/fixtures/**"
+  - "docs/**"
+respect_gitignore: true
+max_file_size_kb: 2048
+parser_backend: auto              # auto | lexical | treesitter
+column_lineage: true
+include_dynamic: true
+include_literals: true
+infer_cooccurrence: true
+min_confidence: 0.0
+workers: null                     # default: CPU count
+rule_files:
+  - custom_rules.yml
+disabled_rules:
+  - "generic.file_*"              # e.g. silence the broad file heuristics
+load_plugins: true
