@@ -16,8 +16,8 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
       - run: uv sync --all-extras --locked
@@ -34,15 +34,13 @@ jobs:
         python-version: ["3.12", "3.13"]
         extras: ["--all-extras", "--no-extra treesitter"]
         include:
+          # macOS runners cost 10x minutes on private repositories; Linux + Windows cover path handling.
           - os: windows-latest
             python-version: "3.12"
             extras: "--all-extras"
-          - os: macos-latest
-            python-version: "3.13"
-            extras: "--all-extras"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync ${{ matrix.extras }} --locked
@@ -52,14 +50,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.12"
       - run: uv sync --all-extras --locked
       - run: uv run lineage-scan scan tests/fixtures/sample_repo -f html -f json -f markdown -f openlineage -o lineage-report
       - run: cat lineage-report/lineage.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lineage-report
           path: lineage-report/
