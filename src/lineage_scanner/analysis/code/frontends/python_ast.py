@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Final
 
+from lineage_scanner.analysis.code.airflow import parse_dags
 from lineage_scanner.analysis.code.model import (
     MODULE_SCOPE,
     Argument,
@@ -131,6 +132,11 @@ class PythonFrontend:
         hints = parameter_hints(model)
         model = self._visit(tree, source, imports, hints, path) if hints else model
         model.imports = imports.aliases
+        if "airflow" in source and isinstance(tree, ast.Module):
+            try:
+                model.dags = parse_dags(tree)
+            except RecursionError:
+                model.diagnostics.append(f"{path}: Airflow DAG structure too deeply nested")
         return model
 
     @staticmethod

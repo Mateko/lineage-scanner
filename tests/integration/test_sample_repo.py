@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 21
+    assert result.graph.files_scanned == len(result.files) == 24
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -53,6 +53,9 @@ def test_every_file_is_handled(result: ScanResult) -> None:
         "file://data/raw/eod_latest.csv",  # shell
         "redis://cache",  # docker compose
         "warehouse://research.signals",  # notebook %%sql
+        "s3://quant-lake/reports/daily_pnl",  # airflow asset
+        "glue://market.vwap",  # cloudformation athena named query
+        "kafka://cdc.oms.fills",  # debezium connector (strimzi)
     ],
 )
 def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> None:
@@ -77,6 +80,13 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("https://api.pricevendor.com/v2/eod/2024-01-02", "file://data/curated/prices/2024-01-02.parquet"),
         ("warehouse://ref.instruments", "file://data/curated/prices/2024-01-02.parquet"),
         ("file://data/curated/prices/2024-01-02.parquet", "s3://quant-lake/prices/2024-01-02.parquet"),
+        ("warehouse://oms.fills", "warehouse://raw.fills"),  # airflow SQL operator
+        ("warehouse://oms.fills", "kafka://cdc.oms.fills"),  # debezium CDC
+        ("kafka://exec.reports.v1", "s3://quant-archive/oms/exec.reports.v1"),  # S3 sink connector
+        ("kinesis://md-ticks", "firehose://md-ticks-to-lake"),
+        ("firehose://md-ticks-to-lake", "s3://quant-lake/ticks"),
+        ("s3://quant-lake/ticks", "glue://market.ticks"),
+        ("glue://market.ticks", "glue://market.vwap"),
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -88,6 +98,15 @@ def test_cross_language_impact_analysis(result: ScanResult) -> None:
     assert {"warehouse://staging.prices", "warehouse://mart.daily_prices", "warehouse://risk.exposures"} <= downstream
     upstream = {d.id for d in result.graph.upstream("warehouse://fct_positions")}
     assert {"warehouse://stg_fills", "warehouse://oms.fills", "warehouse://oms.exec_reports"} <= upstream
+
+
+def test_airflow_tasks_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["eod.export_report"].parent == "eod"
+    assert jobs["eod.export_report"].upstream == ("eod.stage_fills",)
+    owners = {f.job.name for f in result.graph.flows_between("warehouse://mart.daily_pnl",
+                                                             "s3://quant-lake/reports/daily_pnl/latest.parquet")}  # fmt: skip
+    assert owners == {"eod.export_report"}
 
 
 def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:
@@ -129,7 +148,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 21
+    assert json.loads(report.read_text())["stats"]["files"] == 24
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output

@@ -9,7 +9,8 @@ from typing import Final
 
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.discovery.languages import Language
-from lineage_scanner.domain.models import AccessMode, Dataset, DatasetKind, ExtractionResult
+from lineage_scanner.domain.cloud import cloud_dataset, engine_system
+from lineage_scanner.domain.models import AccessMode, DatasetKind, ExtractionResult
 from lineage_scanner.extractors.base import Extractor
 
 _BLOCK: Final = re.compile(r'^\s*(?P<block>resource|data)\s+"(?P<type>[\w\-]+)"\s+"(?P<name>[\w\-]+)"\s*\{', re.M)
@@ -74,11 +75,6 @@ _RESOURCES: Final[dict[str, _Mapping]] = {
     "postgresql_database": _Mapping(K.DATABASE, "postgres", "{name|_name}"),
     "mysql_database": _Mapping(K.DATABASE, "mysql", "{name|_name}"),
 }
-_ENGINES: Final[dict[str, str]] = {
-    "aurora-postgresql": "postgres", "postgres": "postgres", "aurora-mysql": "mysql", "aurora": "mysql",
-    "mysql": "mysql", "mariadb": "mysql", "sqlserver-ee": "sqlserver", "sqlserver-se": "sqlserver",
-    "sqlserver-ex": "sqlserver", "sqlserver-web": "sqlserver", "oracle-ee": "oracle", "oracle-se2": "oracle",
-}  # fmt: skip
 
 
 class TerraformExtractor(Extractor):
@@ -97,15 +93,10 @@ class TerraformExtractor(Extractor):
             attributes = {m.group("key"): _clean(m.group("value")) for m in _ATTRIBUTE.finditer(body)}
             attributes["_name"] = label
             name = _render(mapping.template, attributes)
-            system = _render(mapping.system, attributes) if "{" in mapping.system else mapping.system
-            system = _ENGINES.get(system, system)
+            system = engine_system(_render(mapping.system, attributes)) if "{" in mapping.system else mapping.system
             if not system or "{" in system:
                 system = "database"
-            dataset = (
-                Dataset(f"{system}://{name}", "/", mapping.kind)
-                if mapping.kind is DatasetKind.OBJECT_STORE and system in {"s3", "gs"}
-                else Dataset(system, name, mapping.kind)
-            )
+            dataset = cloud_dataset(system, name, mapping.kind)
             result.accesses.append(
                 self.access(
                     file,

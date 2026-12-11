@@ -1,0 +1,35 @@
+# Change data capture from the OMS database into Kafka, archived to S3 (Strimzi)
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: exec-reports
+  labels:
+    strimzi.io/cluster: quant-events
+spec:
+  topicName: exec.reports.v1
+  partitions: 6
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaConnector
+metadata:
+  name: oms-cdc
+spec:
+  class: io.debezium.connector.postgresql.PostgresConnector
+  tasksMax: 1
+  config:
+    database.hostname: oms-db.prod
+    database.port: 5432
+    database.dbname: oms
+    topic.prefix: cdc
+    table.include.list: oms.fills
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaConnector
+metadata:
+  name: exec-reports-archive
+spec:
+  class: io.confluent.connect.s3.S3SinkConnector
+  config:
+    topics: exec.reports.v1
+    s3.bucket.name: quant-archive
+    topics.dir: oms

@@ -11,6 +11,7 @@ from typing import Final
 import networkx as nx
 
 from lineage_scanner.domain.models import (
+    UNIT_ATTRIBUTE,
     Access,
     Confidence,
     Dataset,
@@ -212,18 +213,19 @@ class LineageGraphBuilder:
         self._flows[flow.key] = replace(best, columns=columns)
 
     def _cooccurrence_flows(self) -> Iterator[Flow]:
-        reads: dict[str, list[Access]] = defaultdict(list)
-        writes: dict[str, list[Access]] = defaultdict(list)
+        reads: dict[tuple[str, str | None], list[Access]] = defaultdict(list)
+        writes: dict[tuple[str, str | None], list[Access]] = defaultdict(list)
         for access in self._accesses:
             if access.dataset.is_dynamic:
                 continue
+            group = (access.job.id, access.attributes.get(UNIT_ATTRIBUTE))
             if access.mode.reads:
-                reads[access.job.id].append(access)
+                reads[group].append(access)
             if access.mode.writes:
-                writes[access.job.id].append(access)
+                writes[group].append(access)
         explained = {(f.target.id, f.job.id) for f in self._flows.values()}
-        for job_id, job_writes in writes.items():
-            sources = _unique_datasets(reads.get(job_id, []))
+        for (job_id, unit), job_writes in writes.items():
+            sources = _unique_datasets(reads.get((job_id, unit), []))
             targets = [w for w in job_writes if (w.dataset.id, job_id) not in explained]
             # Large modules touching many datasets are rarely a single pipeline: guessing would be noise.
             if len(sources) + len(_unique_datasets(job_writes)) > _MAX_ACCESSES_FOR_INFERENCE:

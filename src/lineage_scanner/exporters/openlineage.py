@@ -1,6 +1,6 @@
 """OpenLineage export (https://openlineage.io/spec).
 
-One ``COMPLETE`` RunEvent per job (source file). Inputs/outputs come from
+One ``COMPLETE`` RunEvent per job (source file, or orchestrated task and its DAG). Inputs/outputs come from
 READ/WRITE accesses; outputs carry ``schema`` and ``columnLineage`` facets
 built from column mappings. Events are deterministic (``runId`` is a UUIDv5 of
 the job id) so repeated scans are idempotent for consumers such as Marquez,
@@ -29,6 +29,8 @@ _COLUMN_LINEAGE: Final = f"{_SPEC}/facets/1-2-0/ColumnLineageDatasetFacet.json#/
 _SCHEMA: Final = f"{_SPEC}/facets/1-1-1/SchemaDatasetFacet.json#/$defs/SchemaDatasetFacet"
 _JOB_TYPE: Final = f"{_SPEC}/facets/2-0-3/JobTypeJobFacet.json#/$defs/JobTypeJobFacet"
 _SOURCE_LOCATION: Final = f"{_SPEC}/facets/1-0-1/SourceCodeLocationJobFacet.json#/$defs/SourceCodeLocationJobFacet"
+_PARENT: Final = f"{_SPEC}/facets/1-1-0/ParentRunFacet.json#/$defs/ParentRunFacet"
+_DEPENDENCIES: Final = f"{_SPEC}/facets/1-0-1/JobDependenciesRunFacet.json#/$defs/JobDependenciesRunFacet"
 _JOB_TYPES: Final[dict[str, str]] = {"sql": "SQL", "notebook": "NOTEBOOK", "hcl": "INFRASTRUCTURE"}
 
 
@@ -53,43 +55,86 @@ class OpenLineageExporter(Exporter):
             flows_by_job[flow.job.id].append(flow)
             inputs[flow.job.id].setdefault(flow.source.id, flow.source)
             outputs[flow.job.id].setdefault(flow.target.id, flow.target)
+        downstream: dict[str, list[str]] = defaultdict(list)
+        parents: set[tuple[str, str]] = set()
+        for job in graph.jobs.values():
+            for upstream in job.upstream:
+                downstream[upstream].append(job.name)
+            if job.parent:
+                parents.add((job.namespace, job.parent))
         events = []
         for job_id, job in graph.jobs.items():
-            if not inputs.get(job_id) and not outputs.get(job_id):
+            is_parent = (job.namespace, job.name) in parents  # a DAG: its tasks' `parent` facets point at its run
+            if not inputs.get(job_id) and not outputs.get(job_id) and not is_parent:
                 continue
+            run: dict[str, Any] = {"runId": _run_id(job.namespace, job.name)}
+            facets = self._run_facets(job, downstream.get(job.name, []))
+            if facets:
+                run["facets"] = facets
             events.append(
                 {
                     "eventType": "COMPLETE",
                     "eventTime": context.generated_at,
                     "producer": PRODUCER,
                     "schemaURL": RUN_EVENT_SCHEMA,
-                    "run": {"runId": str(uuid.uuid5(uuid.NAMESPACE_URL, f"lineage-scanner:{job_id}"))},
-                    "job": {"namespace": job.namespace, "name": job.name, "facets": self._job_facets(job, context)},
-                    "inputs": [_dataset(d) for d in inputs[job_id].values()],
+                    "run": run,
+                    "job": {
+                        "namespace": job.namespace,
+                        "name": job.name,
+                        "facets": self._job_facets(job, context, is_parent=is_parent),
+                    },
+                    "inputs": [_dataset(d) for d in inputs.get(job_id, {}).values()],
                     "outputs": [
-                        _dataset(d, self._output_facets(d, flows_by_job[job_id])) for d in outputs[job_id].values()
+                        _dataset(d, self._output_facets(d, flows_by_job[job_id]))
+                        for d in outputs.get(job_id, {}).values()
                     ],
                 }
             )
         return events
 
     @staticmethod
-    def _job_facets(job: Job, context: ExportContext) -> dict[str, Any]:
+    def _run_facets(job: Job, downstream: list[str]) -> dict[str, Any]:
+        """``parent`` (the DAG run of a task) and ``jobDependencies`` (task ordering), as Airflow reports them."""
+        facets: dict[str, Any] = {}
+        if job.parent:
+            facets["parent"] = {
+                "_producer": PRODUCER,
+                "_schemaURL": _PARENT,
+                "run": {"runId": _run_id(job.namespace, job.parent)},
+                "job": {"namespace": job.namespace, "name": job.parent},
+            }
+        if job.upstream or downstream:
+
+            def dependency(name: str) -> dict[str, Any]:
+                return {"job": {"namespace": job.namespace, "name": name}, "dependency_type": "DIRECT_INVOCATION",
+                        "sequence_trigger_rule": "FINISH_TO_START"}  # fmt: skip
+
+            facets["jobDependencies"] = {
+                "_producer": PRODUCER,
+                "_schemaURL": _DEPENDENCIES,
+                "upstream": [dependency(name) for name in job.upstream],
+                "downstream": [dependency(name) for name in sorted(downstream)],
+            }
+        return facets
+
+    @staticmethod
+    def _job_facets(job: Job, context: ExportContext, *, is_parent: bool = False) -> dict[str, Any]:
         root = context.root.rstrip("/")
+        job_type = "TASK" if job.parent else "DAG" if is_parent else _JOB_TYPES.get(job.language, "SCRIPT")
         return {
             "jobType": {
                 "_producer": PRODUCER,
                 "_schemaURL": _JOB_TYPE,
                 "processingType": "BATCH",
                 "integration": "LINEAGE_SCANNER",
-                "jobType": _JOB_TYPES.get(job.language, "SCRIPT"),
+                "jobType": job_type,
             },
             "sourceCodeLocation": {
                 "_producer": PRODUCER,
                 "_schemaURL": _SOURCE_LOCATION,
                 "type": "file",
-                "url": f"file://{root}/{job.name}" if root else f"file://{job.name}",
-                "path": job.name,
+                "url": f"file://{root}/{job.source_path}" if root else f"file://{job.source_path}",
+                "path": job.source_path,
             },
         }
 
@@ -174,3 +219,8 @@ def emit_events(
             raise OpenLineageTransportError(f"Cannot send event to {endpoint}: {error}") from error
         sent += 1
     return sent
+
+
+def _run_id(namespace: str, name: str) -> str:
+    """Stable run id per job, so a task's ``parent`` facet points at its DAG's event."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"lineage-scanner:{namespace}::{name}"))

@@ -192,16 +192,30 @@ class SourceLocation:
 
 @dataclass(frozen=True, slots=True, order=True)
 class Job:
-    """A unit of code. One job per scanned source file."""
+    """A unit of code: a scanned source file, or a task an orchestrator runs from one (``dag_id.task_id``)."""
 
     namespace: str
     name: str
     language: str = field(default="unknown", compare=False)
+    path: str = field(default="", compare=False)
+    """Source file, when the job is not the file itself."""
+    parent: str = field(default="", compare=False)
+    """Job that schedules this one - the DAG of an Airflow task."""
+    upstream: tuple[str, ...] = field(default=(), compare=False)
+    """Jobs that must finish before this one starts (task dependencies)."""
+
+    @property
+    def source_path(self) -> str:
+        return self.path or self.name
 
     @property
     def id(self) -> str:
         return f"{self.namespace}::{self.name}"
 
+
+UNIT_ATTRIBUTE: Final = "unit"
+"""Access attribute naming the part of a job it belongs to - a template resource, a Kubernetes object, a
+connector. Unexplained writes are only paired with reads of the same unit when co-occurrence is inferred."""
 
 DATASET_LEVEL: Final = ""
 """``ColumnMapping.target_column`` of a mapping that affects the whole target dataset (filters, joins ...)."""

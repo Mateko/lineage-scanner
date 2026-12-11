@@ -22,7 +22,7 @@ from lineage_scanner.domain.models import (
     freeze_attributes,
 )
 
-SCHEMA_VERSION: Final = "1.1"  # 1.1: INDIRECT transformations, dataset-level mappings
+SCHEMA_VERSION: Final = "1.1"  # 1.1: INDIRECT transformations, dataset-level mappings, task jobs
 
 
 def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -42,9 +42,7 @@ def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None
             "datasets_by_kind": stats.datasets_by_kind,
         },
         "datasets": [_dataset(d) | {"id": d.id} for d in graph.datasets.values()],
-        "jobs": [
-            {"id": j.id, "namespace": j.namespace, "name": j.name, "language": j.language} for j in graph.jobs.values()
-        ],
+        "jobs": [_job(j) for j in graph.jobs.values()],
         "accesses": [
             {
                 "dataset": a.dataset.id,
@@ -91,7 +89,14 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
         for item in data.get("datasets", [])
     }
     jobs = {
-        item["id"]: Job(item["namespace"], item["name"], item.get("language", "unknown"))
+        item["id"]: Job(
+            item["namespace"],
+            item["name"],
+            item.get("language", "unknown"),
+            item.get("path", ""),
+            item.get("parent", ""),
+            tuple(item.get("upstream", ())),
+        )
         for item in data.get("jobs", [])
     }
     accesses = [
@@ -148,3 +153,14 @@ def _location(location: SourceLocation) -> dict[str, Any]:
 
 def _parse_location(data: dict[str, Any]) -> SourceLocation:
     return SourceLocation(data["path"], int(data.get("line", 0)), int(data.get("column", 0)))
+
+
+def _job(job: Job) -> dict[str, Any]:
+    item: dict[str, Any] = {"id": job.id, "namespace": job.namespace, "name": job.name, "language": job.language}
+    if job.path:
+        item["path"] = job.path
+    if job.parent:
+        item["parent"] = job.parent
+    if job.upstream:
+        item["upstream"] = list(job.upstream)
+    return item

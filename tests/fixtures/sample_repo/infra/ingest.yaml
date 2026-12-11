@@ -1,0 +1,32 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Market data ingestion - ticks stream into the lake, queryable from Athena
+Resources:
+  Ticks:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: md-ticks
+      ShardCount: 4
+  TicksToLake:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: md-ticks-to-lake
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt Ticks.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: arn:aws:s3:::quant-lake
+        Prefix: "ticks/!{timestamp:yyyy/MM/dd}/"
+  TicksTable:
+    Type: AWS::Glue::Table
+    Properties:
+      DatabaseName: market
+      TableInput:
+        Name: ticks
+        StorageDescriptor:
+          Location: s3://quant-lake/ticks/
+  VwapQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Database: market
+      QueryString: "INSERT INTO market.vwap SELECT sym, sum(px * qty) / sum(qty) AS vwap FROM market.ticks GROUP BY sym"

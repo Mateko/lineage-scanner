@@ -26,7 +26,7 @@ flowchart TB
   end
   subgraph Domain["Domain (pure)"]
     M[models: Dataset, Job, Access, Flow, ColumnMapping]
-    N[naming: DatasetResolver]
+    N[naming: DatasetResolver<br/>cloud: ARN / provider naming]
     RD[redaction]
     G[LineageGraph / Builder]
   end
@@ -71,9 +71,10 @@ flowchart TB
 |---|---|---|
 | Hexagonal architecture | whole project | Parsers and formats change; the domain does not |
 | Value objects (frozen, slotted dataclasses) | `domain/models.py` | Hashable, de-duplicable, safe to share across processes |
-| Strategy | `Frontend`, `Exporter`, `SchemaProvider`, `ModeStrategy`, `ValueFilter` | Interchangeable algorithms chosen at runtime |
+| Strategy | `Frontend`, `Exporter`, `SchemaProvider`, `ModeStrategy`, `ValueFilter`, `Interpreter` | Interchangeable algorithms chosen at runtime |
 | Adapter | tree-sitter / lexical / `ast` frontends -> `CodeModel` | One downstream analysis for every language |
-| Chain of responsibility | `ExtractorRegistry.select` | The most specific extractor (OpenAPI before generic YAML) wins |
+| Chain of responsibility | `ExtractorRegistry.select`, `ConfigFileExtractor.interpreters` | The most specific extractor (OpenAPI before generic YAML) / document interpreter (CloudFormation before Kubernetes before Kafka Connect) wins |
+| Table-driven dispatch | `_STORES` / `_HANDLERS` (CloudFormation, Kubernetes), `_HANDLERS` (Kafka Connect), `_ARN_RESOURCES` | A resource type, operator or connector class is a table row; specialised handlers only where semantics differ |
 | Interpreter / data-driven rules | `CallRule` + `RuleEngine` | New libraries are data, not code (Open/Closed) |
 | Facade | `Scanner`, `lineage_scanner.scan()` | One call hides discovery, pooling and graph building |
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
@@ -92,7 +93,7 @@ edits the engine; extractors depend on the `ExtractionContext` abstraction; port
 ```mermaid
 classDiagram
   class Dataset { namespace; name; kind; id() }
-  class Job { namespace; name; language }
+  class Job { namespace; name; language; path; parent; upstream }
   class Access { dataset; mode; job; location; detector; confidence; evidence; attributes }
   class Flow { source; target; job; location; detector; confidence; columns }
   class ColumnMapping { target_column; source_column; transformation; is_dataset_level }
@@ -107,7 +108,14 @@ classDiagram
   into one node regardless of the `kind` each detector assigned.
 * `Access.mode` is `read`, `write`, `read_write` or `reference` (declared but not exercised: configs, IaC,
   connection objects).
-* A `Job` is a source file; functions/cells are recorded in `Access.attributes["scope"|"cell"]`.
+* A `Job` is a source file, or a task an orchestrator runs from one: `dag_id.task_id` with `path` (the file),
+  `parent` (the DAG job) and `upstream` (the tasks it runs after); these three fields do not take part in
+  identity. Functions/cells are recorded in `Access.attributes["scope"|"cell"]`.
+* `Access.attributes["unit"]` names the resource, connector or Kubernetes object an access belongs to inside a
+  larger document; co-occurrence inference pairs reads and writes per `(job, unit)` only.
+* `domain/cloud.py` is the single place that names cloud datasets: Terraform resources, CloudFormation and
+  Kubernetes resources, ARNs and SQS queue URLs all go through `cloud_dataset(system, name, kind)`, so one
+  queue declared in three tools is one node.
 * `domain/linkage.py` holds the symbolic, picklable per-module summaries (`ModuleLinkage`, `FunctionSummary`,
   `TemplateAccess`, `LinkCall` and the symbols `ParamRef`, `CallRef`, `AccessRef`) that workers return next to
   their results.
@@ -137,8 +145,47 @@ classDiagram
    flows within a module. Calls that both read and write (`upload_file`, `aws s3 cp`) produce direct flows.
    For Python modules of the project it also exports a `ModuleLinkage` (see below).
 6. **CrossModuleLinker** (after extraction, in the parent process) resolves the linkages of all modules.
-7. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
+7. **Airflow attribution** (`analysis/code/airflow.py`, Python files mentioning `airflow`): `parse_dags` finds
+   DAG scopes (`with DAG(...)`, `dag = DAG(...)` plus `dag=dag` operators, `@dag`, `@asset`), their tasks with
+   source spans (operator call, `python_callable` body, `@task` body; `TaskGroup` prefixes) and dependencies
+   (`>>`/`<<` evaluate to the right operand; `chain`, `cross_downstream`, `set_*`, TaskFlow arguments; a group
+   stands for its first tasks downstream and its last tasks upstream). `attribute_tasks` moves every access,
+   flow and cross-module call site to the job of the innermost span containing its line and adds declared
+   inlets/outlets/schedules (`airflow.inlet|outlet|schedule`, inlet -> outlet flows at medium confidence).
+8. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
    low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
+
+## Document interpreters
+
+`ConfigFileExtractor` loads YAML (keeping unknown local tags such as `!Ref` as `Tagged` nodes), JSON, TOML, INI
+and `.properties` documents and offers each document to its interpreters (`extractors/manifests/`), first
+match wins:
+
+```mermaid
+flowchart LR
+  DOC[(document)] --> CF{CloudFormation?}
+  CF -- yes --> T[_Template<br/>render intrinsics,<br/>physical names] --> H1[_STORES / _HANDLERS]
+  CF -- no --> K8{apiVersion + kind<br/>of a known operator?}
+  K8 -- yes --> H2[_Resource<br/>ACK / Crossplane / KCC / Strimzi / CNPG]
+  K8 -- no --> KC{connector.class?}
+  KC -- yes --> H3[Kafka Connect<br/>topics, routing, sinks]
+  KC -- no --> CO{compose / dbt?}
+  H1 & H2 & H3 & CO --> P[remaining Parts] --> GEN[generic key/value analysis]
+```
+
+An interpreter records what it understands through `Findings` (`access`, `transfer` = read + write + flow,
+`sql` with an explicit SQL system such as `glue` for Athena or `bigquery` for BigQuery jobs) and returns
+`Part`s - the nodes it did not consume, each with an optional unit - which the generic analysis still walks.
+Unknown CloudFormation resource types therefore keep the old behaviour (URIs, `table:`/`bucket:` keys), now
+scoped to their logical id. CloudFormation values are rendered before analysis: `Ref` to parameters (defaults),
+pseudo parameters and resources (physical name, else the logical id), `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`,
+`Fn::Select`, `Fn::FindInMap`, `Fn::ImportValue` and the first branch of `Fn::If`.
+
+Kafka Connect connectors are analysed the same way whether they come from a REST JSON payload, a
+`.properties` file or a Strimzi `KafkaConnector` (the Kubernetes interpreter delegates to
+`kafka_connect.analyze`). Topic names follow each connector's naming strategy (Debezium
+`<prefix>.<schema>.<table>`, MirrorMaker `<alias>.<topic>`, JDBC `<prefix><table>`); `RegexRouter` and
+`ByLogicalTableRouter` are applied, any other routing transform lowers confidence to medium.
 
 ## Schema pre-pass and column lineage
 

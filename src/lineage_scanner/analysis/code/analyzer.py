@@ -16,6 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Final
 
+from lineage_scanner.analysis.code.airflow import attribute_tasks
 from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
@@ -116,6 +117,8 @@ class CodeAnalyzer:
             )
             linkage = replace(dataflow.linkage, exports=exports)
             result.linkage = None if linkage.is_empty else linkage
+        if model.dags:
+            result = attribute_tasks(result, model.dags, job, self._resolver)
         return result.deduplicated()
 
     def _module_of(self, model: CodeModel, path: str) -> str | None:

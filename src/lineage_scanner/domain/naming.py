@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import unquote, urlsplit
 
+from lineage_scanner.domain.cloud import from_arn, from_sqs_url, is_arn
 from lineage_scanner.domain.models import Dataset, DatasetKind
 
 DATA_FILE_EXTENSIONS: Final = frozenset(
@@ -83,6 +84,8 @@ def known_scheme(value: str) -> str | None:
         return match.group("scheme").lower()
     if _JDBC_RE.match(value.strip()):
         return "jdbc"
+    if is_arn(value):
+        return "arn"
     return None
 
 
@@ -189,6 +192,11 @@ class DatasetResolver:
 
     # ------------------------------------------------------------------ URIs
     def from_uri(self, value: str) -> Dataset | None:
+        if value.startswith("arn:"):
+            return from_arn(value)
+        queue = from_sqs_url(value) if ".amazonaws.com" in value else None
+        if queue is not None:
+            return queue
         jdbc = _JDBC_RE.match(value)
         if jdbc:
             return self._from_jdbc(jdbc.group("sub").lower(), jdbc.group("rest") or "")

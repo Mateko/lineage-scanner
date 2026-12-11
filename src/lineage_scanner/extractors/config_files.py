@@ -1,10 +1,10 @@
 """Configuration files: YAML, JSON, TOML, INI, .properties, .env and XML.
 
-Besides generic value classification (URIs, connection strings, SQL, data
-paths, ``table:`` / ``topic:`` / ``bucket:`` keys, ``host`` + ``database``
-groups) it understands a few well-known shapes: docker-compose services, dbt
-``sources`` / ``models`` YAML, Spring/MyBatis XML and shell ``run:`` steps of
-CI pipelines.
+Each parsed document is first offered to the document interpreters (CloudFormation / SAM, Kubernetes
+custom resources, Kafka Connect connectors, docker-compose, dbt properties - see
+:mod:`lineage_scanner.extractors.manifests`); whatever they leave goes through generic value
+classification (URIs, connection strings, SQL, data paths, ``table:`` / ``topic:`` / ``bucket:`` keys,
+``host`` + ``database`` groups, shell ``run:`` steps of CI pipelines).
 """
 
 from __future__ import annotations
@@ -16,8 +16,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 
 import yaml
 
@@ -29,6 +28,7 @@ from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, Language
 from lineage_scanner.domain.models import AccessMode, Confidence, Dataset, DatasetKind, ExtractionResult
 from lineage_scanner.domain.naming import has_data_extension, is_table_identifier
 from lineage_scanner.extractors.base import Extractor, line_of
+from lineage_scanner.extractors.manifests import DEFAULT_INTERPRETERS, Findings, Interpreter, Part, Tagged, plain
 from lineage_scanner.extractors.shell import ShellCommandAnalyzer
 
 _MAX_FINDINGS: Final = 500
@@ -113,23 +113,6 @@ _SYSTEMS: Final = (
     ("mongo", "mongodb"), ("redis", "redis"), ("clickhouse", "clickhouse"), ("kafka", "kafka"),
     ("cassandra", "cassandra"), ("databricks", "databricks"), ("trino", "trino"), ("duckdb", "duckdb"),
 )  # fmt: skip
-_COMPOSE_IMAGES: Final[tuple[tuple[str, str, DatasetKind], ...]] = (
-    ("postgis", "postgres", DatasetKind.DATABASE), ("timescale", "postgres", DatasetKind.DATABASE),
-    ("postgres", "postgres", DatasetKind.DATABASE), ("mariadb", "mysql", DatasetKind.DATABASE),
-    ("mysql", "mysql", DatasetKind.DATABASE), ("mongo", "mongodb", DatasetKind.DATABASE),
-    ("redis", "redis", DatasetKind.DATABASE), ("valkey", "redis", DatasetKind.DATABASE),
-    ("redpanda", "kafka", DatasetKind.STREAM), ("kafka", "kafka", DatasetKind.STREAM),
-    ("rabbitmq", "amqp", DatasetKind.QUEUE), ("clickhouse", "clickhouse", DatasetKind.DATABASE),
-    ("elasticsearch", "elasticsearch", DatasetKind.DATABASE), ("opensearch", "opensearch", DatasetKind.DATABASE),
-    ("minio", "s3", DatasetKind.OBJECT_STORE), ("localstack", "aws", DatasetKind.OBJECT_STORE),
-    ("azurite", "azure-blob", DatasetKind.OBJECT_STORE), ("cassandra", "cassandra", DatasetKind.DATABASE),
-    ("scylla", "cassandra", DatasetKind.DATABASE), ("neo4j", "neo4j", DatasetKind.DATABASE),
-    ("influxdb", "influxdb", DatasetKind.DATABASE), ("questdb", "questdb", DatasetKind.DATABASE),
-    ("mssql", "sqlserver", DatasetKind.DATABASE), ("oracle", "oracle", DatasetKind.DATABASE),
-    ("trino", "trino", DatasetKind.DATABASE), ("nats", "nats", DatasetKind.STREAM),
-    ("pulsar", "pulsar", DatasetKind.STREAM), ("kdb", "kdb", DatasetKind.DATABASE),
-    ("cockroach", "postgres", DatasetKind.DATABASE), ("duckdb", "duckdb", DatasetKind.DATABASE),
-)  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,17 +126,18 @@ class _Entry:
 
 
 class _TolerantLoader(yaml.SafeLoader):
-    """SafeLoader that accepts unknown tags (CloudFormation ``!Ref``, Ansible ``!vault`` ...)."""
+    """SafeLoader that keeps unknown local tags (CloudFormation ``!Ref``, Ansible ``!vault`` ...) as :class:`Tagged`."""
 
 
 def _construct_unknown(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
+    value: Any = None
     if isinstance(node, yaml.ScalarNode):
-        return loader.construct_scalar(node)
-    if isinstance(node, yaml.SequenceNode):
-        return loader.construct_sequence(node)
-    if isinstance(node, yaml.MappingNode):
-        return loader.construct_mapping(node)
-    return None
+        value = loader.construct_scalar(node)
+    elif isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+    elif isinstance(node, yaml.MappingNode):
+        value = loader.construct_mapping(node, deep=True)
+    return Tagged(f"!{suffix}", value)
 
 
 _TolerantLoader.add_multi_constructor("!", _construct_unknown)
@@ -162,21 +146,32 @@ _TolerantLoader.add_multi_constructor("!", _construct_unknown)
 class ConfigFileExtractor(Extractor):
     name = "config"
     priority = 5
+    interpreters: ClassVar[tuple[Interpreter, ...]] = DEFAULT_INTERPRETERS
 
     def supports(self, file: SourceFile, head: str) -> bool:
         return file.language in CONFIG_LANGUAGES
 
     def extract(self, file: SourceFile, content: str) -> ExtractionResult:
         result = self.new_result(file)
-        documents = list(_parse(file.language, content))
-        for document in documents:
-            self._special_shapes(file, content, document, result)
-        for entry in (e for document in documents for e in _walk(document, ())):
-            if len(result.accesses) >= _MAX_FINDINGS:
-                break
-            self._entry(file, content, entry, result)
-        for document in documents:
-            self._host_groups(file, content, document, result)
+        findings = Findings(self, file, content, result)
+        parts: list[Part] = []
+        for document in _parse(file.language, content):
+            interpreter = (
+                next((i for i in self.interpreters if i.matches(document, file)), None)
+                if isinstance(document, Mapping)
+                else None
+            )
+            parts.extend((Part(document),) if interpreter is None else interpreter.interpret(document, findings))
+        for part in parts:
+            start = len(result.accesses)
+            node = plain(part.node) if file.language is Language.YAML else part.node  # only YAML has tags
+            for entry in _walk(node, ()):
+                if len(result.accesses) >= _MAX_FINDINGS:
+                    break
+                self._entry(file, content, entry, result)
+            self._host_groups(file, content, node, result)
+            if part.unit is not None:
+                result.accesses[start:] = [findings.within_unit(a, part.unit) for a in result.accesses[start:]]
         return result.deduplicated()
 
     # ------------------------------------------------------------- entries
@@ -262,75 +257,6 @@ class ConfigFileExtractor(Extractor):
         findings = analyzer.analyze(script, self.job(file), file.relative_path, first_line=line)
         result.accesses.extend(findings.accesses)
         result.flows.extend(findings.flows)
-
-    # ------------------------------------------------------- known shapes
-    def _special_shapes(self, file: SourceFile, content: str, document: Any, result: ExtractionResult) -> None:
-        if not isinstance(document, dict):
-            return
-        name = PurePosixPath(file.relative_path).name.lower()
-        services = document.get("services")
-        if isinstance(services, dict) and ("compose" in name or "docker" in name):
-            self._compose(file, content, services, result)
-        if isinstance(document.get("sources"), list) or isinstance(document.get("models"), list):
-            self._dbt(file, content, document, result)
-
-    def _compose(self, file: SourceFile, content: str, services: Mapping[str, Any], result: ExtractionResult) -> None:
-        for service, spec in services.items():
-            image = str(spec.get("image", "")) if isinstance(spec, dict) else ""
-            base = image.rsplit("/", 1)[-1].split(":", 1)[0].lower()
-            for marker, system, kind in _COMPOSE_IMAGES:
-                if marker in base:
-                    dataset = Dataset(system, str(service), kind)
-                    result.accesses.append(
-                        self.access(
-                            file,
-                            dataset,
-                            AccessMode.REFERENCE,
-                            line_of(content, image),
-                            detector="config.docker_compose",
-                            snippet=f"image: {image}",
-                            attributes={"image": image, "service": str(service)},
-                        )
-                    )
-                    break
-
-    def _dbt(self, file: SourceFile, content: str, document: Mapping[str, Any], result: ExtractionResult) -> None:
-        for source in document.get("sources") or []:
-            if not isinstance(source, dict) or "name" not in source:
-                continue
-            for table in source.get("tables") or []:
-                table_name = table.get("name") if isinstance(table, dict) else table
-                if not table_name:
-                    continue
-                dataset = self.context.resolver.table(f"{source['name']}.{table_name}")
-                if dataset is not None:
-                    result.accesses.append(
-                        self.access(
-                            file,
-                            dataset,
-                            AccessMode.REFERENCE,
-                            line_of(content, str(table_name)),
-                            detector="dbt.source",
-                            snippet=f"source {source['name']}.{table_name}",
-                            attributes={"schema": source.get("schema")},
-                        )
-                    )
-        for model in document.get("models") or []:
-            if isinstance(model, dict) and model.get("name"):
-                dataset = self.context.resolver.table(str(model["name"]))
-                if dataset is not None:
-                    columns = model.get("columns") or []
-                    result.accesses.append(
-                        self.access(
-                            file,
-                            dataset,
-                            AccessMode.REFERENCE,
-                            line_of(content, str(model["name"])),
-                            detector="dbt.model_doc",
-                            snippet=f"model {model['name']}",
-                            attributes={"columns": str(len(columns))},
-                        )
-                    )
 
     def _host_groups(self, file: SourceFile, content: str, document: Any, result: ExtractionResult) -> None:
         for keys, mapping in _mappings(document, ()):

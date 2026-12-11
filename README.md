@@ -60,6 +60,11 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   by `from quant.lake import load_prices`, written by a shared `save(df, path)` helper or read by
   `load(table)` running `f"select * from {table}"` is resolved at each call site, through re-exports, relative
   imports, instance methods and chains of callers.
+- **Infrastructure and orchestration.** CloudFormation / SAM templates (intrinsics resolved), Kubernetes
+  resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
+  Kafka Connect connectors (Debezium CDC, JDBC, S3/GCS, BigQuery, Snowflake, ...) become datasets and flows
+  named exactly like the code's. Airflow tasks are jobs of their own (`<dag_id>.<task_id>`, with their DAG and
+  upstream tasks), as the Airflow OpenLineage integration names them at runtime.
 - **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
@@ -144,8 +149,11 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI specs |
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
-| Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
-| Infrastructure | Terraform: S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent |
+| Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
+| Infrastructure | Terraform: S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables and crawlers, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants |
+| Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery jobs (SQL, load, extract, copy), Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
+| Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
+| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators |
 | Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
 
 Anything else is still caught by low-priority heuristics: any call receiving SQL text, an absolute URL or a
@@ -167,6 +175,7 @@ flowchart LR
     R --> O[ApiSpecExtractor]
     R --> T[TerraformExtractor]
     R --> H[ShellExtractor]
+    K --> I["Document interpreters<br/>CloudFormation | Kubernetes | Kafka Connect | compose | dbt"]
     C --> F["Frontends<br/>python-ast | tree-sitter | lexical"]
     F --> M[(CodeModel)]
     M --> E[RuleEngine<br/>~300 declarative rules]
@@ -177,7 +186,7 @@ flowchart LR
   end
   D -- ModuleLinkage --> XL[CrossModuleLinker<br/>call-graph SCCs]
   subgraph Domain
-    E & L & D & Q & K & O & T & H & XL --> G[LineageGraphBuilder]
+    E & L & D & Q & I & O & T & H & XL --> G[LineageGraphBuilder]
     G --> LG[(LineageGraph)]
   end
   LG --> X[Exporters<br/>JSON - OpenLineage - HTML - Mermaid - DOT - CSV - MD]
@@ -256,6 +265,35 @@ Calls inside one file are linked the same way: `run("2024-01-02")` turns `f"{DAT
 in `run` into `data/prices/2024-01-02.parquet`. Flows found this way use the detector `dataflow.linked`.
 Disable with `--no-cross-module` / `cross_module: false`.
 
+### Infrastructure manifests and Airflow tasks
+
+Configuration documents go through **document interpreters** first: the first interpreter that recognises a
+document (a CloudFormation template, a Kubernetes resource of a known operator, a Kafka Connect connector, a
+compose file, dbt properties) reports what it understands and hands the rest back to the generic key/value
+analysis, so nothing is lost when a resource type is unknown.
+
+Names are shared with the rest of the scanner: an ARN, an SQS queue URL, a Crossplane `Bucket`, a Config
+Connector `BigQueryTable` and a Terraform `aws_s3_bucket` all name the same dataset (`s3://quant-lake`,
+`sqs://orders`, `bigquery://market.ticks`), and the relational tables a Debezium or JDBC connector moves land in
+the same namespace as SQL, so a CDC pipeline joins the lineage of the queries that use its tables:
+
+```yaml
+# Strimzi KafkaConnector                         ->  warehouse://oms.fills -> kafka://cdc.oms.fills
+class: io.debezium.connector.postgresql.PostgresConnector
+config: {topic.prefix: cdc, table.include.list: oms.fills}
+```
+
+Every CloudFormation resource, connector and Kubernetes object is a *unit*: flows are only inferred between
+reads and writes of the same unit, so a template defining forty resources does not pair every input with every
+output.
+
+In Airflow DAG files, each finding is attributed to the task whose code produced it - the operator call, its
+`python_callable` or the `@task` body - and becomes part of the job `<dag_id>.<task_id>` (task groups prefix
+the task id, as Airflow does). Task jobs record their DAG and upstream tasks; the OpenLineage export emits them
+as `parent` and `jobDependencies` run facets, so the static lineage lines up with the events the Airflow
+OpenLineage provider emits at runtime. `inlets` / `outlets` are the task's declared inputs and outputs, an
+asset `schedule` an input of the DAG.
+
 ### Incremental scans
 
 With `--cache` (or `cache: true`) every file's result is stored in a SQLite database - by default in the
@@ -301,7 +339,7 @@ Every access and flow carries a confidence score so consumers can choose precisi
 | Format | File | Use |
 |---|---|---|
 | `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
-| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list) |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
@@ -390,6 +428,11 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
+- CloudFormation: `Fn::If` takes its first branch, nested stacks, macros other than SAM and Step Functions state
+  machines are not followed; IAM grants are recorded as references, never as reads or writes. Kafka Connect
+  include lists and routing written as regular expressions cannot be expanded to concrete tables or topics.
+- Airflow: DAGs built by factories or loops and task ids computed at runtime are not recognised; dynamic
+  task mapping is one task.
 
 ## Development
 

@@ -70,7 +70,7 @@ and transferable between worker processes.
 
 * 200+ unit and integration tests, including a detection matrix (24 ecosystems), a polyglot sample repository
   (Python, Spark, SQL, dbt, Java, TypeScript, Go, Scala, R, notebook, YAML, `.env`, OpenAPI, Terraform, shell,
-  docker-compose) with expected cross-language lineage, a secret-leak check across every output format and
+  docker-compose, Airflow, CloudFormation / SAM, Strimzi Kafka Connect) with expected cross-language lineage, a secret-leak check across every output format and
   sequential/parallel equivalence.
 * Stress tests on real projects (sqlglot, networkx, mypy - up to ~900 files in ~2s) used to tune precision:
   language scoping, shape-dependent filters without dynamic targets, library-prefixed dataframe readers and
@@ -82,7 +82,9 @@ and transferable between worker processes.
   (0.2, see section 5)
 * ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
 * ~~Cross-module call graphs for Python~~ (0.2, see section 6); JVM languages remain.
-* CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies.
+* ~~CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies~~ (0.2, see section 8), plus Kafka Connect.
+  Remaining: Step Functions state machines, AWS DMS tasks, Glue / BigQuery table definitions as a schema
+  provider, Dagster / Prefect, DAG factories.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -215,3 +217,54 @@ a layout version in `PRAGMA user_version`, payloads as compressed tagged JSON th
 instantiates whitelisted value objects. Unpickling would execute code from a directory CI restores or users
 share. Corrupt or locked databases degrade to a scan without the cache. Linking and graph building always
 run in full (milliseconds), which keeps cached results free of cross-file content.
+
+## 8. Infrastructure manifests, Kafka Connect and Airflow tasks (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Airflow OpenLineage provider: [macros](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.21.0/macros.html), [utils](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.10.0/_modules/airflow/providers/openlineage/utils/utils.html), [developer guide](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.1.0/guides/developer.html), [manual inlets / outlets](https://openlineage.io/docs/integrations/airflow/manual) | A task's OpenLineage job is named `<dag_id>.<task_id>` (task-group prefix included), the DAG run is its parent job; `inlets` / `outlets` (assets, `File`, `Table`) are reported when an operator has no extractor. |
+| Airflow [assets](https://airflow.apache.org/docs/apache-airflow/3.1.2/authoring-and-scheduling/assets.html), [asset scheduling](https://airflow.apache.org/docs/apache-airflow/3.0.0/authoring-and-scheduling/asset-scheduling.html), Astronomer on [`@asset`](https://www.astronomer.io/docs/learn/airflow-3/airflow-asset-decorator) and [datasets](https://www.astronomer.io/docs/learn/airflow-3/airflow-datasets) | `Dataset` became `Asset` in Airflow 3 (`uri`, `name`); `schedule=[...]` accepts lists and `|` / `&` expressions; `@asset` defines a DAG with one task that updates the asset. |
+| OpenLineage [job hierarchy](https://openlineage.io/docs/spec/job-hierarchy), [ParentRunFacet 1-1-0](https://openlineage.io/spec/facets/1-1-0/ParentRunFacet.json), [JobDependenciesRunFacet 1-0-1](https://openlineage.io/spec/facets/1-0-1/JobDependenciesRunFacet.json) | `run.facets.parent` holds `run.runId` and `job.{namespace,name}` of the parent; `jobDependencies` lists `upstream` / `downstream` jobs with `dependency_type` and `sequence_trigger_rule` (`FINISH_TO_START`). |
+| Kafka Connect lineage in [DataHub](https://docs.datahub.com/docs/generated/ingestion/sources/kafka-connect) ([lineage notes](https://docs.datahub.com/docs/metadata-ingestion/kafka_connect_lineage)) and [OpenMetadata](https://docs.open-metadata.org/latest/connectors/pipeline/kafkaconnect) | Catalogs derive connector lineage from configuration alone: source table -> topic via the connector's naming strategy, topic -> sink table / bucket / index; transforms other than the routing SMTs make lineage uncertain. |
+| Debezium [PostgreSQL](https://docs.confluent.io/kafka-connectors/debezium-postgres-source/current/postgres_source_connector_config.html) and [SQL Server](https://docs.confluent.io/kafka-connectors/debezium-sqlserver-source/current/sqlserver_source_connector_config.html) connectors, [DBZ-7460](https://issues.redhat.com/browse/DBZ-7460) | Topics are `<topic.prefix>.<schema>.<table>`; SQL Server adds the database (`<prefix>.<db>.<schema>.<table>`). Include lists are regular expressions - only literal entries name tables. |
+| Strimzi [`KafkaConnector` spec](https://docs.redhat.com/en/documentation/red_hat_streams_for_apache_kafka/2.7/html/streams_for_apache_kafka_api_reference/type-kafkaconnectorspec-reference), [topic names](https://docs.redhat.com/zh-cn/documentation/red_hat_streams_for_apache_kafka/2.7/html/deploying_and_managing_streams_for_apache_kafka_on_openshift/con-operator-topic-names-str), [Cloudera operator](https://docs.cloudera.com/csm-operator/1.7/kafka-connect-operations/topics/csm-op-connect-configuring-connectors.html) | `spec.class` + `spec.config` is a connector configuration; `KafkaTopic.spec.topicName` overrides `metadata.name`. |
+| CloudFormation [`Ref`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/intrinsic-function-reference-ref.html), [SNS topic](https://docs.amazonaws.cn/en_us/AWSCloudFormation/latest/TemplateReference/aws-resource-sns-topic.html), [SQS subscription](https://repost.aws/knowledge-center/sqs-sns-subscribe-cloudformation), Firehose [delivery stream](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-kinesisfirehose-deliverystream.html) and [extended S3 destination](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-kinesisfirehose-deliverystream-extendeds3destinationconfiguration.html) | `Ref` returns a resource's physical name (or URL / ARN, depending on the type); unnamed resources get generated names, so the logical id is the only stable identity. Firehose prefixes may contain `!{...}` expressions - the static part names the S3 location. |
+| Config Connector [resource ids](https://docs.cloud.google.com/config-connector/docs/how-to/managing-resources-with-resource-ids) and [references](https://docs.cloud.google.com/config-connector/docs/how-to/creating-resource-references); Crossplane [managed resources](https://docs.crossplane.io/v2.0/get-started/get-started-with-managed-resources) and [Upbound S3 `Bucket`](https://marketplace.upbound.io/providers/upbound/provider-aws/v1.3.0/resources/s3.aws.upbound.io/Bucket/v1beta1); [ACK](https://docs.aws.amazon.com/eks/latest/userguide/ack.html) ([adoption](https://aws-controllers-k8s.github.io/docs/guides/adoption)) | The cloud name is `spec.resourceID` (Config Connector), the `crossplane.io/external-name` annotation (Crossplane) or `spec.name` (ACK), each defaulting to `metadata.name`; references are `spec.<x>Ref.{name, external}`. |
+
+### ADR-17: Document interpreters return what they did not consume
+*Context:* configuration documents were analysed generically (URIs, `table:` keys), which misses structure
+(a Firehose delivery stream *moves* data) and produced noise (`!GetAtt` tags failed to load). *Decision:* a
+Strategy list of interpreters inside `ConfigFileExtractor`; the first that matches a document records its
+findings and returns `Part`s - the remainder, optionally scoped to a unit - for the generic analysis.
+Resource types, operators and connector classes are rows of dispatch tables. *Consequences:* unknown
+resources degrade to the previous behaviour instead of disappearing; a new resource type is usually one row.
+
+### ADR-18: One naming function for cloud datasets
+*Decision:* `domain/cloud.py` maps `(system, name, kind)` and ARNs / SQS URLs to dataset ids; Terraform,
+CloudFormation, Kubernetes and the URI resolver all use it. Relational tables moved by connectors use the SQL
+namespace (`warehouse`) so CDC and sink lineage meet SQL lineage. *Consequences:* the same queue declared in
+Terraform, referenced by ARN in a Lambda environment variable and consumed in Python is one node.
+
+### ADR-19: Co-occurrence inference per unit
+*Decision:* accesses carry `attributes["unit"]` (logical id, connector, Kubernetes object); the graph builder
+pairs unexplained writes only with reads of the same `(job, unit)`. *Consequences:* without units, a small
+template paired unrelated resources (7 inferred flows, 1 real, on a sample infrastructure set) and a large one
+exceeded the inference size guard and lost even its real flow; with units both infer exactly the real Lambda
+copy. The size guard now applies per unit. Code files have no unit and behave as before.
+
+### ADR-20: Airflow tasks are jobs, attributed by source span
+*Decision:* follow the provider's naming (`<dag_id>.<task_id>`) and give `Job` three non-identity fields:
+`path`, `parent`, `upstream`. Findings are moved to the innermost task span containing their line (operator
+call, `python_callable`, `@task` body); code outside any task stays with the file. The OpenLineage exporter
+emits `parent` and `jobDependencies` facets, the `DAG` / `TASK` job types of the Airflow integration and an
+event for every DAG, even one without inputs or outputs of its own; run ids stay `uuid5(namespace::name)`, so a
+task's parent run id equals its DAG's run id. *Consequences:* static lineage matches the jobs Airflow reports at runtime; a helper
+shared by two tasks is attributed to the file, not guessed. Dependencies through `>>` evaluate like Python
+(the expression's value is its right operand); task groups expand to their first / last tasks.
+
+### ADR-21: IAM grants are references, not data movement
+*Decision:* IAM policies, SAM policy templates and Lambda permissions produce `reference` accesses with the
+granted permission and principal as attributes (medium confidence), never reads or writes. *Consequences:*
+the inventory shows which function may touch which table, while flows stay limited to observed movement.

@@ -22,11 +22,27 @@
   keyed by content and scan context and reused while their dependency trace (table schemas looked up, imports
   resolved) still verifies; the schema catalog is cached as a whole. Safe whitelisting codec instead of
   pickle. `ScanResult.cache` and a "Cache" row in the scan summary.
+- CloudFormation / SAM templates (YAML and JSON, intrinsic functions resolved): data stores, Firehose,
+  event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables and
+  crawlers, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants.
+- Kubernetes resources of data operators: Strimzi `KafkaTopic` / `KafkaConnector`, AWS Controllers for
+  Kubernetes, Crossplane (AWS, GCP, Azure), Config Connector (Pub/Sub subscriptions with BigQuery / Cloud
+  Storage delivery, BigQuery jobs), CloudNativePG and Zalando Postgres.
+- Kafka Connect connectors (REST JSON, `.properties`, Strimzi): Debezium, JDBC, MongoDB, MirrorMaker 2 and
+  FileStream sources; JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP and
+  FileStream sinks; `RegexRouter` / `ByLogicalTableRouter` routing.
+- AWS ARNs and SQS queue URLs resolve to the same datasets as Terraform resources.
+- Airflow task jobs (`<dag_id>.<task_id>`) with parent DAG and upstream tasks; findings are attributed to the
+  task whose code produced them; `inlets` / `outlets`, asset schedules and `@asset`. The OpenLineage export
+  adds `parent` and `jobDependencies` run facets.
 
 ### Changed
 - JSON report schema 1.1: column mappings carry `type` (`DIRECT`/`INDIRECT`); dataset-level mappings have
   `"target": null`.
 - `LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` are `TRANSFORMATION`, not `AGGREGATION`.
+- JSON report: jobs may carry `path`, `parent` and `upstream`.
+- Co-occurrence inference pairs reads and writes only within one resource / connector / Kubernetes object of a
+  configuration document.
 
 ### Fixed
 - Statements with correlated subqueries, `HAVING` on a name that is both an alias and a column, or columns
