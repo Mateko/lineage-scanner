@@ -44,21 +44,22 @@ flowchart LR
   d20[("warehouse://mart.daily_pnl")]:::table
   d21[("warehouse://mart.daily_prices")]:::table
   d22[("warehouse://mart.daily_returns")]:::table
-  d23[("warehouse://mart.v_pnl_latest")]:::table
-  d24[("warehouse://oms.exec_reports")]:::table
-  d25[("warehouse://oms.fills")]:::table
-  d26[("warehouse://oms.orders")]:::table
-  d27[("warehouse://raw.eod_prices")]:::table
-  d28[("warehouse://raw.trades")]:::table
-  d29[("warehouse://ref.desks")]:::table
-  d30[("warehouse://ref.fx_rates")]:::table
-  d31[("warehouse://ref.instruments")]:::table
-  d32[("warehouse://risk.exposures")]:::table
-  d33[("warehouse://risk.var_inputs")]:::table
-  d34[("warehouse://staging.prices")]:::table
-  d35[("warehouse://stg_fills")]:::table
-  d36[("warehouse://ticks.quotes")]:::table
-  d37[("warehouse://ticks.quotes_stage")]:::table
+  d23[("warehouse://mart.v_desk_pnl")]:::table
+  d24[("warehouse://mart.v_pnl_latest")]:::table
+  d25[("warehouse://oms.exec_reports")]:::table
+  d26[("warehouse://oms.fills")]:::table
+  d27[("warehouse://oms.orders")]:::table
+  d28[("warehouse://raw.eod_prices")]:::table
+  d29[("warehouse://raw.trades")]:::table
+  d30[("warehouse://ref.desks")]:::table
+  d31[("warehouse://ref.fx_rates")]:::table
+  d32[("warehouse://ref.instruments")]:::table
+  d33[("warehouse://risk.exposures")]:::table
+  d34[("warehouse://risk.var_inputs")]:::table
+  d35[("warehouse://staging.prices")]:::table
+  d36[("warehouse://stg_fills")]:::table
+  d37[("warehouse://ticks.quotes")]:::table
+  d38[("warehouse://ticks.quotes_stage")]:::table
   d1 -->|"etl_prices.py"| d12
   d2 -->|"factor_model.R"| d5
   d8 -->|"etl_prices.py"| d1
@@ -68,25 +69,26 @@ flowchart LR
   d11 -->|"Exposure.scala"| d13
   d14 -->|"signals.ipynb"| d6
   d15 -->|"spark_risk.py"| d18
-  d15 -->|"spark_risk.py"| d32
+  d15 -->|"spark_risk.py"| d33
   d16 -->|"sync_drop.sh"| d3
-  d17 -->|"daily_pnl.sql"| d28
-  d18 -->|"spark_risk.py"| d33
-  d20 -->|"daily_pnl.sql"| d23
+  d17 -->|"daily_pnl.sql"| d29
+  d18 -->|"spark_risk.py"| d34
+  d20 -->|"mart.sql"| d23
+  d20 -->|"daily_pnl.sql"| d24
   d21 -->|"spark_risk.py"| d18
-  d21 -->|"spark_risk.py"| d32
+  d21 -->|"spark_risk.py"| d33
   d22 -->|"factor_model.R"| d5
-  d24 -->|"OrderRepository.java"| d25
-  d25 -->|"stg_fills.sql"| d35
-  d26 -->|"stg_fills.sql"| d35
-  d27 -->|"sync_drop.sh"| d34
-  d28 -->|"daily_pnl.sql"| d20
+  d25 -->|"OrderRepository.java"| d26
+  d26 -->|"stg_fills.sql"| d36
+  d27 -->|"stg_fills.sql"| d36
+  d28 -->|"sync_drop.sh"| d35
   d29 -->|"daily_pnl.sql"| d20
-  d30 -->|"Exposure.scala"| d13
-  d31 -->|"etl_prices.py"| d1
-  d34 -->|"etl_prices.py"| d21
-  d35 -->|"fct_positions.sql"| d19
-  d37 -->|"client.ts"| d36
+  d30 -->|"daily_pnl.sql"| d20
+  d31 -->|"Exposure.scala"| d13
+  d32 -->|"etl_prices.py"| d1
+  d35 -->|"etl_prices.py"| d21
+  d36 -->|"fct_positions.sql"| d19
+  d38 -->|"client.ts"| d37
 ```
 
 ### Data sources by kind
@@ -97,7 +99,7 @@ flowchart LR
 - **market_data**: 3
 - **object_store**: 10
 - **stream**: 4
-- **table**: 24
+- **table**: 25
 
 ### Inventory
 
@@ -149,10 +151,11 @@ flowchart LR
 | `kafka://quant-events` | stream | reference | infra/main.tf:9 | 0.90 |
 | `warehouse://exposures_v` | table | read, write | pipelines/spark_risk.py:9 | 0.90 |
 | `warehouse://fct_positions` | table | write, reference | dbt/models/marts/fct_positions.sql:1 | 0.90 |
-| `warehouse://mart.daily_pnl` | table | read, write | sql/daily_pnl.sql:2 | 0.90 |
+| `warehouse://mart.daily_pnl` | table | read, write, reference | sql/daily_pnl.sql:2 | 0.90 |
 | `warehouse://mart.daily_prices` | table | read, write | notebooks/signals.ipynb:4 | 0.90 |
 | `warehouse://mart.daily_returns` | table | read | research/factor_model.R:5 | 0.90 |
 | `warehouse://mart.oms_daily` | table | write | config/application.yml:14 | 0.90 |
+| `warehouse://mart.v_desk_pnl` | table | write | sql/ddl/mart.sql:8 | 0.90 |
 | `warehouse://mart.v_pnl_latest` | table | write | sql/daily_pnl.sql:13 | 0.90 |
 | `warehouse://oms.exec_reports` | table | read | services/oms/src/OrderRepository.java:19 | 0.90 |
 | `warehouse://oms.fills` | table | read, write, reference | dbt/models/staging/sources.yml:7 | 0.90 |
@@ -189,18 +192,19 @@ flowchart LR
 | `s3://vendor-drop/eod/latest.csv` | `file://data/raw/eod_latest.csv` | scripts/sync_drop.sh:3 | 0 | 0.90 |
 | `s3://vendor-drop/trades/2024` | `warehouse://raw.trades` | sql/daily_pnl.sql:16 | 0 | 0.90 |
 | `warehouse://exposures_v` | `warehouse://risk.var_inputs` | pipelines/spark_risk.py:10 | 2 | 0.90 |
-| `warehouse://mart.daily_pnl` | `warehouse://mart.v_pnl_latest` | sql/daily_pnl.sql:13 | 0 | 0.90 |
+| `warehouse://mart.daily_pnl` | `warehouse://mart.v_desk_pnl` | sql/ddl/mart.sql:8 | 4 | 0.90 |
+| `warehouse://mart.daily_pnl` | `warehouse://mart.v_pnl_latest` | sql/daily_pnl.sql:13 | 3 | 0.90 |
 | `warehouse://mart.daily_prices` | `warehouse://exposures_v` | pipelines/spark_risk.py:9 | 0 | 0.90 |
 | `warehouse://mart.daily_prices` | `warehouse://risk.exposures` | pipelines/spark_risk.py:8 | 0 | 0.90 |
 | `warehouse://mart.daily_returns` | `file://output/factor_exposures.csv` | research/factor_model.R:8 | 0 | 0.90 |
-| `warehouse://oms.exec_reports` | `warehouse://oms.fills` | services/oms/src/OrderRepository.java:19 | 3 | 0.90 |
-| `warehouse://oms.fills` | `warehouse://stg_fills` | dbt/models/staging/stg_fills.sql:1 | 4 | 0.90 |
-| `warehouse://oms.orders` | `warehouse://stg_fills` | dbt/models/staging/stg_fills.sql:1 | 1 | 0.90 |
+| `warehouse://oms.exec_reports` | `warehouse://oms.fills` | services/oms/src/OrderRepository.java:19 | 4 | 0.90 |
+| `warehouse://oms.fills` | `warehouse://stg_fills` | dbt/models/staging/stg_fills.sql:1 | 5 | 0.90 |
+| `warehouse://oms.orders` | `warehouse://stg_fills` | dbt/models/staging/stg_fills.sql:1 | 2 | 0.90 |
 | `warehouse://raw.eod_prices` | `warehouse://staging.prices` | scripts/sync_drop.sh:4 | 0 | 0.90 |
-| `warehouse://raw.trades` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 3 | 0.90 |
-| `warehouse://ref.desks` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 1 | 0.90 |
+| `warehouse://raw.trades` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 6 | 0.90 |
+| `warehouse://ref.desks` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 3 | 0.90 |
 | `warehouse://ref.fx_rates` | `s3://quant-lake/risk/exposure_usd` | risk/Exposure.scala:6 | 0 | 0.90 |
 | `warehouse://ref.instruments` | `file://data/curated/prices/{day}.parquet` | pipelines/etl_prices.py:33 | 0 | 0.60 |
-| `warehouse://staging.prices` | `warehouse://mart.daily_prices` | pipelines/etl_prices.py:37 | 0 | 0.90 |
-| `warehouse://stg_fills` | `warehouse://fct_positions` | dbt/models/marts/fct_positions.sql:1 | 4 | 0.90 |
+| `warehouse://staging.prices` | `warehouse://mart.daily_prices` | pipelines/etl_prices.py:37 | 1 | 0.90 |
+| `warehouse://stg_fills` | `warehouse://fct_positions` | dbt/models/marts/fct_positions.sql:1 | 5 | 0.90 |
 | `warehouse://ticks.quotes_stage` | `warehouse://ticks.quotes` | services/marketdata/client.ts:10 | 3 | 0.60 |

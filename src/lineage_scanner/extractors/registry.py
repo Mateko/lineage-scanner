@@ -20,6 +20,7 @@ from lineage_scanner.analysis.code.rules import (
     without_disabled,
 )
 from lineage_scanner.analysis.sql.analyzer import SqlAnalyzer
+from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.analysis.sql.mapper import SqlLineageMapper
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import SourceFile
@@ -61,20 +62,21 @@ class ExtractorRegistry:
         return next((e for e in self._extractors if e.supports(file, head)), None)
 
     @classmethod
-    def create(cls, config: ScanConfig, project: str) -> ExtractorRegistry:
-        context = build_context(config, project)
+    def create(cls, config: ScanConfig, project: str, catalog: SchemaCatalog | None = None) -> ExtractorRegistry:
+        context = build_context(config, project, catalog)
         factories: list[ExtractorFactory] = list(BUILTIN_EXTRACTORS)
         if config.load_plugins:
             factories.extend(_plugin_factories())
         return cls(factory(context) for factory in factories)
 
 
-def build_context(config: ScanConfig, project: str) -> ExtractionContext:
+def build_context(config: ScanConfig, project: str, catalog: SchemaCatalog | None = None) -> ExtractionContext:
     """Composition root: instantiate and wire every shared service once."""
     resolver = DatasetResolver(sql_namespace=config.sql_namespace)
     call_rules, assignment_rules = collect_rules(config)
     engine = RuleEngine(call_rules, assignment_rules)
-    sql = SqlLineageMapper(SqlAnalyzer(config.sql_dialect, column_lineage=config.column_lineage), resolver)
+    analyzer = SqlAnalyzer(config.sql_dialect, column_lineage=config.column_lineage, catalog=catalog)
+    sql = SqlLineageMapper(analyzer, resolver)
     classifier = LiteralClassifier(resolver)
     code = CodeAnalyzer(
         engine,

@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 20
+    assert result.graph.files_scanned == len(result.files) == 21
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -125,7 +125,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 20
+    assert json.loads(report.read_text())["stats"]["files"] == 21
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output
@@ -142,3 +142,30 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
         outcome = runner.invoke(app, command)
         assert outcome.exit_code == 0, (command, outcome.output)
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
+
+
+def test_schema_aware_lineage_from_repository_ddl(result: ScanResult) -> None:
+    relation = result.catalog.lookup("mart.daily_pnl")
+    assert relation is not None and relation.columns == ("trade_date", "desk", "pnl")
+    (flow,) = result.graph.flows_between("warehouse://mart.daily_pnl", "warehouse://mart.v_desk_pnl")
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} == {
+        ("trade_date", "trade_date", "IDENTITY"),
+        ("desk", "desk", "IDENTITY"),
+        ("pnl", "pnl", "IDENTITY"),
+        ("", "desk", "FILTER"),
+    }
+
+
+def test_cli_accepts_schema_files(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "etl.sql").write_text("INSERT INTO mart.out SELECT * FROM raw.trades", encoding="utf-8")
+    schema = tmp_path / "schema.yml"
+    schema.write_text("raw:\n  trades: [sym, qty]\n", encoding="utf-8")
+    outcome = CliRunner().invoke(
+        app, ["scan", str(repo), "-o", str(tmp_path / "out"), "-f", "json", "-q", "--schema", str(schema)]
+    )
+    assert outcome.exit_code == 0, outcome.output
+    report = json.loads((tmp_path / "out" / "lineage.json").read_text(encoding="utf-8"))
+    (flow,) = report["flows"]
+    assert {c["target"] for c in flow["columns"]} == {"sym", "qty"}

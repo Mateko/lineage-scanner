@@ -19,7 +19,7 @@ from typing import Any, Final
 
 from lineage_scanner import __version__
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.domain.models import Dataset, Flow, Job
+from lineage_scanner.domain.models import DATASET_LEVEL, Dataset, Flow, Job
 from lineage_scanner.exporters.base import ExportContext, Exporter
 
 PRODUCER: Final = f"urn:lineage-scanner:{__version__}"
@@ -95,36 +95,52 @@ class OpenLineageExporter(Exporter):
 
     @staticmethod
     def _output_facets(dataset: Dataset, flows: Iterable[Flow]) -> dict[str, Any]:
-        fields: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        """``schema`` + ``columnLineage`` facets of an output dataset.
+
+        Per-column dependencies go to ``fields``; dataset-wide INDIRECT ones (filters, joins, grouping,
+        sorting) to the facet's ``dataset`` list, as the spec recommends over repeating them for every field.
+        Each input field appears once per output field with all of its transformations.
+        """
+        fields: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = defaultdict(dict)
         for flow in flows:
             if flow.target.id != dataset.id:
                 continue
             for column in flow.columns:
-                fields[column.target_column].append(
-                    {
-                        "namespace": flow.source.namespace,
-                        "name": flow.source.name,
-                        "field": column.source_column,
-                        "transformations": [
-                            {
-                                "type": "DIRECT",
-                                "subtype": column.transformation.value,
-                                "description": "",
-                                "masking": False,
-                            }
-                        ],
-                    }
-                )
+                key = (flow.source.namespace, flow.source.name, column.source_column)
+                transformation = {
+                    "type": column.transformation.lineage_type,
+                    "subtype": column.transformation.value,
+                    "description": "",
+                    "masking": False,
+                }
+                transformations = fields[column.target_column].setdefault(key, [])
+                if transformation not in transformations:
+                    transformations.append(transformation)
         if not fields:
             return {}
-        return {
-            "schema": {"_producer": PRODUCER, "_schemaURL": _SCHEMA, "fields": [{"name": name} for name in fields]},
-            "columnLineage": {
-                "_producer": PRODUCER,
-                "_schemaURL": _COLUMN_LINEAGE,
-                "fields": {name: {"inputFields": inputs} for name, inputs in fields.items()},
-            },
+        dataset_level = fields.pop(DATASET_LEVEL, {})
+        facet: dict[str, Any] = {
+            "_producer": PRODUCER,
+            "_schemaURL": _COLUMN_LINEAGE,
+            "fields": {name: {"inputFields": _input_fields(inputs)} for name, inputs in fields.items()},
         }
+        if dataset_level:
+            facet["dataset"] = _input_fields(dataset_level)
+        facets: dict[str, Any] = {"columnLineage": facet}
+        if fields:
+            facets["schema"] = {
+                "_producer": PRODUCER,
+                "_schemaURL": _SCHEMA,
+                "fields": [{"name": name} for name in fields],
+            }
+        return facets
+
+
+def _input_fields(inputs: dict[tuple[str, str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    return [
+        {"namespace": namespace, "name": name, "field": field, "transformations": transformations}
+        for (namespace, name, field), transformations in inputs.items()
+    ]
 
 
 def _dataset(dataset: Dataset, facets: dict[str, Any] | None = None) -> dict[str, Any]:

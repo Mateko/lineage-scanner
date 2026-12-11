@@ -8,16 +8,18 @@ questions without running anything:
 
 1. **Where does data come from and go to?** An inventory of every database, table, file, bucket, API, topic,
    queue and market-data feed the code touches, with exact file:line evidence.
-2. **How does it flow?** A lineage graph (`dataset -> dataset`) with column-level mappings for SQL, cross-language
-   joins on shared datasets, impact analysis and OpenLineage export.
+2. **How does it flow?** A lineage graph (`dataset -> dataset`) with schema-aware column-level lineage for SQL
+   (direct *and* indirect: filters, joins, grouping, windows, conditions), cross-language joins on shared
+   datasets, impact analysis and OpenLineage export.
 
 ```text
 $ lineage-scan scan ./platform -f html -f openlineage
  lineage-scanner - platform (0.1s)
- Files scanned             20
- Data sources (datasets)   68
- Lineage flows             37
- Column mappings           21
+ Files scanned             21
+ Data sources (datasets)   69
+ Lineage flows             38
+ Column mappings           38
+ Known table schemas        5
 ```
 
 Built with quant / trading platforms in mind: Bloomberg, Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link,
@@ -45,8 +47,12 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   dependency-free universal lexer. Both produce the same intermediate `CodeModel`, so ~300 declarative rules
   work everywhere.
 - **Real SQL lineage.** [sqlglot](https://github.com/tobymao/sqlglot) parses 20+ dialects: sources, targets, CTEs,
-  `MERGE`, `COPY`, `read_parquet()`, views, `SELECT INTO`, and column lineage classified as `IDENTITY`,
-  `TRANSFORMATION` or `AGGREGATION`. dbt `ref()`/`source()`/`config()` and Jinja are understood.
+  `MERGE`, `UPDATE`, `COPY`, `read_parquet()`, views, `SELECT INTO`. Column lineage follows the OpenLineage
+  model: DIRECT (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) and INDIRECT (`FILTER`, `JOIN`, `GROUP_BY`,
+  `SORT`, `WINDOW`, `CONDITIONAL`). dbt `ref()`/`source()`/`config()` and Jinja are understood.
+- **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
+  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, or files you pass with
+  `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
 - **Data-flow, not just grep.** Constant propagation (f-strings, `os.path.join`, `Path /`, `.format`,
   `os.getenv` defaults, concatenated Java strings), instance tracking (`s3 = boto3.client("s3")`), and taint
   analysis with inter-procedural function summaries connect `read -> transform -> write` across helper functions.
@@ -80,6 +86,9 @@ lineage-scan scan path/to/repo
 
 # Pick formats, SQL dialect and confidence threshold
 lineage-scan scan . -f html -f openlineage -f mermaid --dialect snowflake --min-confidence 0.6 -o out/
+
+# Expand SELECT * with warehouse schemas (dbt artifacts, information_schema CSV, JSON/YAML, DDL)
+lineage-scan scan . --schema dbt/target/catalog.json --schema exports/columns.csv
 
 # Quick inventory in the terminal (or --json for scripting)
 lineage-scan inventory . --kind market_data
@@ -164,8 +173,46 @@ flowchart LR
   LG --> X[Exporters<br/>JSON - OpenLineage - HTML - Mermaid - DOT - CSV - MD]
 ```
 
+Before extraction, a **schema pre-pass** builds a catalog of table schemas (see
+[Schema-aware column lineage](#schema-aware-column-lineage)); every SQL analyzer in every worker process
+uses it.
+
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
 [docs/RESEARCH.md](docs/RESEARCH.md) for the research and design decisions behind it.
+
+### Schema-aware column lineage
+
+Column lineage is only as good as what is known about the tables involved. The scanner collects schemas from,
+in order of trust (a more trusted source replaces a less trusted one for the same table):
+
+| Source | Trust | Notes |
+|---|---|---|
+| dbt `target/catalog.json` | warehouse | found next to every `dbt_project.yml`, although `target/` is not scanned |
+| DDL column lists, `--schema` / `schema_files` | declared | JSON/YAML (`{table: [cols]}`, `{table: {col: type}}`, nested `{db: {table: ...}}`), `information_schema.columns` CSV, `.sql` dumps, dbt artifacts |
+| views, CTAS, dbt models | inferred | output columns derived in dependency order, so `*` expands through chains |
+| dbt properties YAML, `manifest.json` | documented | often partial; used when nothing better is known |
+
+Names are matched exactly, then by a unique suffix (`trades` finds `raw.trades`); ambiguous names resolve to
+nothing rather than to a guess. A query that qualifies a column with a table's alias (`f.code`) proves the
+column exists, so partial schemas are completed on the fly.
+
+```sql
+INSERT INTO mart.pos
+WITH f AS (SELECT sym, CASE WHEN side = 'B' THEN qty ELSE -qty END AS sq, ts FROM trades WHERE status = 'FILLED')
+SELECT sym, SUM(sq) AS pos, LAG(sq) OVER (PARTITION BY sym ORDER BY ts) AS prev FROM f GROUP BY sym, sq, ts
+```
+
+| Output column | Source column | Type | Subtype |
+|---|---|---|---|
+| `pos` | `trades.qty` | DIRECT | AGGREGATION |
+| `pos` | `trades.side` | INDIRECT | CONDITIONAL |
+| `prev` | `trades.sym`, `trades.ts` | INDIRECT | WINDOW |
+| *(whole dataset)* | `trades.status` | INDIRECT | FILTER |
+| *(whole dataset)* | `trades.sym`, `trades.qty`, `trades.side`, `trades.ts` | INDIRECT | GROUP_BY |
+
+Dataset-wide dependencies are exported in the OpenLineage facet's `dataset` list (as the spec recommends) and
+with `"target": null` in `lineage.json`. `MERGE` and `UPDATE` get column lineage too: each `WHEN` branch /
+`SET` list is analysed as a query, the merge condition yields `JOIN` and `WHEN ... AND` conditions `FILTER`.
 
 ### Confidence
 
@@ -182,7 +229,7 @@ Every access and flow carries a confidence score so consumers can choose precisi
 | Format | File | Use |
 |---|---|---|
 | `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
-| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list) |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
@@ -214,6 +261,9 @@ infer_cooccurrence: true           # low-confidence flows for unexplained writes
 workers: 8
 rule_files: [lineage-rules.yml]
 disabled_rules: ["generic.*"]      # glob over rule ids, see `lineage-scan rules`
+column_lineage: true
+infer_schemas: true                # learn schemas from DDL / dbt in the repository (--no-schema-inference)
+schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
 ```
 
 A complete example lives in [examples/.lineage-scanner.yml](examples/.lineage-scanner.yml).
@@ -247,6 +297,8 @@ acme = "acme_lineage:rules"            # callable returning CallRule / Assignmen
 cobol = "acme_lineage:CobolExtractor"  # Extractor subclass (takes ExtractionContext)
 [project.entry-points."lineage_scanner.exporters"]
 collibra = "acme_lineage:CollibraExporter"
+[project.entry-points."lineage_scanner.schema_providers"]
+glue = "acme_lineage:GlueSchemaProvider"  # SchemaProvider subclass (takes the SqlAnalyzer)
 ```
 
 ## Limitations
@@ -258,7 +310,8 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - Data-flow is intra-file: functions are linked through summaries inside a module; across modules, datasets are
   joined by identity (the same table/path/topic), not by call graphs.
 - Branches are not modelled (straight-line, last-assignment-wins semantics).
-- `SELECT *` column lineage requires schema information, which is not inferred.
+- `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
+  column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
 
 ## Development

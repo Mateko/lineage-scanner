@@ -66,6 +66,18 @@ def scan(
     include: Annotated[list[str] | None, typer.Option(help="Only scan matching globs (repeatable).")] = None,
     exclude: Annotated[list[str] | None, typer.Option(help="Skip matching globs (repeatable).")] = None,
     rules: Annotated[list[Path] | None, typer.Option("--rules", exists=True, help="Extra YAML rule file.")] = None,
+    schemas: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--schema",
+            exists=True,
+            dir_okay=False,
+            help="Table schemas (repeatable): dbt catalog/manifest, JSON/YAML mapping, information_schema CSV, DDL.",
+        ),
+    ] = None,
+    no_schema_inference: Annotated[
+        bool, typer.Option("--no-schema-inference", help="Do not learn schemas from DDL / dbt files in PATH.")
+    ] = False,
     project: Annotated[str | None, typer.Option(help="Job namespace (default: folder name).")] = None,
     no_gitignore: Annotated[bool, typer.Option("--no-gitignore", help="Ignore .gitignore files.")] = False,
     no_dynamic: Annotated[bool, typer.Option("--no-dynamic", help="Hide runtime-only sources.")] = False,
@@ -83,6 +95,8 @@ def scan(
         "include": tuple(include) if include else None,
         "exclude": tuple(exclude) if exclude else None,
         "rule_files": tuple(rules) if rules else None,
+        "schema_files": tuple(schemas) if schemas else None,
+        "infer_schemas": False if no_schema_inference else None,
         "project": project,
         "respect_gitignore": False if no_gitignore else None,
         "include_dynamic": False if no_dynamic else None,
@@ -272,7 +286,7 @@ def _print_summary(result: ScanResult) -> None:
     for label, value in (
         ("Files scanned", stats.files), ("Data sources (datasets)", stats.datasets), ("Accesses", stats.accesses),
         ("Lineage flows", stats.flows), ("Column mappings", stats.column_mappings),
-        ("Diagnostics", stats.diagnostics),
+        ("Known table schemas", len(result.catalog)), ("Diagnostics", stats.diagnostics),
     ):  # fmt: skip
         table.add_row(label, str(value))
     for kind, count in stats.datasets_by_kind.items():

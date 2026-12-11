@@ -14,7 +14,10 @@ def test_dbt_model_becomes_relation_with_column_lineage(extract_file: ExtractFil
     assert ids(result, "write") == {"warehouse://fct_orders"}
     assert ids(result, "read") == {"warehouse://stg_orders", "warehouse://oms.fills"}
     (flow,) = [f for f in result.flows if f.source.id == "warehouse://oms.fills"]
-    assert [(c.target_column, c.source_column) for c in flow.columns] == [("qty", "qty")]
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} == {
+        ("qty", "qty", "AGGREGATION"),
+        ("", "order_id", "JOIN"),
+    }
     assert all(a.attributes.get("materialized") == "table" for a in result.accesses)
 
 

@@ -11,11 +11,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, SourceFile
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import Diagnostic, ExtractionResult, Severity, SourceLocation
 from lineage_scanner.extractors.registry import ExtractorRegistry
+from lineage_scanner.schemas.collector import SchemaCollection, SchemaCollector
 
 _HEAD_BYTES: Final = 4096
 _PARALLEL_THRESHOLD: Final = 24
@@ -32,6 +34,7 @@ class ScanResult:
     results: tuple[ExtractionResult, ...]
     duration_seconds: float
     files: tuple[SourceFile, ...] = field(default=())
+    catalog: SchemaCatalog = field(default_factory=SchemaCatalog)
 
 
 class Scanner:
@@ -61,9 +64,10 @@ class Scanner:
             raise FileNotFoundError(root)
         project = self._config.project_name(root)
         files = self.discover(root)
-        results = list(self._extract_all(files, project, progress))
+        schemas = self.collect_schemas(files)
+        results = list(self._extract_all(files, project, schemas.catalog, progress))
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
-        graph = builder.add_all(results).build()
+        graph = builder.add_all(results).add_diagnostics(schemas.diagnostics).build()
         if self._config.min_confidence > 0:
             graph = graph.filtered(self._config.min_confidence)
         return ScanResult(
@@ -73,21 +77,29 @@ class Scanner:
             results=tuple(results),
             duration_seconds=time.perf_counter() - started,
             files=tuple(files),
+            catalog=schemas.catalog,
         )
 
+    def collect_schemas(self, files: list[SourceFile]) -> SchemaCollection:
+        """Table schemas known before extraction (explicit schema files + repository, see ``infer_schemas``)."""
+        if not self._config.column_lineage:
+            return SchemaCollection(SchemaCatalog())
+        collector = SchemaCollector.create(self._config.sql_dialect, load_plugins=self._config.load_plugins)
+        return collector.collect(files if self._config.infer_schemas else (), self._config.schema_files)
+
     def _extract_all(
-        self, files: list[SourceFile], project: str, progress: ProgressCallback | None
+        self, files: list[SourceFile], project: str, catalog: SchemaCatalog, progress: ProgressCallback | None
     ) -> Iterator[ExtractionResult]:
         workers = self._config.workers or os.cpu_count() or 1
         if workers <= 1 or len(files) < _PARALLEL_THRESHOLD:
-            registry = ExtractorRegistry.create(self._config, project)
+            registry = ExtractorRegistry.create(self._config, project, catalog)
             for file in files:
                 yield extract_file(registry, file)
                 if progress:
                     progress(file)
             return
         with ProcessPoolExecutor(
-            max_workers=workers, initializer=_init_worker, initargs=(self._config, project)
+            max_workers=workers, initializer=_init_worker, initargs=(self._config, project, catalog)
         ) as pool:
             chunk = max(1, min(32, len(files) // (workers * 4) or 1))
             for file, result in zip(files, pool.map(_worker_extract, files, chunksize=chunk), strict=True):
@@ -118,9 +130,9 @@ def extract_file(registry: ExtractorRegistry, file: SourceFile) -> ExtractionRes
 _WORKER_REGISTRY: ExtractorRegistry | None = None
 
 
-def _init_worker(config: ScanConfig, project: str) -> None:
+def _init_worker(config: ScanConfig, project: str, catalog: SchemaCatalog) -> None:
     global _WORKER_REGISTRY  # noqa: PLW0603 - per-process cache initialised once by the pool
-    _WORKER_REGISTRY = ExtractorRegistry.create(config, project)
+    _WORKER_REGISTRY = ExtractorRegistry.create(config, project, catalog)
 
 
 def _worker_extract(file: SourceFile) -> ExtractionResult:

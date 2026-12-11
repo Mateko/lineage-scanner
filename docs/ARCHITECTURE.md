@@ -12,11 +12,13 @@ flowchart TB
   end
   subgraph App["Application"]
     SC[pipeline.Scanner<br/>facade + process pool]
+    COL[schemas.SchemaCollector<br/>pre-pass]
     REG[extractors.registry<br/>composition root]
   end
   subgraph Ports["Ports"]
     EXT[[Extractor]]
     FE[[Frontend]]
+    SP[[SchemaProvider]]
     EXP[[Exporter]]
   end
   subgraph Domain["Domain (pure)"]
@@ -29,9 +31,12 @@ flowchart TB
     X1[Code / SQL / Notebook / Config / ApiSpec / Terraform / Shell extractors]
     X2[python-ast / tree-sitter / lexical frontends]
     X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown]
+    X4[SQL DDL / dbt properties / dbt project artifacts + seeds]
   end
   CLI --> SC
   API --> SC
+  SC --> COL --> SP
+  X4 -.implements.-> SP
   SC --> REG --> EXT
   X1 -.implements.-> EXT
   X2 -.implements.-> FE
@@ -46,9 +51,10 @@ flowchart TB
 | Layer | Package | Depends on | Responsibility |
 |---|---|---|---|
 | Domain | `domain/` | stdlib, networkx | Immutable value objects, dataset naming, secret redaction, graph aggregate and traversal |
-| Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage, literal classification, data-flow |
+| Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage and schema catalog, literal classification, data-flow |
+| Schemas | `schemas/` | analysis, discovery | Learn table schemas from repository files and schema documents before extraction |
 | Extraction | `extractors/` | analysis, domain | Map a file family to accesses/flows; registry wires shared services |
-| Application | `pipeline/` | extractors, discovery, domain | Orchestrate discovery -> parallel extraction -> graph |
+| Application | `pipeline/` | schemas, extractors, discovery, domain | Orchestrate discovery -> schema pre-pass -> parallel extraction -> graph |
 | Presentation | `exporters/`, `cli/` | domain | Render graphs, user interface |
 
 ## Design patterns and principles
@@ -57,14 +63,14 @@ flowchart TB
 |---|---|---|
 | Hexagonal architecture | whole project | Parsers and formats change; the domain does not |
 | Value objects (frozen, slotted dataclasses) | `domain/models.py` | Hashable, de-duplicable, safe to share across processes |
-| Strategy | `Frontend`, `Exporter`, `ModeStrategy`, `ValueFilter` | Interchangeable algorithms chosen at runtime |
+| Strategy | `Frontend`, `Exporter`, `SchemaProvider`, `ModeStrategy`, `ValueFilter` | Interchangeable algorithms chosen at runtime |
 | Adapter | tree-sitter / lexical / `ast` frontends -> `CodeModel` | One downstream analysis for every language |
 | Chain of responsibility | `ExtractorRegistry.select` | The most specific extractor (OpenAPI before generic YAML) wins |
 | Interpreter / data-driven rules | `CallRule` + `RuleEngine` | New libraries are data, not code (Open/Closed) |
 | Facade | `Scanner`, `lineage_scanner.scan()` | One call hides discovery, pooling and graph building |
-| Builder | `LineageGraphBuilder` | Incremental merge, de-duplication, inference before freezing |
+| Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
-| Plugin (entry points) | rules, extractors, exporters | Extension without forking |
+| Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
 
 SOLID in practice: every extractor/exporter has a single reason to change; adding rules or formats never
 edits the engine; extractors depend on the `ExtractionContext` abstraction; ports are narrow (`supports` /
@@ -78,7 +84,7 @@ classDiagram
   class Job { namespace; name; language }
   class Access { dataset; mode; job; location; detector; confidence; evidence; attributes }
   class Flow { source; target; job; location; detector; confidence; columns }
-  class ColumnMapping { target_column; source_column; transformation }
+  class ColumnMapping { target_column; source_column; transformation; is_dataset_level }
   Access --> Dataset
   Access --> Job
   Flow --> Dataset : source
@@ -91,6 +97,9 @@ classDiagram
 * `Access.mode` is `read`, `write`, `read_write` or `reference` (declared but not exercised: configs, IaC,
   connection objects).
 * A `Job` is a source file; functions/cells are recorded in `Access.attributes["scope"|"cell"]`.
+* `ColumnMapping.transformation` is an OpenLineage subtype; `TransformationType.lineage_type` gives `DIRECT` or
+  `INDIRECT`. A mapping whose `target_column` is `DATASET_LEVEL` (empty) affects the whole target (filters,
+  joins, grouping, sorting) and maps onto the facet's `dataset` list.
 
 ## Code analysis pipeline
 
@@ -106,8 +115,8 @@ classDiagram
 2. **RuleEngine** indexes rules by the last callee segment, evaluates the highest-priority tier that yields a
    target, resolves templates (`"s3://{Bucket}/{Key|1}"`) and the access mode.
 3. **SQL** found in arguments goes through `SqlLineageMapper` -> `SqlAnalyzer` (sqlglot): statement splitting
-   with line numbers, dialect fallbacks, shape per statement type, column lineage via `sqlglot.lineage`, regex
-   fallback.
+   with line numbers, dialect fallbacks, shape per statement type, column lineage via `ColumnLineageResolver`
+   (see below), regex fallback.
 4. **LiteralClassifier** reports unconsumed literals that are URIs, connection strings, SQL or data paths.
 5. **DataflowAnalyzer** propagates taint (sets of datasets and symbolic parameters) through events; function
    summaries (`returns`, `writes depending on params`) are iterated to a fixpoint, giving inter-procedural
@@ -115,11 +124,59 @@ classDiagram
 6. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
    low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
 
+## Schema pre-pass and column lineage
+
+```mermaid
+flowchart LR
+  F[discovered files] --> P{SchemaProvider<br/>first that supports}
+  S[--schema files] --> R[read_schema_file]
+  P -->|relations| B[SchemaCatalogBuilder]
+  R --> B
+  P -->|definitions: CTAS, views, dbt models| T[topological order]
+  T -->|output columns via qualify| B
+  B --> C[(SchemaCatalog<br/>immutable, picklable)]
+  C --> W[SqlAnalyzer in every worker]
+```
+
+1. **Collect.** `SqlSchemaProvider` (DDL column lists; CTAS/views/dbt models as *definitions*),
+   `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
+   seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned) and explicit schema files.
+   Each relation carries a `SchemaOrigin`; the most trustworthy one wins (catalog > declared > inferred >
+   documented), independent of file order.
+2. **Resolve.** Definitions are processed in dependency order (`graphlib`), each one's output columns computed
+   with the catalog built so far, so `SELECT *` expands through chains of views and models. A few extra passes
+   cover dependencies that only match after name normalisation.
+3. **Look up.** Names match exactly, then by a *unique* suffix. For each query, `sqlglot_mapping` builds a
+   sqlglot schema keyed by the table names *as written in the query*, padded with a placeholder to a uniform
+   depth (sqlglot rejects mixed `t` / `db.t` nesting); columns the query qualifies with a table's alias are
+   added, which completes partial (documented) schemas.
+
+`ColumnLineageResolver` qualifies a query once and reuses the scope tree:
+
+* **DIRECT** - `sqlglot.lineage` paths from each output column to base-table columns, classified
+  `IDENTITY` / `TRANSFORMATION` / `AGGREGATION` (navigation window functions such as `LAG` are not
+  aggregations, although sqlglot models them as `AggFunc`).
+* **Per-column INDIRECT** - along each path, the referenced column's occurrences inside the parent expression
+  are inspected; if *all* of them sit in a `CASE`/`IF` condition or an aggregate `FILTER` (`CONDITIONAL`), or
+  in a window `PARTITION BY`/`ORDER BY` (`WINDOW`), the path is indirect. A column used as a value anywhere
+  stays direct.
+* **Dataset-level INDIRECT** - for every scope (CTEs and subqueries included): `WHERE`/`HAVING`/`QUALIFY`
+  (`FILTER`), `JOIN ... ON` (`JOIN`), `GROUP BY` and `ORDER BY`, plus the projections of subqueries used in
+  those clauses. Columns are traced through CTEs/derived tables to base tables; correlated references resolve
+  in enclosing scopes.
+* **DML** - `MERGE` `WHEN` branches and `UPDATE ... SET` lists are rewritten into synthetic `SELECT`s
+  (`<value> AS <column> FROM <source> JOIN <target> ON <cond> WHERE <when-cond>`), so the same resolver handles
+  them.
+* **Fallbacks** - sqlglot refuses to guess on ambiguous names without schemas; the resolver retries with
+  innermost-scope qualification of single-source subqueries, then without alias-reference expansion, then
+  without schemas.
+
 ## Concurrency
 
 `Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
-builds its registry once (pool initializer). Results are plain picklable value objects; `Attributes` is a
-custom immutable mapping precisely because `MappingProxyType` cannot be pickled.
+builds its registry once (pool initializer), receiving the `SchemaCatalog` from the pre-pass. Results are plain
+picklable value objects; `Attributes` is a custom immutable mapping precisely because `MappingProxyType` cannot
+be pickled.
 
 ## Error handling
 

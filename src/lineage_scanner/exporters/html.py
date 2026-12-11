@@ -211,7 +211,7 @@ _TEMPLATE: Final = """<!doctype html>
     section("Upstream", walk(id, incoming, "source"), x => el("li", x));
     section("Downstream (impact)", walk(id, outgoing, "target"), x => el("li", x));
     section("Accesses", d.accesses, a => el("li", `${a.mode} - ${a.location} - ${a.detector} (${a.confidence})`));
-    const cols = (incoming[id] || []).flatMap(f => f.columns.map(c => `${c[0]} <- ${f.source}.${c[1]} [${c[2]}]`));
+    const cols = (incoming[id] || []).flatMap(f => f.columns.map(c => `${c[0] || "(all rows)"} <- ${f.source}.${c[1]} [${c[2]}]`));
     if (cols.length) section("Column lineage", cols, x => el("li", x));
   }
 
@@ -235,7 +235,7 @@ _TEMPLATE: Final = """<!doctype html>
     const q = $("#flowsearch").value.toLowerCase();
     const rows = DATA.flows.filter(f => (f.source + f.target + f.location).toLowerCase().includes(q));
     renderTable("#flowtable", rows, f => [codeCell(f.source), codeCell(f.target), el("td", f.location, "muted"),
-      el("td", f.columns.map(c => `${c[0]}<-${c[1]}`).join(", ")), numCell(f.confidence)]);
+      el("td", f.columns.map(c => `${c[0] || "*"}<-${c[1]}${c[0] ? "" : " (" + c[2] + ")"}`).join(", ")), numCell(f.confidence)]);
   }
   renderTable("#diagtable", DATA.diagnostics, d => [el("td", d.location), el("td", d.severity), el("td", d.message)]);
   $("#invsearch").addEventListener("input", renderInventory); $("#kindfilter").addEventListener("change", renderInventory);

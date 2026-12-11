@@ -7,6 +7,7 @@ from typing import Any, Final
 from lineage_scanner import __version__
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import (
+    DATASET_LEVEL,
     Access,
     AccessMode,
     ColumnMapping,
@@ -21,7 +22,7 @@ from lineage_scanner.domain.models import (
     freeze_attributes,
 )
 
-SCHEMA_VERSION: Final = "1.0"
+SCHEMA_VERSION: Final = "1.1"  # 1.1: INDIRECT transformations, dataset-level mappings
 
 
 def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -66,7 +67,12 @@ def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None
                 "detector": f.detector,
                 "confidence": round(f.confidence, 3),
                 "columns": [
-                    {"target": c.target_column, "source": c.source_column, "transformation": c.transformation.value}
+                    {
+                        "target": None if c.is_dataset_level else c.target_column,
+                        "source": c.source_column,
+                        "type": c.transformation.lineage_type,
+                        "transformation": c.transformation.value,
+                    }
                     for c in f.columns
                 ],
             }
@@ -110,7 +116,7 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
             detector=item["detector"],
             confidence=float(item["confidence"]),
             columns=tuple(
-                ColumnMapping(c["target"], c["source"], TransformationType(c["transformation"]))
+                ColumnMapping(c.get("target") or DATASET_LEVEL, c["source"], TransformationType(c["transformation"]))
                 for c in item.get("columns", [])
             ),
         )

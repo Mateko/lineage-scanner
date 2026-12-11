@@ -1,6 +1,7 @@
 # Research and design decisions
 
 Research carried out before implementation (December 2026), the options considered and the decisions taken.
+Section 5 covers the research for 0.2 (schema-aware and indirect column lineage).
 
 ## 1. Landscape
 
@@ -77,8 +78,61 @@ and transferable between worker processes.
 
 ## 4. Roadmap
 
-* Schema-aware column lineage (`SELECT *` expansion) from dbt `catalog.json`, information_schema dumps or DDL.
-* `INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.
+* ~~Schema-aware column lineage (`SELECT *` expansion) from dbt `catalog.json`, information_schema dumps or DDL.~~
+  (0.2, see section 5)
+* ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
 * Cross-module call graphs for Python and JVM.
 * CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies.
 * Incremental scans with a content-hash cache.
+
+## 5. Schema-aware and indirect column lineage (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [OpenLineage column lineage facet](https://openlineage.io/docs/spec/facets/dataset-facets/column_lineage_facet/) and its [1-2-0 JSON schema](https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json) (still the latest version) | `transformations[]` items are `{type, subtype, description, masking}`; `type` is `DIRECT` (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) or `INDIRECT` (`JOIN`, `GROUP_BY`, `FILTER`, `SORT`, `WINDOW`, `CONDITIONAL`). The optional top-level `dataset` list holds lineage "that affects the whole dataset"; the docs call the per-field alternative "almost a cartesian product" and recommend `dataset`. `transformationType`/`transformationDescription` are deprecated. |
+| [dbt catalog.json](https://docs.getdbt.com/reference/artifacts/catalog-json) (schema v1) | `nodes` and `sources` keyed by `unique_id`; `metadata` (`database`, `schema`, `name`) plus `columns` with `name`, `type`, `index`. The docs describe `columns` as a list while real artifacts key it by column name - both are accepted. |
+| [dbt manifest.json](https://docs.getdbt.com/reference/artifacts/manifest-json) (v12 for dbt 1.8-1.11 / 2.0) | Documented columns from properties files; relation keys (`alias`, `relation_name`, `identifier`, `source_name`) are not listed in the docs and are read defensively. |
+| [dbt model/source properties](https://docs.getdbt.com/reference/source-properties) | `models[].columns[].name`, `sources[].tables[]` with `identifier`; column lists are documentation and frequently partial. |
+
+### Verified hands-on (sqlglot 30.40)
+
+* `MappingSchema` requires uniform nesting (`SchemaError: Table prices must match the schema's nesting level`)
+  - real repositories mix `t`, `db.t` and `catalog.db.t`. Padding every entry to depth three with a placeholder
+  and passing it as `qualify(db=..., catalog=...)` works and keeps the query's own spelling.
+* `lineage()` accepts a pre-built `scope`, so one `qualify` + `build_scope` can serve direct lineage, indirect
+  lineage and output-column inference.
+* `lineage()` includes `CASE` conditions and window keys as ordinary downstream columns (`pos <- side` came
+  out as `AGGREGATION`) and never looks at `WHERE`/`JOIN`/`GROUP BY` - INDIRECT lineage must be computed.
+* It qualifies only the occurrence it followed (`CASE WHEN t.qty > 0 THEN qty END`), and `qualify` leaves
+  root-scope columns unqualified when a single source is selected: occurrence matching must accept
+  unqualified names.
+* `qualify` raises instead of guessing: correlated subqueries over unknown tables (`Cannot resolve 'v' due
+  to missing source schemas`), `HAVING q` where `q` is both an alias and a column, and columns a *known* schema
+  lacks (`Unknown column`). Previously such statements silently lost all column lineage.
+* `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue` (and `Rank`) subclass `AggFunc`.
+* `JOIN ... USING` is rewritten to `ON` by `qualify`; `MERGE` exposes `whens[].{condition, then}` with
+  `Update`/`Insert` branches; `UPDATE` exposes `expressions`, `from_`, `where`.
+
+### ADR-8: A schema catalog built in a pre-pass
+*Context:* `SELECT *` and unqualified columns in joins cannot be resolved without schemas, and dbt projects
+are chains of `select *` models. *Decision:* Before extraction, `SchemaProvider`s collect relations (with a
+trust ranking: warehouse catalog > declared > inferred > documented) and definitions (CTAS, views, dbt
+models) whose output columns are inferred in dependency order. The immutable `SchemaCatalog` is shipped to
+every worker. dbt artifacts are located through `dbt_project.yml` because `target/` is not scanned.
+*Consequences:* One extra parse of SQL files and one `qualify` per derived relation (about 1 s for a 600-model
+project); embedded SQL in application code does not contribute schemas.
+
+### ADR-9: OpenLineage semantics for indirect lineage
+*Decision:* Classify by syntactic position. Per output column: a source column is `CONDITIONAL`/`WINDOW` only
+if *every* occurrence is a condition or window key (a value occurrence keeps it `DIRECT`). Dataset-wide
+(`FILTER`, `JOIN`, `GROUP_BY`, `SORT`) dependencies are stored once per flow with an empty target column and
+exported in the facet's `dataset` list, not repeated for every field. `COALESCE` arguments flow into the
+value and stay `DIRECT` even though the spec mentions it under `CONDITIONAL`; navigation window functions are
+`TRANSFORMATION`, not `AGGREGATION`.
+
+### ADR-10: Degrade, never drop
+sqlglot's refusal to guess is correct for an optimizer but wrong for lineage discovery. Qualification is
+retried with increasingly lenient assumptions (innermost-scope resolution, no alias expansion, no schema),
+and a column qualified with a table alias is taken as proof that the column exists.

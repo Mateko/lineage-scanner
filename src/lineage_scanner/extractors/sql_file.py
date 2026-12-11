@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
-
+from lineage_scanner.analysis.sql.dbt import as_dbt_model
 from lineage_scanner.analysis.sql.mapper import SqlContext
-from lineage_scanner.analysis.sql.templating import render_template
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.models import ExtractionResult
@@ -21,27 +19,14 @@ class SqlFileExtractor(Extractor):
 
     def extract(self, file: SourceFile, content: str) -> ExtractionResult:
         result = self.new_result(file)
-        template = render_template(content)
-        sql = content
-        detector = "sql.file"
-        attributes: dict[str, str] = {}
-        if template.is_dbt or _in_dbt_models(file.relative_path):
-            model = PurePosixPath(file.relative_path).stem
-            analysis = self.context.sql.analyzer.analyze(content)
-            statements = analysis.statements
-            if statements and all(st.statement_type == "SELECT" for st in statements):
-                # A dbt model is a SELECT materialised as a relation named after the file.
-                sql = f"CREATE TABLE {model} AS {content}"
-                detector = "dbt.model"
-                attributes = {"dbt_model": model, "materialized": template.materialized or "view"}
+        sql, detector, attributes = content, "sql.file", {}
+        model = as_dbt_model(file.relative_path, content, self.context.sql.analyzer)
+        if model is not None:
+            sql, detector = model.sql, "dbt.model"
+            attributes = {"dbt_model": model.name, "materialized": model.materialized}
         context = SqlContext(job=self.job(file), path=file.relative_path, detector=detector, attributes=attributes)
         findings = self.context.sql.map_sql(sql, context)
         result.accesses.extend(findings.accesses)
         result.flows.extend(findings.flows)
         result.diagnostics.extend(findings.diagnostics)
         return result.deduplicated()
-
-
-def _in_dbt_models(path: str) -> bool:
-    parts = PurePosixPath(path).parts
-    return "models" in parts and any(p in {"dbt", "transform", "analytics"} for p in parts[: parts.index("models")])

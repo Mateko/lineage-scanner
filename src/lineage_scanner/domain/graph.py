@@ -166,6 +166,11 @@ class LineageGraphBuilder:
             self.add(result)
         return self
 
+    def add_diagnostics(self, diagnostics: Iterable[Diagnostic]) -> LineageGraphBuilder:
+        """Diagnostics that do not belong to an extracted file (schema collection, configuration ...)."""
+        self._diagnostics.extend(diagnostics)
+        return self
+
     def build(self) -> LineageGraph:
         if self._infer:
             for flow in self._cooccurrence_flows():

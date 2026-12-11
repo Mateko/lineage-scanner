@@ -35,6 +35,12 @@ class ScanConfig(BaseModel):
     sql_dialect: str | None = Field(default=None, description="sqlglot dialect tried first (e.g. snowflake)")
     sql_namespace: str = Field(default="warehouse", description="Namespace for tables without a known system")
     column_lineage: bool = True
+    infer_schemas: bool = Field(
+        default=True, description="Learn table schemas from DDL, dbt models/properties/artifacts and seeds"
+    )
+    schema_files: tuple[Path, ...] = Field(
+        default=(), description="Schema files: dbt catalog/manifest, JSON/YAML table mappings, CSV, DDL"
+    )
     parser_backend: Literal["auto", "lexical", "treesitter"] = "auto"
     include_dynamic: bool = Field(default=True, description="Report sources whose name is only known at runtime")
     include_literals: bool = Field(default=True, description="Classify free-standing string literals")
@@ -52,7 +58,8 @@ class ScanConfig(BaseModel):
         if config_path is not None:
             data.update(_read(config_path))
             base = config_path.parent
-            data["rule_files"] = [str((base / p).resolve()) for p in data.get("rule_files", [])]
+            for key in ("rule_files", "schema_files"):
+                data[key] = [str((base / p).resolve()) for p in data.get(key, [])]
         data.update({k: v for k, v in (overrides or {}).items() if v is not None})
         try:
             return cls.model_validate(data)

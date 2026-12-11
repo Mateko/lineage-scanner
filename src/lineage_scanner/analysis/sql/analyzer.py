@@ -2,8 +2,10 @@
 
 For each statement the analyzer determines source tables, target tables,
 external locations (files / stages / object-store URIs used by ``COPY``,
-``read_parquet()`` ...) and - for ``INSERT ... SELECT``, ``CREATE ... AS`` and
-views - column level lineage with a transformation classification.
+``read_parquet()`` ...) and - for ``INSERT ... SELECT``, ``CREATE ... AS``,
+views, ``MERGE``, ``UPDATE`` and ``SELECT ... INTO`` - DIRECT and INDIRECT
+column level lineage (see :mod:`lineage_scanner.analysis.sql.columns`), expanded
+with known table schemas when a :class:`SchemaCatalog` is supplied.
 
 Statements sqlglot cannot parse fall back to a conservative regex extractor so
 that a single exotic statement never hides the rest of a file.
@@ -21,10 +23,10 @@ import sqlglot
 from sqlglot import TokenType, exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ErrorLevel, SqlglotError
-from sqlglot.lineage import Node, lineage
 
+from lineage_scanner.analysis.sql.catalog import SchemaLookup
+from lineage_scanner.analysis.sql.columns import ColumnLineageResolver, SqlColumnLineage, table_name
 from lineage_scanner.analysis.sql.templating import TemplateInfo, render_template
-from lineage_scanner.domain.models import TransformationType
 from lineage_scanner.domain.naming import normalize_table_name
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
@@ -52,16 +54,8 @@ _DATA_STATEMENTS: Final = frozenset(
     {"INSERT", "INSERT_OVERWRITE", "MERGE", "UPDATE", "DELETE", "COPY", "TRUNCATE", "SELECT_INTO"}
 )
 _MAX_EVIDENCE: Final = 500
-_MAX_LINEAGE_DEPTH: Final = 64
 
-
-@dataclass(frozen=True, slots=True)
-class SqlColumnLineage:
-    target_table: str
-    target_column: str
-    source_table: str
-    source_column: str
-    transformation: TransformationType
+__all__ = ["RelationDefinition", "SqlAnalysis", "SqlAnalyzer", "SqlColumnLineage", "SqlStatementLineage"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +70,8 @@ class SqlStatementLineage:
     target_columns: tuple[str, ...] = ()
     parsed: bool = True
     text: str = ""
+    output_columns: tuple[str, ...] | None = None
+    """Columns the statement's query produces (``*`` expanded); ``None`` when unknown."""
 
     @property
     def writes_data(self) -> bool:
@@ -100,6 +96,17 @@ class SqlAnalysis:
         return tuple(dict.fromkeys(t for st in self.statements for t in st.targets))
 
 
+@dataclass(frozen=True, slots=True)
+class RelationDefinition:
+    """A ``CREATE TABLE/VIEW`` found in SQL: declared columns and/or the query that defines it."""
+
+    name: str
+    columns: tuple[str, ...] = ()
+    query: exp.Query | None = None
+    dialect: str | None = None
+    dependencies: tuple[str, ...] = ()
+
+
 class SqlAnalyzer:
     """Extracts table- and column-level lineage from SQL text."""
 
@@ -108,17 +115,83 @@ class SqlAnalyzer:
         dialect: str | None = None,
         *,
         column_lineage: bool = True,
+        catalog: SchemaLookup | None = None,
         fallback_dialects: Sequence[str | None] = DEFAULT_FALLBACK_DIALECTS,
         max_statement_chars: int = 200_000,
     ) -> None:
         self._dialect = dialect
         self._dialects = tuple(dict.fromkeys((dialect, *fallback_dialects)))
         self._column_lineage = column_lineage
+        self._columns = ColumnLineageResolver(catalog)
         self._max_chars = max_statement_chars
 
     @property
     def dialect(self) -> str | None:
         return self._dialect
+
+    def with_catalog(self, catalog: SchemaLookup | None) -> SqlAnalyzer:
+        """A copy of this analyzer that resolves columns against ``catalog``."""
+        return SqlAnalyzer(
+            self._dialect,
+            column_lineage=self._column_lineage,
+            catalog=catalog,
+            fallback_dialects=self._dialects[1:],
+            max_statement_chars=self._max_chars,
+        )
+
+    def definitions(self, sql: str) -> list[RelationDefinition]:
+        """``CREATE TABLE/VIEW`` statements of ``sql`` (used to collect schemas before scanning)."""
+        definitions: list[RelationDefinition] = []
+        for text, _ in self._split(render_template(sql).sql):
+            if not text.strip() or len(text) > self._max_chars:
+                continue
+            parsed = self._parse(text)
+            if parsed is None or not isinstance(parsed[0], exp.Create):
+                continue
+            expression, dialect = parsed
+            shape = _StatementShape.of(expression)
+            name = table_name(shape.target_nodes[0]) if shape is not None and shape.target_nodes else None
+            if shape is None or name is None:
+                continue
+            query = shape.queries[0] if shape.queries else None
+            definitions.append(RelationDefinition(name, shape.target_columns, query, dialect, _dependencies(query)))
+        return definitions
+
+    def query_definition(self, name: str, sql: str) -> RelationDefinition | None:
+        """``name`` defined by the (last) query of ``sql`` - a dbt model - when ``sql`` only holds SELECTs."""
+        queries = self._queries(sql)
+        if not queries or queries[-1] is None:
+            return None
+        query, dialect = queries[-1]
+        return RelationDefinition(name, (), query, dialect, _dependencies(query))
+
+    def is_query_only(self, sql: str) -> bool:
+        """``True`` when every data statement of ``sql`` is a plain ``SELECT`` (cheap: no lineage computed)."""
+        return bool(self._queries(sql))
+
+    def _queries(self, sql: str) -> list[tuple[exp.Query, str | None] | None] | None:
+        """Parsed SELECTs of ``sql`` (``None`` items: SELECTs sqlglot cannot parse); ``None`` if not query-only."""
+        queries: list[tuple[exp.Query, str | None] | None] = []
+        for text, _ in self._split(render_template(sql).sql):
+            if not text.strip():
+                continue
+            parsed = self._parse(text) if len(text) <= self._max_chars else None
+            if parsed is None:
+                if text.strip().split(None, 1)[0].upper() not in {"SELECT", "WITH"}:
+                    return None
+                queries.append(None)
+                continue
+            shape = _StatementShape.of(parsed[0])
+            if shape is None:
+                continue  # USE / SET / GRANT ... carry no data
+            if shape.statement_type != "SELECT" or not isinstance(parsed[0], exp.Query):
+                return None
+            queries.append((parsed[0], parsed[1]))
+        return queries or None
+
+    def output_columns(self, query: exp.Query, dialect: str | None = None) -> tuple[str, ...] | None:
+        """Projection names of ``query`` with ``*`` expanded from the catalog (``None`` if unresolvable)."""
+        return self._columns.output_columns(query, dialect)
 
     def analyze(self, sql: str) -> SqlAnalysis:
         template = render_template(sql)
@@ -193,11 +266,11 @@ class SqlAnalyzer:
             if not isinstance(table.this, exp.Identifier):
                 external_sources.extend(_literal_strings(table.this))
                 continue
-            name = _table_name(table)
+            name = table_name(table)
             if name and not (not table.db and name in cte_names) and name not in _PSEUDO_TABLES:
                 sources.append(name)
-        targets = [name for node in shape.target_nodes if (name := _table_name(node))]
-        columns = self._column_lineage_of(shape, targets, dialect) if targets else ()
+        targets = [name for node in shape.target_nodes if (name := table_name(node))]
+        columns, output_columns = self._column_lineage_of(shape, targets, dialect)
         return SqlStatementLineage(
             statement_type=shape.statement_type,
             line=line,
@@ -208,44 +281,24 @@ class SqlAnalyzer:
             columns=columns,
             target_columns=shape.target_columns,
             text=text.strip()[:_MAX_EVIDENCE],
+            output_columns=output_columns,
         )
 
     def _column_lineage_of(
         self, shape: _StatementShape, targets: list[str], dialect: str | None
-    ) -> tuple[SqlColumnLineage, ...]:
-        query = shape.query
-        if not self._column_lineage or not isinstance(query, exp.Query):
-            return ()
-        try:
-            nodes = lineage(None, query, schema={}, dialect=dialect, trim_selects=False)
-        except Exception:  # noqa: BLE001 - sqlglot raises many internal error types
-            return ()
-        target = targets[0]
-        result: list[SqlColumnLineage] = []
-        for index, projection in enumerate(query.selects):
-            if isinstance(projection, exp.Star):
-                continue
-            select_name = projection.alias_or_name or f"_col_{index}"
-            node = nodes.get(select_name)
-            if node is None or select_name == "*":
-                continue
-            target_column = shape.target_columns[index] if index < len(shape.target_columns) else select_name
-            for leaf, path in _leaf_paths(node):
-                if not isinstance(leaf.expression, exp.Table):
-                    continue
-                source_table = _table_name(leaf.expression)
-                if not source_table:
-                    continue
-                result.append(
-                    SqlColumnLineage(
-                        target_table=target,
-                        target_column=target_column.lower(),
-                        source_table=source_table,
-                        source_column=leaf.name.rsplit(".", 1)[-1].lower(),
-                        transformation=_classify(path),
-                    )
-                )
-        return tuple(dict.fromkeys(result))
+    ) -> tuple[tuple[SqlColumnLineage, ...], tuple[str, ...] | None]:
+        if not self._column_lineage or not targets or not shape.queries:
+            return (), None
+        # Positional target columns (INSERT INTO t (a, b) SELECT ...) only apply to a single defining query;
+        # synthetic MERGE/UPDATE queries already alias every projection with its target column.
+        positional = shape.target_columns if len(shape.queries) == 1 and not shape.synthetic else ()
+        columns: list[SqlColumnLineage] = []
+        output_columns: tuple[str, ...] | None = None
+        for query in shape.queries:
+            resolved = self._columns.resolve(query, targets[0], positional, dialect)
+            columns.extend(resolved.lineage)
+            output_columns = resolved.output_columns
+        return tuple(dict.fromkeys(columns)), (output_columns if not shape.synthetic else None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,30 +308,33 @@ class _StatementShape:
     statement_type: str
     target_nodes: tuple[exp.Table, ...] = ()
     target_columns: tuple[str, ...] = ()
-    query: exp.Expr | None = None
+    queries: tuple[exp.Query, ...] = ()
     external_sources: tuple[str, ...] = ()
     external_targets: tuple[str, ...] = ()
     self_reads: bool = False
+    synthetic: bool = False
+    """``queries`` were synthesised from DML (MERGE/UPDATE) rather than written in the statement."""
 
     @classmethod
     def of(cls, node: exp.Expr) -> _StatementShape | None:
         if isinstance(node, exp.Insert):
             kind = "INSERT_OVERWRITE" if node.args.get("overwrite") else "INSERT"
             if isinstance(node.this, exp.Directory):
-                return cls(kind, query=node.expression, external_targets=_literal_strings(node.this))
+                return cls(kind, queries=_queries(node.expression), external_targets=_literal_strings(node.this))
             table, columns = _unwrap_schema(node.this)
-            return cls(kind, _maybe(table), columns, node.expression, self_reads=True)
+            return cls(kind, _maybe(table), columns, _queries(node.expression), self_reads=True)
         if isinstance(node, exp.Create):
             kind = str(node.args.get("kind") or "TABLE").upper()
             if "TABLE" not in kind and "VIEW" not in kind:
                 return None
             table, columns = _unwrap_schema(node.this)
-            query = node.expression if isinstance(node.expression, exp.Query) else None
-            return cls(f"CREATE_{kind.replace(' ', '_')}", _maybe(table), columns, query)
+            return cls(f"CREATE_{kind.replace(' ', '_')}", _maybe(table), columns, _queries(node.expression))
         if isinstance(node, exp.Merge):
-            return cls("MERGE", _maybe(_as_table(node.this)), self_reads=False)
+            target = _as_table(node.this)
+            return cls("MERGE", _maybe(target), queries=_merge_queries(node, target), synthetic=True)
         if isinstance(node, exp.Update):
-            return cls("UPDATE", _maybe(_as_table(node.this)))
+            target = _as_table(node.this)
+            return cls("UPDATE", _maybe(target), queries=_update_queries(node, target), synthetic=True)
         if isinstance(node, exp.Delete):
             return cls("DELETE", _maybe(_as_table(node.this)))
         if isinstance(node, exp.Copy):
@@ -294,7 +350,9 @@ class _StatementShape:
         if isinstance(node, exp.Query):
             into = node.args.get("into")
             if isinstance(into, exp.Into):
-                return cls("SELECT_INTO", _maybe(_as_table(into.this)), query=None)
+                query = node.copy()
+                query.set("into", None)
+                return cls("SELECT_INTO", _maybe(_as_table(into.this)), queries=(query,))
             return cls("SELECT")
         return None
 
@@ -330,16 +388,73 @@ def _is_identifier_table(node: exp.Expr | None) -> bool:
     return isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
 
 
-def _table_name(table: exp.Table) -> str | None:
-    if not isinstance(table.this, exp.Identifier):
-        return None
-    parts = []
-    for part in table.parts:
-        if not isinstance(part, exp.Identifier):
-            return None
-        parts.append(f'"{part.name}"' if part.args.get("quoted") else part.name)
-    name = normalize_table_name(".".join(parts))
-    return name or None
+def _dependencies(query: exp.Query | None) -> tuple[str, ...]:
+    if query is None:
+        return ()
+    return tuple(dict.fromkeys(name for table in query.find_all(exp.Table) if (name := table_name(table))))
+
+
+def _queries(node: exp.Expr | None) -> tuple[exp.Query, ...]:
+    return (node,) if isinstance(node, exp.Query) else ()
+
+
+def _merge_queries(merge: exp.Merge, target: exp.Table | None) -> tuple[exp.Query, ...]:
+    """One ``SELECT <value> AS <column> FROM <using> JOIN <target> ON <cond> [WHERE <when>]`` per WHEN branch.
+
+    Re-expressing each branch as a query lets the regular column lineage handle MERGE: SET/VALUES expressions
+    become DIRECT lineage, the ON condition JOIN lineage and ``WHEN ... AND <cond>`` FILTER lineage.
+    """
+    using, on, whens = merge.args.get("using"), merge.args.get("on"), merge.args.get("whens")
+    if target is None or not isinstance(using, exp.Table | exp.Subquery) or not isinstance(whens, exp.Whens):
+        return ()
+    queries: list[exp.Query] = []
+    for when in whens.expressions:
+        then = when.args.get("then")
+        if isinstance(then, exp.Update):
+            projections = _assignments(then.expressions)
+        elif (
+            isinstance(then, exp.Insert) and isinstance(then.this, exp.Tuple) and isinstance(then.expression, exp.Tuple)
+        ):
+            projections = [
+                exp.alias_(value.copy(), column.name)
+                for column, value in zip(then.this.expressions, then.expression.expressions, strict=False)
+                if isinstance(column, exp.Column | exp.Identifier)
+            ]
+        else:
+            continue
+        if not projections:
+            continue
+        query = exp.select(*projections).from_(using.copy()).join(target.copy(), on=on.copy() if on else None)
+        condition = when.args.get("condition")
+        queries.append(query.where(condition.copy()) if isinstance(condition, exp.Expr) else query)
+    return tuple(queries)
+
+
+def _update_queries(update: exp.Update, target: exp.Table | None) -> tuple[exp.Query, ...]:
+    """``UPDATE t SET a = <expr> FROM s WHERE <cond>`` -> ``SELECT <expr> AS a FROM t, s WHERE <cond>``."""
+    projections = _assignments(update.expressions)
+    if target is None or not projections:
+        return ()
+    query = exp.select(*projections).from_(target.copy())
+    from_ = update.args.get("from_")
+    if isinstance(from_, exp.From):
+        query = query.join(from_.this.copy())
+    for join in update.args.get("joins") or ():
+        query = query.join(join.copy())
+    where = update.args.get("where")
+    return (query.where(where.this.copy()) if isinstance(where, exp.Where) else query,)
+
+
+def _assignments(expressions: list[exp.Expr]) -> list[exp.Expr]:
+    """``SET col = expr`` pairs as ``expr AS col`` projections (constants carry no lineage and are skipped)."""
+    projections: list[exp.Expr] = []
+    for assignment in expressions:
+        if not isinstance(assignment, exp.EQ) or not isinstance(assignment.this, exp.Column):
+            continue
+        value = assignment.expression
+        if value.find(exp.Column) is not None:
+            projections.append(exp.alias_(value.copy(), assignment.this.name))
+    return projections
 
 
 def _literal_strings(node: exp.Expr | None) -> tuple[str, ...]:
@@ -360,29 +475,6 @@ def _locations(node: exp.Expr | None) -> tuple[str, ...]:
         if isinstance(node.this, exp.Identifier) and node.name.startswith("@"):
             return (node.sql(),)
     return _literal_strings(node)
-
-
-def _leaf_paths(root: Node) -> Iterator[tuple[Node, tuple[Node, ...]]]:
-    stack: list[tuple[Node, tuple[Node, ...]]] = [(root, (root,))]
-    while stack:
-        current, path = stack.pop()
-        if not current.downstream:
-            yield current, path
-        elif len(path) < _MAX_LINEAGE_DEPTH:
-            stack.extend((child, (*path, child)) for child in current.downstream)
-
-
-def _classify(path: tuple[Node, ...]) -> TransformationType:
-    result = TransformationType.IDENTITY
-    for node in path[:-1]:
-        expression = node.expression
-        inner = expression.this if isinstance(expression, exp.Alias) else expression
-        if isinstance(inner, exp.Column | exp.Table | exp.Subquery | exp.Query):
-            continue
-        if isinstance(inner, exp.Expr) and inner.find(exp.AggFunc) is not None:
-            return TransformationType.AGGREGATION
-        result = TransformationType.TRANSFORMATION
-    return result
 
 
 def _fallback(text: str, line: int) -> SqlStatementLineage | None:

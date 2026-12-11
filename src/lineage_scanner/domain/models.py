@@ -54,11 +54,37 @@ class AccessMode(StrEnum):
 
 
 class TransformationType(StrEnum):
-    """Column transformation subtypes (OpenLineage ``DIRECT`` subtypes)."""
+    """Column transformation subtypes, as defined by the OpenLineage ``columnLineage`` facet (1-2-0).
 
+    ``DIRECT`` subtypes mean the output value is derived from the input value; ``INDIRECT`` subtypes mean the
+    input influences the output (which rows, in which order, under which condition) without flowing into it.
+    """
+
+    # DIRECT
     IDENTITY = "IDENTITY"
     TRANSFORMATION = "TRANSFORMATION"
     AGGREGATION = "AGGREGATION"
+    # INDIRECT
+    JOIN = "JOIN"
+    GROUP_BY = "GROUP_BY"
+    FILTER = "FILTER"
+    SORT = "SORT"
+    WINDOW = "WINDOW"
+    CONDITIONAL = "CONDITIONAL"
+
+    @property
+    def is_indirect(self) -> bool:
+        return self not in _DIRECT_TRANSFORMATIONS
+
+    @property
+    def lineage_type(self) -> str:
+        """``DIRECT`` or ``INDIRECT`` (the OpenLineage ``transformations[].type``)."""
+        return "INDIRECT" if self.is_indirect else "DIRECT"
+
+
+_DIRECT_TRANSFORMATIONS: Final = frozenset(
+    {TransformationType.IDENTITY, TransformationType.TRANSFORMATION, TransformationType.AGGREGATION}
+)
 
 
 class Severity(StrEnum):
@@ -174,13 +200,25 @@ class Job:
         return f"{self.namespace}::{self.name}"
 
 
+DATASET_LEVEL: Final = ""
+"""``ColumnMapping.target_column`` of a mapping that affects the whole target dataset (filters, joins ...)."""
+
+
 @dataclass(frozen=True, slots=True)
 class ColumnMapping:
-    """``target_column`` is derived from ``source_column`` of the flow source."""
+    """``target_column`` depends on ``source_column`` of the flow source.
+
+    A mapping whose ``target_column`` is :data:`DATASET_LEVEL` affects every row/column of the target - a
+    ``WHERE``, ``JOIN``, ``GROUP BY`` or ``ORDER BY`` input (OpenLineage puts these in the facet's ``dataset``).
+    """
 
     target_column: str
     source_column: str
     transformation: TransformationType = TransformationType.IDENTITY
+
+    @property
+    def is_dataset_level(self) -> bool:
+        return self.target_column == DATASET_LEVEL
 
 
 @dataclass(frozen=True, slots=True)
