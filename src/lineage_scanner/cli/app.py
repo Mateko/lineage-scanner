@@ -81,6 +81,13 @@ def scan(
     no_cross_module: Annotated[
         bool, typer.Option("--no-cross-module", help="Do not follow Python data-flow across project modules.")
     ] = False,
+    cache: Annotated[
+        bool | None, typer.Option("--cache/--no-cache", help="Reuse results of unchanged files between scans.")
+    ] = None,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option("--cache-dir", file_okay=False, help="Cache directory (implies --cache; default: user cache)."),
+    ] = None,
     project: Annotated[str | None, typer.Option(help="Job namespace (default: folder name).")] = None,
     no_gitignore: Annotated[bool, typer.Option("--no-gitignore", help="Ignore .gitignore files.")] = False,
     no_dynamic: Annotated[bool, typer.Option("--no-dynamic", help="Hide runtime-only sources.")] = False,
@@ -101,6 +108,8 @@ def scan(
         "schema_files": tuple(schemas) if schemas else None,
         "infer_schemas": False if no_schema_inference else None,
         "cross_module": False if no_cross_module else None,
+        "cache": True if cache_dir is not None and cache is None else cache,
+        "cache_dir": cache_dir,
         "project": project,
         "respect_gitignore": False if no_gitignore else None,
         "include_dynamic": False if no_dynamic else None,
@@ -295,6 +304,9 @@ def _print_summary(result: ScanResult) -> None:
         table.add_row(label, str(value))
     for kind, count in stats.datasets_by_kind.items():
         table.add_row(f"  {kind}", str(count))
+    if result.cache is not None:
+        schemas = ", schemas reused" if result.cache.schemas_reused else ""
+        table.add_row("Cache", f"{result.cache.reused} reused / {result.cache.extracted} extracted{schemas}")
     console.print(table)
 
 

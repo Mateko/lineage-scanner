@@ -64,7 +64,9 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
   Marquez, DataHub, OpenMetadata, Atlan or Dataplex), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
-- **Fast.** Parallel extraction across processes; ~900 files/2s on a laptop.
+- **Fast, and incremental.** Parallel extraction across processes (~900 files/2s on a laptop); with `--cache`,
+  re-scans only extract files whose content - or whose consulted table schemas and imports - changed
+  (about 8x faster warm scans).
 - **Extensible.** Add a library with a few lines of YAML; ship extractors, rules or exporters as entry-point
   plugins.
 
@@ -93,6 +95,9 @@ lineage-scan scan . -f html -f openlineage -f mermaid --dialect snowflake --min-
 
 # Expand SELECT * with warehouse schemas (dbt artifacts, information_schema CSV, JSON/YAML, DDL)
 lineage-scan scan . --schema dbt/target/catalog.json --schema exports/columns.csv
+
+# Incremental: reuse results of unchanged files (per-user cache, or --cache-dir .cache/lineage in CI)
+lineage-scan scan . --cache
 
 # Quick inventory in the terminal (or --json for scripting)
 lineage-scan inventory . --kind market_data
@@ -251,6 +256,36 @@ Calls inside one file are linked the same way: `run("2024-01-02")` turns `f"{DAT
 in `run` into `data/prices/2024-01-02.parquet`. Flows found this way use the detector `dataflow.linked`.
 Disable with `--no-cross-module` / `cross_module: false`.
 
+### Incremental scans
+
+With `--cache` (or `cache: true`) every file's result is stored in a SQLite database - by default in the
+per-user cache directory, one database per repository; `--cache-dir` picks another place, e.g. one a CI job
+restores. A stored result is reused when
+
+1. the file's content, path and language are unchanged, and so is the *scan context*: the scanner's own code,
+   the sqlglot / tree-sitter / plugin versions, every setting that influences extraction and the content of
+   rule files; and
+2. its **dependency trace** still verifies: while a file is extracted, every table schema it looks up and
+   every import it resolves is recorded together with the answer. A file is extracted again only if one of
+   those answers changed - adding a column to `raw.trades` re-extracts the DDL and the statements that read
+   `raw.trades`, not the whole repository.
+
+The schema catalog is cached as a whole (four most recent versions) under a digest of the files the schema
+providers read, including dbt artifacts and seeds outside the scan, so code-only edits skip the schema
+pre-pass. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
+that one file and still updates every caller's lineage.
+
+| Repository | No cache | Cold cache | Warm | One file edited |
+|---|---:|---:|---:|---:|
+| 600 dbt models + 150 Python jobs | 1.07 s | 1.30 s | 0.14 s | 0.20 s (a Python job) / 0.94 s (a DDL table: 31 files + schema pre-pass) |
+| mypy package (189 files) | 0.98 s | 1.27 s | 0.12 s | 0.35 s (`build.py`, 5.5k lines) |
+
+Best of three runs on a laptop; the cold run pays for hashing, encoding and writing the database.
+
+Entries are stored as tagged JSON through a whitelisting codec (never `pickle`), so a tampered or corrupt cache
+costs a re-scan, not code execution; any database error falls back to scanning without the cache. Delete the
+directory to start over.
+
 ### Confidence
 
 Every access and flow carries a confidence score so consumers can choose precision vs. recall:
@@ -301,6 +336,8 @@ disabled_rules: ["generic.*"]      # glob over rule ids, see `lineage-scan rules
 column_lineage: true
 infer_schemas: true                # learn schemas from DDL / dbt in the repository (--no-schema-inference)
 cross_module: true                 # follow Python data-flow into project modules (--no-cross-module)
+cache: false                       # incremental scans (--cache / --no-cache)
+cache_dir: .cache/lineage          # default: per-user cache directory (--cache-dir, implies --cache)
 schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
 ```
 

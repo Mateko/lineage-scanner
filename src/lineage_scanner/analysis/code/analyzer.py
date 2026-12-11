@@ -19,7 +19,7 @@ from typing import Final
 from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
-from lineage_scanner.analysis.code.modules import ModuleIndex, module_name
+from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
 from lineage_scanner.analysis.code.rules.engine import ResolvedTarget, RuleEngine, RuleMatch
 from lineage_scanner.analysis.code.rules.model import AssignmentRule, ModeStrategy
 from lineage_scanner.analysis.sql.detection import looks_like_sql
@@ -58,7 +58,7 @@ class CodeAnalyzer:
         classifier: LiteralClassifier,
         dataflow: DataflowAnalyzer | None = None,
         options: CodeAnalysisOptions | None = None,
-        modules: ModuleIndex | None = None,
+        modules: ModuleResolver | None = None,
     ) -> None:
         self._rules = rules
         self._sql = sql

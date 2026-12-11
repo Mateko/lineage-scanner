@@ -16,6 +16,7 @@ flowchart TB
     MI[ModuleIndex<br/>pre-pass]
     REG[extractors.registry<br/>composition root]
     LNK[CrossModuleLinker<br/>post-pass]
+    CA[cache.ScanCache<br/>incremental]
   end
   subgraph Ports["Ports"]
     EXT[[Extractor]]
@@ -34,12 +35,14 @@ flowchart TB
     X2[python-ast / tree-sitter / lexical frontends]
     X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown]
     X4[SQL DDL / dbt properties / dbt project artifacts + seeds]
+    X5[(SQLite cache store)]
   end
   CLI --> SC
   API --> SC
   SC --> COL --> SP
   SC --> MI
   SC --> LNK
+  SC --> CA --> X5
   X4 -.implements.-> SP
   SC --> REG --> EXT
   X1 -.implements.-> EXT
@@ -58,7 +61,8 @@ flowchart TB
 | Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage and schema catalog, literal classification, data-flow and cross-module linking |
 | Schemas | `schemas/` | analysis, discovery | Learn table schemas from repository files and schema documents before extraction |
 | Extraction | `extractors/` | analysis, domain | Map a file family to accesses/flows; registry wires shared services |
-| Application | `pipeline/` | schemas, extractors, discovery, domain | Orchestrate discovery -> schema pre-pass + module index -> parallel extraction -> cross-module linking -> graph |
+| Cache | `cache/` | analysis, schemas, domain | Content-addressed per-file results with verifying dependency traces, cached schema catalog, SQLite store, safe codec |
+| Application | `pipeline/` | cache, schemas, extractors, discovery, domain | Orchestrate discovery -> schema pre-pass + module index -> parallel (incremental) extraction -> cross-module linking -> graph |
 | Presentation | `exporters/`, `cli/` | domain | Render graphs, user interface |
 
 ## Design patterns and principles
@@ -75,6 +79,8 @@ flowchart TB
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
+| Proxy | `TracedCatalog`, `TracedModules` | Record the repository facts each file consults without the analyzers knowing |
+| Repository | `cache.store.CacheStore` | Persistence behind a small interface; failures degrade to "no cache" |
 | Compositional analysis (map / reduce) | `DataflowAnalyzer` -> `ModuleLinkage` -> `CrossModuleLinker` | Files stay independent (parallel, cacheable); facts spanning files are resolved once, in the parent process |
 
 SOLID in practice: every extractor/exporter has a single reason to change; adding rules or formats never
@@ -214,11 +220,50 @@ flowchart LR
 * **Output.** One `ExtractionResult` added with `LineageGraphBuilder.add_derived` (not counted as a file) and
   exposed as `ScanResult.linked`.
 
+## Incremental scans
+
+```mermaid
+flowchart LR
+  F[files] --> H[content digests]
+  H --> SK{schema inputs<br/>digest}
+  SK -- known --> SC[(cached catalog)]
+  SK -- new --> PP[schema pre-pass] --> SC
+  H --> K{per-file key<br/>content + context}
+  K -- match --> V{trace verifies<br/>against catalog + modules?}
+  V -- yes --> R[reuse result]
+  V -- no --> X[extract, traced]
+  K -- miss --> X
+  X --> DB[(SQLite)]
+  R & X --> L[link + build graph]
+```
+
+* **Keys.** A file's key is a digest of its content, path, language and the *context fingerprint*: cache
+  format, a digest of the scanner's own source files (so unreleased code changes invalidate too), the
+  interpreter and sqlglot / tree-sitter versions, plugin entry points and versions, every configuration field
+  that influences extraction, and the content of rule files. Discovery settings, `min_confidence`,
+  `infer_cooccurrence` and `workers` are not part of it: they act before or after extraction.
+* **Verifying traces.** Extraction reads two repository-wide facts. The registry is built over proxies of
+  both (`TracedCatalog`, `TracedModules`) that record each query - a relation name, a `(callee, importer)`
+  pair - with a digest of the answer. A cached result is valid if the same queries give the same answers
+  today, which gives early cutoff per relation and per import: a new column in `raw.trades` re-extracts the
+  readers of `raw.trades` only, a new module re-extracts the files whose imports it changes.
+* **Durable facts.** The schema catalog is keyed by the digests of the scanned files a schema provider claims,
+  the explicit schema files, and size + mtime of the files providers read outside the scan (`SchemaProvider.inputs`:
+  dbt artifacts, seeds). The four most recent catalogs are kept, so switching branches back and forth stays
+  cheap.
+* **Linking stays global.** Module summaries are symbolic, so a caller's cached result never embeds what a
+  callee does; the linker re-resolves all summaries on every scan (milliseconds).
+* **Store.** One SQLite file per repository (`files`: path, key, trace, payload; `facts`: name, key, payload,
+  last use) with a layout version in `PRAGMA user_version`. Payloads are compressed tagged JSON written by a
+  whitelisting codec. Unreadable databases are discarded; errors never fail a scan.
+
 ## Concurrency
 
 `Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
 builds its registry once (pool initializer), receiving the `SchemaCatalog` and the `ModuleIndex` from the
-pre-pass; module summaries travel back with each result and are linked in the parent process. Results are plain
+pre-pass; module summaries travel back with each result and are linked in the parent process. With the cache
+enabled, only files that need extraction are sent to the pool, each worker owns a `Recorder`, and traces come
+back with the results. Results are plain
 picklable value objects; `Attributes` is a custom immutable mapping precisely because `MappingProxyType` cannot
 be pickled.
 

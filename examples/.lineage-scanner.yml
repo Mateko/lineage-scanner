@@ -14,6 +14,8 @@ column_lineage: true
 infer_schemas: true               # learn table schemas from DDL, views, dbt models/properties/artifacts, seeds
 schema_files: []                  # e.g. [dbt/target/catalog.json, exports/information_schema_columns.csv]
 cross_module: true                # follow Python data-flow into functions imported from project modules
+cache: false                      # reuse results of unchanged files between scans (--cache)
+# cache_dir: .cache/lineage       # default: the per-user cache directory
 include_dynamic: true
 include_literals: true
 infer_cooccurrence: true

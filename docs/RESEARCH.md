@@ -83,7 +83,7 @@ and transferable between worker processes.
 * ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
 * ~~Cross-module call graphs for Python~~ (0.2, see section 6); JVM languages remain.
 * CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies.
-* Incremental scans with a content-hash cache.
+* ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -180,3 +180,38 @@ a local variable that shadows a module name cannot create an edge.
 holding the access) and `linked: true`. Flows found by composition use the detector `dataflow.linked`
 and are capped at medium confidence (0.6). When a call site passes a value unknown statically, the templated
 dataset from the callee (`warehouse://{table}`) stands in, but bare `dynamic://` placeholders never do.
+
+## 7. Incremental scans (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Build Systems a la Carte](https://www.microsoft.com/en-us/research/uploads/prod/2018/03/build-systems-a-la-carte.pdf) (ICFP 2018), its [JFP extension](https://www.microsoft.com/en-us/research/uploads/prod/2020/04/build-systems-jfp.pdf) and the [`build` library](https://hackage.haskell.org/package/build-1.1/docs/Build-Trace.html) | Build systems differ in how they decide that a result is up to date. *Verifying traces* (Shake, Ninja) store the hashes of the inputs a result was computed from and compare them with today's; *constructive traces* (Bazel, Cloud Shake) can also restore results from a shared store. Early cutoff stops invalidation at a recomputed value that did not change. |
+| [rust-analyzer: Durable Incrementality](https://rust-analyzer.github.io/blog/2023/07/24/durable-incrementality.html) and [Salsa](https://docs.rs/salsa/=0.28.1/) | Salsa's red-green algorithm re-validates memoised queries against the revisions of their dependencies and *backdates* results that recompute to the same value. *Durability* marks rarely changing inputs (the standard library there, table schemas here) so that edits to volatile inputs skip their validation. |
+| [Ruff's cache](https://docs.rs/ruff_cache/latest/) | A linter's per-file cache key combines tool version, file path and settings; mtime is metadata. Tools inspired by it ([rumdl](https://docs.rs/crate/rumdl/0.1.77/source/src/cache.rs)) key on content hash + configuration hash + rules hash + version. |
+
+### ADR-14: Per-file results with verifying dependency traces
+*Context:* extraction is a pure function of a file and two repository-wide facts (schema catalog, module
+index). Folding the facts' fingerprints into every key would invalidate the whole repository whenever one
+table or module changes. *Decision:* key each result by content and scan context, and attach a verifying
+trace of the facts consulted, recorded through proxies (`TracedCatalog`, `TracedModules`) at the only two
+places analysis reads them (`SchemaLookup.lookup`, `ModuleResolver.resolve_callee`). Before reuse the trace's
+queries are re-asked of today's facts. *Consequences:* precise invalidation (a DDL change on a 750-file
+repository re-extracted 31 files - the DDL and the 30 models built on that table - and produced a graph
+identical to a fresh scan); every new dependency of extraction on repository-wide state must go through a
+traced interface - analysis must not memoise across files, or traces would be incomplete.
+
+### ADR-15: The schema catalog is a durable, whole-repository fact
+*Decision:* the pre-pass result is cached as one value keyed by what the schema providers read (scanned files
+they claim, explicit schema files, and size + mtime of external inputs that providers declare through
+`SchemaProvider.inputs`). The four most recent versions are kept (LRU). *Consequences:* code-only edits skip the
+pre-pass entirely; any SQL / dbt change recomputes it (about 1 s for 600 models) - the per-file traces then
+limit re-extraction to the files whose lookups changed.
+
+### ADR-16: SQLite store, safe codec, the cache never fails a scan
+*Decision:* one SQLite database per repository in the per-user cache directory (`--cache-dir` for CI caches),
+a layout version in `PRAGMA user_version`, payloads as compressed tagged JSON through a codec that only
+instantiates whitelisted value objects. Unpickling would execute code from a directory CI restores or users
+share. Corrupt or locked databases degrade to a scan without the cache. Linking and graph building always
+run in full (milliseconds), which keeps cached results free of cross-file content.

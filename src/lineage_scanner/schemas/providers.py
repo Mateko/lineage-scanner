@@ -58,6 +58,10 @@ class SchemaProvider(ABC):
     @abstractmethod
     def collect(self, file: SourceFile, content: str) -> SchemaFacts: ...
 
+    def inputs(self, file: SourceFile) -> Iterator[Path]:
+        """Files outside the scan that :meth:`collect` reads for ``file`` (they are part of cache keys)."""
+        return iter(())
+
 
 SchemaProviderFactory = Callable[[SqlAnalyzer], SchemaProvider]
 
@@ -129,24 +133,41 @@ class DbtProjectProvider(SchemaProvider):
         return file.path.name == "dbt_project.yml"
 
     def collect(self, file: SourceFile, content: str) -> SchemaFacts:
-        try:
-            project = yaml.safe_load(content) or {}
-        except yaml.YAMLError:
-            project = {}
-        if not isinstance(project, Mapping):
-            project = {}
+        project = _project(content)
         root = file.path.parent
         relations: list[RelationSchema] = []
+        for path in self._artifacts(root, project):
+            label = f"{file.relative_path}:{path.name}"
+            relations.extend(read_schema_file(path, origin_label=label))
+        for seed in self._seeds(root, project):
+            with seed.open(encoding="utf-8", errors="replace") as handle:
+                header = handle.readline()
+            relation = csv_header_relation(
+                seed.stem, header, f"{file.relative_path}:{seed.relative_to(root).as_posix()}"
+            )
+            if relation is not None:
+                relations.append(relation)
+        return SchemaFacts(relations=relations)
+
+    def inputs(self, file: SourceFile) -> Iterator[Path]:
+        try:
+            project = _project(file.read_text())
+        except OSError:
+            return
+        root = file.path.parent
+        yield from self._artifacts(root, project)
+        yield from self._seeds(root, project)
+
+    @staticmethod
+    def _artifacts(root: Path, project: Mapping[str, Any]) -> Iterator[Path]:
         target = root / str(project.get("target-path") or "target")
         for artifact in ("manifest.json", "catalog.json"):  # catalog last: it is the more trustworthy source
             path = target / artifact
             if path.is_file() and path.stat().st_size <= _MAX_ARTIFACT_BYTES:
-                relations.extend(read_schema_file(path, origin_label=f"{file.relative_path}:{artifact}"))
-        relations.extend(self._seeds(root, project, file.relative_path))
-        return SchemaFacts(relations=relations)
+                yield path
 
     @staticmethod
-    def _seeds(root: Path, project: Mapping[str, Any], label: str) -> Iterator[RelationSchema]:
+    def _seeds(root: Path, project: Mapping[str, Any]) -> Iterator[Path]:
         folders = project.get("seed-paths") or project.get("data-paths") or ["seeds", "data"]
         count = 0
         for folder in folders if isinstance(folders, list) else []:
@@ -154,11 +175,15 @@ class DbtProjectProvider(SchemaProvider):
                 if count >= _MAX_SEEDS:
                     return
                 count += 1
-                with seed.open(encoding="utf-8", errors="replace") as handle:
-                    header = handle.readline()
-                relation = csv_header_relation(seed.stem, header, f"{label}:{seed.relative_to(root).as_posix()}")
-                if relation is not None:
-                    yield relation
+                yield seed
+
+
+def _project(content: str) -> Mapping[str, Any]:
+    try:
+        project = yaml.safe_load(content) or {}
+    except yaml.YAMLError:
+        return {}
+    return project if isinstance(project, Mapping) else {}
 
 
 def read_schema_file(path: Path, *, origin_label: str | None = None) -> list[RelationSchema]:

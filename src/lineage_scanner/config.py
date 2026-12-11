@@ -53,6 +53,8 @@ class ScanConfig(BaseModel):
     rule_files: tuple[Path, ...] = ()
     disabled_rules: tuple[str, ...] = Field(default=(), description="Glob patterns of rule ids to disable")
     load_plugins: bool = True
+    cache: bool = Field(default=False, description="Reuse results of unchanged files between scans")
+    cache_dir: Path | None = Field(default=None, description="Cache directory (default: the per-user cache)")
 
     @classmethod
     def load(cls, root: Path, path: Path | None = None, overrides: Mapping[str, Any] | None = None) -> ScanConfig:
@@ -63,6 +65,8 @@ class ScanConfig(BaseModel):
             base = config_path.parent
             for key in ("rule_files", "schema_files"):
                 data[key] = [str((base / p).resolve()) for p in data.get(key, [])]
+            if data.get("cache_dir"):
+                data["cache_dir"] = str((base / str(data["cache_dir"])).resolve())
         data.update({k: v for k, v in (overrides or {}).items() if v is not None})
         try:
             return cls.model_validate(data)

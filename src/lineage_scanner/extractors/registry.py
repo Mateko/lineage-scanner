@@ -9,7 +9,7 @@ from pathlib import Path
 
 from lineage_scanner.analysis.code.analyzer import CodeAnalysisOptions, CodeAnalyzer
 from lineage_scanner.analysis.code.literals import LiteralClassifier
-from lineage_scanner.analysis.code.modules import ModuleIndex
+from lineage_scanner.analysis.code.modules import ModuleResolver
 from lineage_scanner.analysis.code.rules import (
     AssignmentRule,
     CallRule,
@@ -21,7 +21,7 @@ from lineage_scanner.analysis.code.rules import (
     without_disabled,
 )
 from lineage_scanner.analysis.sql.analyzer import SqlAnalyzer
-from lineage_scanner.analysis.sql.catalog import SchemaCatalog
+from lineage_scanner.analysis.sql.catalog import SchemaLookup
 from lineage_scanner.analysis.sql.mapper import SqlLineageMapper
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import SourceFile
@@ -67,8 +67,8 @@ class ExtractorRegistry:
         cls,
         config: ScanConfig,
         project: str,
-        catalog: SchemaCatalog | None = None,
-        modules: ModuleIndex | None = None,
+        catalog: SchemaLookup | None = None,
+        modules: ModuleResolver | None = None,
     ) -> ExtractorRegistry:
         context = build_context(config, project, catalog, modules)
         factories: list[ExtractorFactory] = list(BUILTIN_EXTRACTORS)
@@ -80,8 +80,8 @@ class ExtractorRegistry:
 def build_context(
     config: ScanConfig,
     project: str,
-    catalog: SchemaCatalog | None = None,
-    modules: ModuleIndex | None = None,
+    catalog: SchemaLookup | None = None,
+    modules: ModuleResolver | None = None,
 ) -> ExtractionContext:
     """Composition root: instantiate and wire every shared service once.
 

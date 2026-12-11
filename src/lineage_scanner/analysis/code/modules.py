@@ -13,7 +13,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import Final
+from typing import Final, Protocol
 
 _SUFFIXES: Final = frozenset({".py", ".pyi"})
 
@@ -40,6 +40,12 @@ def resolve_relative(module: str, level: int, target: str | None, *, is_package:
     base = package[: len(package) - (level - 1)]
     name = ".".join([*base, *(target.split(".") if target else [])])
     return name or None
+
+
+class ModuleResolver(Protocol):
+    """What code analysis needs from the module index."""
+
+    def resolve_callee(self, callee: str, importer: str | None = None) -> str | None: ...
 
 
 class ModuleIndex:

@@ -61,6 +61,17 @@ class SchemaCollector:
             factories.extend(_plugin_factories())
         return cls(analyzer, [factory(analyzer) for factory in factories])
 
+    def inputs(self, files: Iterable[SourceFile]) -> tuple[list[SourceFile], list[Path]]:
+        """What :meth:`collect` reads: the scanned files some provider wants, and files outside the scan."""
+        relevant: list[SourceFile] = []
+        external: list[Path] = []
+        for file in files:
+            provider = next((p for p in self._providers if p.supports(file)), None)
+            if provider is not None:
+                relevant.append(file)
+                external.extend(provider.inputs(file))
+        return relevant, external
+
     def collect(self, files: Iterable[SourceFile] = (), schema_files: Iterable[Path] = ()) -> SchemaCollection:
         builder = SchemaCatalog.builder()
         diagnostics: list[Diagnostic] = []

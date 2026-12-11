@@ -18,6 +18,10 @@
   names the files `run` writes. Detector `dataflow.linked`; `cross_module` / `--no-cross-module`;
   `ScanResult.linked`.
 - Relative imports (`from .lake import load`) are resolved by the Python frontend.
+- Incremental scans (`--cache`, `--cache-dir`, `cache` / `cache_dir`): per-file results in a SQLite database,
+  keyed by content and scan context and reused while their dependency trace (table schemas looked up, imports
+  resolved) still verifies; the schema catalog is cached as a whole. Safe whitelisting codec instead of
+  pickle. `ScanResult.cache` and a "Cache" row in the scan summary.
 
 ### Changed
 - JSON report schema 1.1: column mappings carry `type` (`DIRECT`/`INDIRECT`); dataset-level mappings have
