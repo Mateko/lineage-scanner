@@ -54,6 +54,8 @@ class CallSite:
     inputs: frozenset[int] = frozenset()
     text: str = ""
     via_attribute: bool = False
+    qualified: bool = False
+    """``callee`` was resolved through an import or a tracked instance (it names a module-level symbol)."""
 
     def argument(self, position: int | None = None, keyword: str | None = None) -> Argument | None:
         """Find an argument by keyword first, then by position."""
@@ -127,6 +129,8 @@ class CodeModel:
     functions: list[FunctionDef] = field(default_factory=list)
     literals: list[StringLiteral] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
+    imports: dict[str, str] = field(default_factory=dict)
+    """Local alias -> fully qualified imported name (``load`` -> ``etl.io.load``)."""
 
     def events(self) -> list[Event]:
         merged: list[Event] = [*self.calls, *self.assignments, *self.returns]

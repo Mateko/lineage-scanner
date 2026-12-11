@@ -13,7 +13,9 @@ flowchart TB
   subgraph App["Application"]
     SC[pipeline.Scanner<br/>facade + process pool]
     COL[schemas.SchemaCollector<br/>pre-pass]
+    MI[ModuleIndex<br/>pre-pass]
     REG[extractors.registry<br/>composition root]
+    LNK[CrossModuleLinker<br/>post-pass]
   end
   subgraph Ports["Ports"]
     EXT[[Extractor]]
@@ -36,6 +38,8 @@ flowchart TB
   CLI --> SC
   API --> SC
   SC --> COL --> SP
+  SC --> MI
+  SC --> LNK
   X4 -.implements.-> SP
   SC --> REG --> EXT
   X1 -.implements.-> EXT
@@ -51,10 +55,10 @@ flowchart TB
 | Layer | Package | Depends on | Responsibility |
 |---|---|---|---|
 | Domain | `domain/` | stdlib, networkx | Immutable value objects, dataset naming, secret redaction, graph aggregate and traversal |
-| Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage and schema catalog, literal classification, data-flow |
+| Analysis | `analysis/` | domain, sqlglot, (tree-sitter) | Language frontends, rule engine, SQL lineage and schema catalog, literal classification, data-flow and cross-module linking |
 | Schemas | `schemas/` | analysis, discovery | Learn table schemas from repository files and schema documents before extraction |
 | Extraction | `extractors/` | analysis, domain | Map a file family to accesses/flows; registry wires shared services |
-| Application | `pipeline/` | schemas, extractors, discovery, domain | Orchestrate discovery -> schema pre-pass -> parallel extraction -> graph |
+| Application | `pipeline/` | schemas, extractors, discovery, domain | Orchestrate discovery -> schema pre-pass + module index -> parallel extraction -> cross-module linking -> graph |
 | Presentation | `exporters/`, `cli/` | domain | Render graphs, user interface |
 
 ## Design patterns and principles
@@ -71,6 +75,7 @@ flowchart TB
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
+| Compositional analysis (map / reduce) | `DataflowAnalyzer` -> `ModuleLinkage` -> `CrossModuleLinker` | Files stay independent (parallel, cacheable); facts spanning files are resolved once, in the parent process |
 
 SOLID in practice: every extractor/exporter has a single reason to change; adding rules or formats never
 edits the engine; extractors depend on the `ExtractionContext` abstraction; ports are narrow (`supports` /
@@ -97,6 +102,9 @@ classDiagram
 * `Access.mode` is `read`, `write`, `read_write` or `reference` (declared but not exercised: configs, IaC,
   connection objects).
 * A `Job` is a source file; functions/cells are recorded in `Access.attributes["scope"|"cell"]`.
+* `domain/linkage.py` holds the symbolic, picklable per-module summaries (`ModuleLinkage`, `FunctionSummary`,
+  `TemplateAccess`, `LinkCall` and the symbols `ParamRef`, `CallRef`, `AccessRef`) that workers return next to
+  their results.
 * `ColumnMapping.transformation` is an OpenLineage subtype; `TransformationType.lineage_type` gives `DIRECT` or
   `INDIRECT`. A mapping whose `target_column` is `DATASET_LEVEL` (empty) affects the whole target (filters,
   joins, grouping, sorting) and maps onto the facet's `dataset` list.
@@ -121,7 +129,9 @@ classDiagram
 5. **DataflowAnalyzer** propagates taint (sets of datasets and symbolic parameters) through events; function
    summaries (`returns`, `writes depending on params`) are iterated to a fixpoint, giving inter-procedural
    flows within a module. Calls that both read and write (`upload_file`, `aws s3 cp`) produce direct flows.
-6. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
+   For Python modules of the project it also exports a `ModuleLinkage` (see below).
+6. **CrossModuleLinker** (after extraction, in the parent process) resolves the linkages of all modules.
+7. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
    low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
 
 ## Schema pre-pass and column lineage
@@ -171,10 +181,44 @@ flowchart LR
   innermost-scope qualification of single-source subqueries, then without alias-reference expansion, then
   without schemas.
 
+## Cross-module linking
+
+```mermaid
+flowchart LR
+  F[Python files] --> MI[ModuleIndex<br/>dotted names + suffixes]
+  MI --> W1[worker: dataflow] & W2[worker: dataflow]
+  W1 & W2 -- ModuleLinkage --> L[CrossModuleLinker]
+  L --> CG[call graph SCCs<br/>callees first]
+  CG --> ES[effective summaries<br/>in own parameters]
+  ES --> CS[instantiate at call sites]
+  CS -- concrete --> OUT[accesses + flows<br/>at the caller]
+  CS -- still parametric --> ES
+```
+
+* **Symbols.** A file cannot know what `quant.lake.load(...)` returns or what `path` names inside
+  `def save(df, path)`. The dataflow keeps such values symbolic: `CallRef(call)` for the result of a call into
+  another project module, `ParamRef(function, name)` for a parameter, `AccessRef(template, calls)` for a read
+  whose dataset is named by parameters (seen through a chain of local calls). Placeholder datasets of such
+  reads (`warehouse://{table}`) are replaced by their `AccessRef` in exports.
+* **Templates.** A rule match whose target is a parameter (`df.to_parquet(path)`) or a template over
+  parameters (`f"s3://lake/{table}.parquet"`, `f"select * from {table}"`) becomes a `TemplateAccess`; call
+  arguments carry their string value or the caller parameter they are, so `"out/" + name` composes through any
+  number of callers.
+* **Effective summaries.** Per function, in terms of its own parameters only: returns, writes whose inputs are
+  still parametric, template writes and pending accesses. Computed callees-first over `networkx` strongly
+  connected components; recursive components use a worklist that re-queues callers of changed summaries, with
+  a work budget and a cap on summary size (string templates could otherwise grow without bound).
+* **Instantiation.** At a call site the callee's summary is bound to the arguments (positional offset for
+  methods called on an instance, keywords by name). Concrete template text is materialised by the
+  `TemplateMaterializer` - `DatasetResolver` for names, `SqlLineageMapper` for SQL - at the caller's location.
+* **Output.** One `ExtractionResult` added with `LineageGraphBuilder.add_derived` (not counted as a file) and
+  exposed as `ScanResult.linked`.
+
 ## Concurrency
 
 `Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
-builds its registry once (pool initializer), receiving the `SchemaCatalog` from the pre-pass. Results are plain
+builds its registry once (pool initializer), receiving the `SchemaCatalog` and the `ModuleIndex` from the
+pre-pass; module summaries travel back with each result and are linked in the parent process. Results are plain
 picklable value objects; `Attributes` is a custom immutable mapping precisely because `MappingProxyType` cannot
 be pickled.
 

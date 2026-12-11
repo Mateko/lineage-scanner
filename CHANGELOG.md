@@ -11,6 +11,13 @@
   `WINDOW`, `CONDITIONAL` (per column). Exported in the facet's `dataset` list and `transformations[].type`.
 - Column lineage for `MERGE`, `UPDATE` and `SELECT ... INTO`.
 - `lineage_scanner.schema_providers` entry point; `--no-schema-inference`; "Known table schemas" in the summary.
+- Cross-module data-flow for Python: modules export symbolic summaries that are linked after extraction over
+  the project call graph. Data returned, written or read by functions imported from other project modules
+  (including re-exports, relative imports, instance methods and parameterised paths / SQL such as
+  `f"select * from {table}"`) is resolved at each call site - also inside one module, so `run("2024-01-02")`
+  names the files `run` writes. Detector `dataflow.linked`; `cross_module` / `--no-cross-module`;
+  `ScanResult.linked`.
+- Relative imports (`from .lake import load`) are resolved by the Python frontend.
 
 ### Changed
 - JSON report schema 1.1: column mappings carry `type` (`DIRECT`/`INDIRECT`); dataset-level mappings have

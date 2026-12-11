@@ -15,12 +15,18 @@ reached, the taint flowing into it identifies the datasets it was derived from:
 The analysis is flow-sensitive within a scope (straight-line, re-assignment
 overwrites) and deliberately ignores branches - it is a heuristic, which is
 why the resulting flows carry a confidence score.
+
+Given a :class:`LinkContext`, what a single file cannot know stays symbolic
+and is exported as a :class:`~lineage_scanner.analysis.code.linkage.ModuleLinkage`:
+calls to functions of other project modules (:class:`CallRef`), accesses whose
+dataset is named by a parameter (:class:`AccessRef`) and writes depending on
+either. The cross-module linker resolves them once every module is known.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -34,7 +40,19 @@ from lineage_scanner.analysis.code.model import (
     FunctionDef,
     Return,
 )
-from lineage_scanner.domain.models import Access, Confidence, Dataset, Flow
+from lineage_scanner.domain.linkage import (
+    AccessRef,
+    CallRef,
+    FunctionSummary,
+    LinkArgument,
+    LinkCall,
+    ModuleLinkage,
+    ParamRef,
+    Symbol,
+    SymbolicWrite,
+    TemplateAccess,
+)
+from lineage_scanner.domain.models import Access, Confidence, Dataset, Flow, Job, SourceLocation
 
 DATAFLOW_DETECTOR: Final = "dataflow"
 _MAX_ITERATIONS: Final = 5
@@ -46,18 +64,48 @@ class _Param:
     name: str
 
 
-type _Item = Dataset | _Param
+type _Item = Dataset | _Param | CallRef | AccessRef
 type _Taint = frozenset[_Item]
 _EMPTY: Final[_Taint] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class LinkContext:
+    """What a module needs to export a linkage summary."""
+
+    module: str
+    job: Job
+    path: str
+    resolve: Callable[[str], str | None]
+    """Qualified callee -> fully qualified name of a project function, ``None`` for anything else."""
+    templates: Mapping[int, Sequence[TemplateAccess]] = field(default_factory=dict)
+    """Parameterised accesses by call id."""
+    covered: frozenset[Access] = frozenset()
+    """Accesses represented by a template: their placeholder dataset is not worth linking on its own."""
+
+
+@dataclass(frozen=True, slots=True)
+class DataflowResult:
+    flows: list[Flow]
+    linkage: ModuleLinkage | None = None
 
 
 @dataclass(slots=True)
 class _Summary:
     returns: set[_Item] = field(default_factory=set)
     writes: dict[tuple[Access, frozenset[_Item]], None] = field(default_factory=dict)
+    template_writes: dict[tuple[Access, frozenset[_Item], str], None] = field(default_factory=dict)
 
-    def snapshot(self) -> tuple[frozenset[_Item], frozenset[tuple[Access, frozenset[_Item]]]]:
-        return frozenset(self.returns), frozenset(self.writes)
+    def snapshot(self) -> tuple[frozenset[_Item], frozenset[object], frozenset[object]]:
+        return frozenset(self.returns), frozenset(self.writes), frozenset(self.template_writes)
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedCall:
+    call: CallSite
+    target: str
+    scope: str
+    taints: tuple[_Taint, ...]
 
 
 @dataclass(slots=True)
@@ -70,34 +118,56 @@ class DataflowAnalyzer:
     """Computes dataset -> dataset flows from accesses attached to call sites."""
 
     def infer(self, model: CodeModel, call_accesses: Mapping[int, list[Access]]) -> list[Flow]:
-        return _Run(model, call_accesses).execute()
+        return _Run(model, call_accesses, None).execute().flows
+
+    def analyze(
+        self, model: CodeModel, call_accesses: Mapping[int, list[Access]], link: LinkContext | None
+    ) -> DataflowResult:
+        """Flows plus, with a ``link`` context, the module's linkage summary."""
+        return _Run(model, call_accesses, link).execute()
 
 
 class _Run:
-    def __init__(self, model: CodeModel, call_accesses: Mapping[int, list[Access]]) -> None:
+    def __init__(self, model: CodeModel, call_accesses: Mapping[int, list[Access]], link: LinkContext | None) -> None:
         self._accesses = call_accesses
+        self._link = link
         self._functions: dict[str, FunctionDef] = {f.scope: f for f in model.functions}
         self._by_name: dict[str, str] = {f.name: f.scope for f in model.functions if f.class_name is None}
         self._events: dict[str, list[Event]] = defaultdict(list)
         for event in model.events():
             self._events[event.scope].append(event)
         self._order = [MODULE_SCOPE, *(s for s in self._events if s != MODULE_SCOPE)]
-        self._summaries: dict[str, _Summary] = {scope: _Summary() for scope in self._functions}
+        self._summaries: dict[str, _Summary] = {scope: _Summary() for scope in (MODULE_SCOPE, *self._functions)}
+        self._templates: Mapping[int, Sequence[TemplateAccess]] = link.templates if link else {}
+        self._covered: frozenset[Access] = link.covered if link else frozenset()
+        self._placeholders = frozenset(access.dataset for access in self._covered)
+        self._scope_templates: dict[str, list[TemplateAccess]] = defaultdict(list)
+        if link is not None:
+            for templates in link.templates.values():
+                for template in templates:
+                    self._scope_templates[_local_scope(template.function, link)].append(template)
         self._class_vars: dict[str, dict[str, _Taint]] = defaultdict(dict)
         self._module = _ScopeState()
         self._flows: dict[tuple[str, str, str, int], Flow] = {}
+        self._recorded: dict[str, _RecordedCall] = {}
+        self._targets: dict[int, str] = {}
+        self._relevant: frozenset[str] = frozenset()
+        if link is not None:
+            self._targets = {c.id: t for c in model.calls if (t := self._link_target(c, link)) is not None}
+            self._relevant = self._relevant_scopes(model)
 
-    def execute(self) -> list[Flow]:
+    def execute(self) -> DataflowResult:
         for _ in range(_MAX_ITERATIONS):
             before = {scope: summary.snapshot() for scope, summary in self._summaries.items()}
             self._flows.clear()
+            self._recorded.clear()
             self._module = _ScopeState()
             for scope in self._order:
                 self._run_scope(scope)
             after = {scope: summary.snapshot() for scope, summary in self._summaries.items()}
             if before == after:
                 break
-        return list(self._flows.values())
+        return DataflowResult(list(self._flows.values()), self._linkage())
 
     # ---------------------------------------------------------------- scope
     def _run_scope(self, scope: str) -> None:
@@ -113,7 +183,7 @@ class _Run:
                 taint = self._taint(event.names, event.inputs, state, function)
                 for target in event.targets:
                     self._assign(target, taint, state, function)
-            elif isinstance(event, Return) and scope in self._summaries:
+            elif isinstance(event, Return) and function is not None:
                 self._summaries[scope].returns |= self._taint(event.names, event.inputs, state, function)
 
     def _on_call(self, call: CallSite, scope: str, state: _ScopeState, function: FunctionDef | None) -> None:
@@ -123,25 +193,66 @@ class _Run:
             state.calls[call.id] = self._apply_summary(callee_scope, call, scope, state, function)
             return
         accesses = self._accesses.get(call.id, [])
-        reads = frozenset(a.dataset for a in accesses if a.mode.reads)
+        templates = self._templates.get(call.id, ())
+        reads: set[_Item] = {a.dataset for a in accesses if a.mode.reads}
+        reads |= {AccessRef(t.id) for t in templates if t.reads}
         for write in (a for a in accesses if a.mode.writes):
-            self._record_write(write, incoming - {write.dataset}, scope)
-        state.calls[call.id] = incoming | reads
+            self._record_write(write, incoming - {write.dataset}, scope, symbolic=write not in self._covered)
+        summary = self._summaries.get(scope)
+        for template in templates:
+            if template.writes and summary is not None:
+                dependencies = incoming - {access.dataset for access in template.accesses}
+                summary.template_writes.setdefault((template.access, dependencies, template.id), None)
+        target = self._targets.get(call.id)
+        if target is not None:
+            self._record_call(call, target, scope, state, function)
+            reads.add(CallRef(self._call_key(call)))
+        state.calls[call.id] = incoming | frozenset(reads)
+
+    def _link_target(self, call: CallSite, link: LinkContext) -> str | None:
+        """Fully qualified project function a call targets, unless it is resolved locally."""
+        if not call.qualified:
+            return None
+        name = call.callee.replace("()", "")
+        if name in self._functions:  # method of a local class called on an instance
+            return f"{link.module}.{name}"
+        return link.resolve(name)
+
+    def _relevant_scopes(self, model: CodeModel) -> frozenset[str]:
+        """Scopes whose calls matter to the linker: they (transitively) call project code of other modules or
+        hold parameterised accesses. Local calls into any other scope are fully handled here."""
+        relevant = {c.scope for c in model.calls if c.id in self._targets or c.id in self._templates}
+        callers: dict[str, set[str]] = defaultdict(set)
+        for call in model.calls:
+            callee = self._resolve_local(call, self._functions.get(call.scope))
+            if callee is not None:
+                callers[callee].add(call.scope)
+        pending = list(relevant)
+        while pending:
+            for caller in callers.get(pending.pop(), ()):
+                if caller not in relevant:
+                    relevant.add(caller)
+                    pending.append(caller)
+        return frozenset(relevant)
 
     def _apply_summary(
         self, callee_scope: str, call: CallSite, scope: str, state: _ScopeState, function: FunctionDef | None
     ) -> _Taint:
         summary = self._summaries[callee_scope]
         binding = self._bind(self._functions[callee_scope], call, state, function)
+        key = self._call_key(call)
         for write, dependencies in list(summary.writes):
-            self._record_write(write, _instantiate(dependencies, callee_scope, binding), scope)
-        return _instantiate(summary.returns, callee_scope, binding)
+            self._record_write(write, _instantiate(dependencies, callee_scope, binding, key), scope)
+        if self._link is not None and callee_scope in self._relevant:
+            target = f"{self._link.module}.{callee_scope}"
+            self._record_call(call, target, scope, state, function)
+        return _instantiate(summary.returns, callee_scope, binding, key)
 
-    def _record_write(self, write: Access, dependencies: Iterable[_Item], scope: str) -> None:
-        params: set[_Item] = set()
+    def _record_write(self, write: Access, dependencies: Iterable[_Item], scope: str, *, symbolic: bool = True) -> None:
+        unresolved: set[_Item] = set()
         for item in dependencies:
-            if isinstance(item, _Param):
-                params.add(item)
+            if not isinstance(item, Dataset):
+                unresolved.add(item)
                 continue
             if item.id == write.dataset.id:
                 continue
@@ -157,8 +268,83 @@ class _Run:
                     confidence=min(write.confidence, Confidence.HIGH),
                 ),
             )
-        if params and scope in self._summaries:
-            self._summaries[scope].writes.setdefault((write, frozenset(params)), None)
+        if unresolved and symbolic and scope in self._summaries:
+            self._summaries[scope].writes.setdefault((write, frozenset(unresolved)), None)
+
+    def _record_call(
+        self,
+        call: CallSite,
+        target: str,
+        scope: str,
+        state: _ScopeState,
+        function: FunctionDef | None,
+    ) -> None:
+        """Remember a call for the linkage; its argument taint is exported once the fixpoint is reached."""
+        taints = tuple(self._argument_taint(argument, state, function) for argument in call.arguments)
+        self._recorded[self._call_key(call)] = _RecordedCall(call, target, scope, taints)
+
+    # ------------------------------------------------------------ linkage
+    def _linkage(self) -> ModuleLinkage | None:
+        if self._link is None:
+            return None
+        calls = tuple(self._link_call(key, recorded) for key, recorded in self._recorded.items())
+        functions: list[FunctionSummary] = []
+        callers = {call.caller for call in calls}
+        for scope, summary in self._summaries.items():
+            function = self._functions.get(scope)
+            name = f"{self._link.module}.{scope}"
+            exported = FunctionSummary(
+                name=name,
+                params=function.params if function is not None else (),
+                is_method=function.is_method if function is not None else False,
+                returns=self._export(summary.returns) if function is not None else frozenset(),
+                writes=(
+                    *(SymbolicWrite(w, self._export(d)) for w, d in summary.writes),
+                    *(SymbolicWrite(w, self._export(d), t) for w, d, t in summary.template_writes),
+                ),
+                templates=tuple(self._scope_templates.get(scope, ())),
+            )
+            # A result derived from parameters only adds nothing: call results already carry their arguments' taint.
+            informative = any(not isinstance(item, ParamRef) for item in exported.returns)
+            if informative or exported.writes or exported.templates or name in callers:
+                functions.append(exported)
+        return ModuleLinkage(self._link.module, tuple(functions), calls)
+
+    def _link_call(self, key: str, recorded: _RecordedCall) -> LinkCall:
+        assert self._link is not None
+        call, function = recorded.call, self._functions.get(recorded.scope)
+        params = set(function.params) if function is not None else set()
+        arguments = tuple(
+            LinkArgument(
+                position=argument.position,
+                keyword=argument.keyword,
+                taint=self._export(taint),
+                value=argument.value,
+                parameter=argument.expression.strip() if argument.expression.strip() in params else None,
+            )
+            for argument, taint in zip(call.arguments, recorded.taints, strict=True)
+        )
+        return LinkCall(
+            key=key,
+            caller=f"{self._link.module}.{recorded.scope}",
+            target=recorded.target,
+            arguments=arguments,
+            job=self._link.job,
+            location=SourceLocation(self._link.path, call.line, call.column),
+            bound=call.via_attribute and ("()" in call.callee or call.callee.startswith(("self.", "cls."))),
+        )
+
+    def _export(self, items: Iterable[_Item]) -> frozenset[Symbol]:
+        assert self._link is not None
+        module = self._link.module
+        return frozenset(
+            ParamRef(f"{module}.{item.scope}", item.name) if isinstance(item, _Param) else item
+            for item in items
+            if item not in self._placeholders  # represented by their template (an ``AccessRef``)
+        )
+
+    def _call_key(self, call: CallSite) -> str:
+        return f"{self._link.module if self._link else ''}:{call.id}"
 
     # ------------------------------------------------------------- helpers
     def _taint(
@@ -210,11 +396,19 @@ class _Run:
         return self._taint(argument.names, argument.inputs, state, function)
 
 
-def _instantiate(items: Iterable[_Item], scope: str, binding: Mapping[str, _Taint]) -> _Taint:
+def _instantiate(items: Iterable[_Item], scope: str, binding: Mapping[str, _Taint], call: str) -> _Taint:
+    """Bind a local callee's summary to a call: parameters to argument taint, parameterised reads via the call."""
     result: set[_Item] = set()
     for item in items:
         if isinstance(item, _Param) and item.scope == scope:
             result |= binding.get(item.name, _EMPTY)
+        elif isinstance(item, AccessRef):
+            result.add(AccessRef(item.template, (*item.calls, call)))
         else:
             result.add(item)
     return frozenset(result)
+
+
+def _local_scope(function: str, link: LinkContext) -> str:
+    prefix = f"{link.module}."
+    return function[len(prefix) :] if function.startswith(prefix) else function

@@ -78,6 +78,9 @@ def scan(
     no_schema_inference: Annotated[
         bool, typer.Option("--no-schema-inference", help="Do not learn schemas from DDL / dbt files in PATH.")
     ] = False,
+    no_cross_module: Annotated[
+        bool, typer.Option("--no-cross-module", help="Do not follow Python data-flow across project modules.")
+    ] = False,
     project: Annotated[str | None, typer.Option(help="Job namespace (default: folder name).")] = None,
     no_gitignore: Annotated[bool, typer.Option("--no-gitignore", help="Ignore .gitignore files.")] = False,
     no_dynamic: Annotated[bool, typer.Option("--no-dynamic", help="Hide runtime-only sources.")] = False,
@@ -97,6 +100,7 @@ def scan(
         "rule_files": tuple(rules) if rules else None,
         "schema_files": tuple(schemas) if schemas else None,
         "infer_schemas": False if no_schema_inference else None,
+        "cross_module": False if no_cross_module else None,
         "project": project,
         "respect_gitignore": False if no_gitignore else None,
         "include_dynamic": False if no_dynamic else None,

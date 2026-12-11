@@ -41,6 +41,9 @@ class ScanConfig(BaseModel):
     schema_files: tuple[Path, ...] = Field(
         default=(), description="Schema files: dbt catalog/manifest, JSON/YAML table mappings, CSV, DDL"
     )
+    cross_module: bool = Field(
+        default=True, description="Follow Python data-flow into functions imported from other project modules"
+    )
     parser_backend: Literal["auto", "lexical", "treesitter"] = "auto"
     include_dynamic: bool = Field(default=True, description="Report sources whose name is only known at runtime")
     include_literals: bool = Field(default=True, description="Classify free-standing string literals")

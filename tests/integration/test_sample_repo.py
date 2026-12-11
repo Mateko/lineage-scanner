@@ -73,6 +73,10 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("s3://vendor-drop/eod/latest.csv", "file://data/raw/eod_latest.csv"),
         ("s3://quant-lake/signals/momentum.parquet", "file://output/signals_review.csv"),
         ("warehouse://ticks.quotes_stage", "warehouse://ticks.quotes"),
+        # `run("2024-01-02")` materialises the parameterised paths of `run` (linked at the call site)
+        ("https://api.pricevendor.com/v2/eod/2024-01-02", "file://data/curated/prices/2024-01-02.parquet"),
+        ("warehouse://ref.instruments", "file://data/curated/prices/2024-01-02.parquet"),
+        ("file://data/curated/prices/2024-01-02.parquet", "s3://quant-lake/prices/2024-01-02.parquet"),
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -169,3 +173,28 @@ def test_cli_accepts_schema_files(tmp_path: Path) -> None:
     report = json.loads((tmp_path / "out" / "lineage.json").read_text(encoding="utf-8"))
     (flow,) = report["flows"]
     assert {c["target"] for c in flow["columns"]} == {"sym", "qty"}
+
+
+@pytest.mark.parametrize(("flags", "linked"), [([], True), (["--no-cross-module"], False)])
+def test_cli_cross_module_flag(tmp_path: Path, flags: list[str], linked: bool) -> None:
+    repo = tmp_path / "repo"
+    (repo / "lake").mkdir(parents=True)
+    (repo / "lake" / "io.py").write_text(
+        "def publish(df, name):\n    df.to_parquet(f's3://lake/{name}.parquet')\n", encoding="utf-8"
+    )
+    (repo / "job.py").write_text(
+        "import pandas as pd\nfrom lake.io import publish\npublish(pd.read_csv('in/fills.csv'), 'fills')\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    outcome = CliRunner().invoke(app, ["scan", str(repo), "-o", str(out), "-f", "json", "-q", "--no-inference", *flags])
+    assert outcome.exit_code == 0, outcome.output
+    report = json.loads((out / "lineage.json").read_text(encoding="utf-8"))
+    edges = {(f["source"], f["target"]) for f in report["flows"]}
+    assert (("file://in/fills.csv", "s3://lake/fills.parquet") in edges) is linked
+
+
+def test_linked_writes_are_explained_without_guessing(result: ScanResult) -> None:
+    linked_target = "s3://quant-lake/prices/2024-01-02.parquet"
+    detectors = {f.detector for f in result.graph.flows if f.target.id == linked_target}
+    assert detectors == {"s3.upload"}  # a transfer flow, not co-occurrence inference

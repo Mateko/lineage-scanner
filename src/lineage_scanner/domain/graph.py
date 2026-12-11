@@ -150,6 +150,10 @@ class LineageGraphBuilder:
 
     def add(self, result: ExtractionResult) -> LineageGraphBuilder:
         self._files += 1
+        return self.add_derived(result)
+
+    def add_derived(self, result: ExtractionResult) -> LineageGraphBuilder:
+        """Findings that span files (cross-module linking): merged like a file's, but not counted as one."""
         for job in result.jobs:
             self._jobs.setdefault(job.id, job)
         for access in result.accesses:

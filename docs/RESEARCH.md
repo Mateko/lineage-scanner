@@ -81,7 +81,7 @@ and transferable between worker processes.
 * ~~Schema-aware column lineage (`SELECT *` expansion) from dbt `catalog.json`, information_schema dumps or DDL.~~
   (0.2, see section 5)
 * ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
-* Cross-module call graphs for Python and JVM.
+* ~~Cross-module call graphs for Python~~ (0.2, see section 6); JVM languages remain.
 * CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies.
 * Incremental scans with a content-hash cache.
 
@@ -136,3 +136,47 @@ value and stay `DIRECT` even though the spec mentions it under `CONDITIONAL`; na
 sqlglot's refusal to guess is correct for an optimizer but wrong for lineage discovery. Qualification is
 retried with increasingly lenient assumptions (innermost-scope resolution, no alias expansion, no schema),
 and a column qualified with a table alias is taken as proof that the column exists.
+
+## 6. Cross-module data-flow for Python (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [PyCG: Practical Call Graph Generation in Python](https://arxiv.org/abs/2103.00587) (ICSE 2021) | Static, context-insensitive call graphs that follow modules, classes, closures and higher-order functions; the authors report ~99.2% precision and ~69.9% recall. Precision over recall is the right trade-off for lineage too: a wrong edge invents a pipeline, a missing one only weakens it. |
+| [JARVIS](https://arxiv.org/abs/2305.05949) (2023) | Successor work reporting better precision, recall and speed than PyCG by being flow-sensitive and application-centred - analyse the project, not its dependencies. |
+| [Pysa](https://engineering.fb.com/security/pysa/) and its [documentation](https://pyre-check.org/docs/pysa-basics/) | Taint analysis at Meta scale is summary-based: iterative rounds compute, per function, which return values carry source data and which parameters reach sinks; callers reuse the summaries instead of re-analysing callees. |
+| [Compositional taint analysis for enforcing security policies at scale](https://cdn.amazon.science/fd/bf/599c58144464b061bda3ce078ae3/compositional-taint-analysis-for-enforcing-security-policies-at-scale.pdf) (Amazon) | Compositional (per-function summary) analysis is what makes taint tracking scale to large code bases and incremental runs. |
+| [PyFlow](https://arxiv.org/abs/2608.07026) (2026) | Inter-procedural (IFDS-style) analysis framework for Python that caches function summaries - again: summaries are the unit of reuse. |
+
+### ADR-11: Symbolic summaries per module, linked after extraction
+*Context:* quant code bases concentrate I/O in shared helpers (`lake.save(df, path)`, `db.load(table)`), so
+per-file analysis reports `dynamic://` datasets where the real names are one import away. A whole-program
+analysis would break per-file parallelism and the planned content-hash cache. *Decision:* Keep files
+independent. Each Python module exports a `ModuleLinkage`: function summaries whose unknowns stay symbolic
+(`ParamRef`, `CallRef` for calls into other project modules, `AccessRef` for parameterised reads), calls into
+project code with their argument taint and string values, and parameterised accesses (`TemplateAccess`: the
+dataset name is a parameter or a template over parameters, including SQL statements). After extraction the
+`CrossModuleLinker` computes effective summaries callees-first over the strongly connected components of the
+project call graph (bounded worklist fixpoint inside recursive components) and instantiates them at call
+sites; what becomes concrete is emitted there, what still depends on the caller's parameters is lifted into
+the caller's summary. Calls inside one module are linked the same way, so `run("2024-01-02")` also
+materialises `f"{DATA_DIR}/curated/prices/{day}.parquet"` in its own file. *Consequences:* +5-10% scan time on 200-file packages (only summaries that can matter
+are exported: a result derived solely from parameters adds nothing, since call results already carry their
+arguments' taint); a 1500-module call chain links in about 40 ms. Per-file results now depend on the module
+index, whose `fingerprint` must be part of a future cache key.
+
+### ADR-12: Resolve imports against the repository, refuse to guess
+*Decision:* A `ModuleIndex` maps every Python file to its dotted name and all its suffixes (repositories rarely
+declare their import root: `src/` layouts, monorepos, scripts importing siblings). Imports resolve exactly,
+then to a unique suffix, then to the candidate closest to the importer; equally close candidates resolve to
+nothing. Relative imports are resolved in the frontend; re-exports (`pkg/__init__.py`) are followed through
+each module's import table. Only calls whose callee is an imported name or a tracked instance are linked, so
+a local variable that shadows a module name cannot create an edge.
+
+### ADR-13: Attribute linked findings to the call site
+*Decision:* An access or flow that becomes concrete at a call site belongs to the caller's job and location
+(the code that names the dataset), keeps the detector of the original access and records `via` (the function
+holding the access) and `linked: true`. Flows found by composition use the detector `dataflow.linked`
+and are capped at medium confidence (0.6). When a call site passes a value unknown statically, the templated
+dataset from the callee (`warehouse://{table}`) stands in, but bare `dynamic://` placeholders never do.

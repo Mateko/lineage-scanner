@@ -19,7 +19,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from lineage_scanner.domain.linkage import ModuleLinkage
 
 
 class DatasetKind(StrEnum):
@@ -270,6 +273,8 @@ class ExtractionResult:
     accesses: list[Access] = field(default_factory=list)
     flows: list[Flow] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    linkage: ModuleLinkage | None = None
+    """Symbolic data-flow summary, resolved across modules after extraction (Python modules)."""
 
     def extend(self, other: ExtractionResult) -> None:
         for job in other.jobs:
@@ -278,6 +283,7 @@ class ExtractionResult:
         self.accesses.extend(other.accesses)
         self.flows.extend(other.flows)
         self.diagnostics.extend(other.diagnostics)
+        self.linkage = self.linkage or other.linkage
 
     def deduplicated(self) -> ExtractionResult:
         return ExtractionResult(
@@ -287,6 +293,7 @@ class ExtractionResult:
             accesses=_unique(self.accesses),
             flows=_unique(self.flows),
             diagnostics=list(dict.fromkeys(self.diagnostics)),
+            linkage=self.linkage,
         )
 
     @property

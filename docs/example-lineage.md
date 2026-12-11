@@ -22,82 +22,88 @@ flowchart LR
   classDef market_data fill:#E15759,stroke:#333,color:#fff
   classDef unknown fill:#9D9D9D,stroke:#333,color:#fff
   d0{{"endpoint://internal/api/quotes"}}:::api
-  d1[/"file://data/curated/prices/#123;day#125;.parquet"/]:::file
-  d2[/"file://data/factors/fama_french.csv"/]:::file
-  d3[/"file://data/raw/eod_latest.csv"/]:::file
-  d4[/"file://data/raw/holidays.json"/]:::file
-  d5[/"file://output/factor_exposures.csv"/]:::file
-  d6[/"file://output/signals_review.csv"/]:::file
-  d7[/"file://snapshots/#123;symbol#125;.json"/]:::file
-  d8{{"https://api.pricevendor.com/v2/eod/#123;day#125;"}}:::api
-  d9{{"https://calendar.exchange.io/v1/holidays"}}:::api
-  d10{{"https://md.exchange-feed.io/v1/quotes/#123;symbol#125;"}}:::api
-  d11[\"s3://quant-lake/positions"/]:::object_store
-  d12[\"s3://quant-lake/prices/#123;day#125;.parquet"/]:::object_store
-  d13[\"s3://quant-lake/risk/exposure_usd"/]:::object_store
-  d14[\"s3://quant-lake/signals/momentum.parquet"/]:::object_store
-  d15[\"s3://quant-lake/trades"/]:::object_store
-  d16[\"s3://vendor-drop/eod/latest.csv"/]:::object_store
-  d17[\"s3://vendor-drop/trades/2024"/]:::object_store
-  d18[("warehouse://exposures_v")]:::table
-  d19[("warehouse://fct_positions")]:::table
-  d20[("warehouse://mart.daily_pnl")]:::table
-  d21[("warehouse://mart.daily_prices")]:::table
-  d22[("warehouse://mart.daily_returns")]:::table
-  d23[("warehouse://mart.v_desk_pnl")]:::table
-  d24[("warehouse://mart.v_pnl_latest")]:::table
-  d25[("warehouse://oms.exec_reports")]:::table
-  d26[("warehouse://oms.fills")]:::table
-  d27[("warehouse://oms.orders")]:::table
-  d28[("warehouse://raw.eod_prices")]:::table
-  d29[("warehouse://raw.trades")]:::table
-  d30[("warehouse://ref.desks")]:::table
-  d31[("warehouse://ref.fx_rates")]:::table
-  d32[("warehouse://ref.instruments")]:::table
-  d33[("warehouse://risk.exposures")]:::table
-  d34[("warehouse://risk.var_inputs")]:::table
-  d35[("warehouse://staging.prices")]:::table
-  d36[("warehouse://stg_fills")]:::table
-  d37[("warehouse://ticks.quotes")]:::table
-  d38[("warehouse://ticks.quotes_stage")]:::table
-  d1 -->|"etl_prices.py"| d12
-  d2 -->|"factor_model.R"| d5
-  d8 -->|"etl_prices.py"| d1
-  d9 -->|"sync_drop.sh"| d4
-  d10 -->|"client.ts"| d0
-  d10 -->|"client.ts"| d7
-  d11 -->|"Exposure.scala"| d13
-  d14 -->|"signals.ipynb"| d6
-  d15 -->|"spark_risk.py"| d18
-  d15 -->|"spark_risk.py"| d33
-  d16 -->|"sync_drop.sh"| d3
-  d17 -->|"daily_pnl.sql"| d29
-  d18 -->|"spark_risk.py"| d34
-  d20 -->|"mart.sql"| d23
-  d20 -->|"daily_pnl.sql"| d24
-  d21 -->|"spark_risk.py"| d18
-  d21 -->|"spark_risk.py"| d33
-  d22 -->|"factor_model.R"| d5
-  d25 -->|"OrderRepository.java"| d26
-  d26 -->|"stg_fills.sql"| d36
-  d27 -->|"stg_fills.sql"| d36
-  d28 -->|"sync_drop.sh"| d35
-  d29 -->|"daily_pnl.sql"| d20
-  d30 -->|"daily_pnl.sql"| d20
-  d31 -->|"Exposure.scala"| d13
-  d32 -->|"etl_prices.py"| d1
-  d35 -->|"etl_prices.py"| d21
-  d36 -->|"fct_positions.sql"| d19
-  d38 -->|"client.ts"| d37
+  d1[/"file://data/curated/prices/2024-01-02.parquet"/]:::file
+  d2[/"file://data/curated/prices/#123;day#125;.parquet"/]:::file
+  d3[/"file://data/factors/fama_french.csv"/]:::file
+  d4[/"file://data/raw/eod_latest.csv"/]:::file
+  d5[/"file://data/raw/holidays.json"/]:::file
+  d6[/"file://output/factor_exposures.csv"/]:::file
+  d7[/"file://output/signals_review.csv"/]:::file
+  d8[/"file://snapshots/#123;symbol#125;.json"/]:::file
+  d9{{"https://api.pricevendor.com/v2/eod/2024-01-02"}}:::api
+  d10{{"https://api.pricevendor.com/v2/eod/#123;day#125;"}}:::api
+  d11{{"https://calendar.exchange.io/v1/holidays"}}:::api
+  d12{{"https://md.exchange-feed.io/v1/quotes/#123;symbol#125;"}}:::api
+  d13[\"s3://quant-lake/positions"/]:::object_store
+  d14[\"s3://quant-lake/prices/2024-01-02.parquet"/]:::object_store
+  d15[\"s3://quant-lake/prices/#123;day#125;.parquet"/]:::object_store
+  d16[\"s3://quant-lake/risk/exposure_usd"/]:::object_store
+  d17[\"s3://quant-lake/signals/momentum.parquet"/]:::object_store
+  d18[\"s3://quant-lake/trades"/]:::object_store
+  d19[\"s3://vendor-drop/eod/latest.csv"/]:::object_store
+  d20[\"s3://vendor-drop/trades/2024"/]:::object_store
+  d21[("warehouse://exposures_v")]:::table
+  d22[("warehouse://fct_positions")]:::table
+  d23[("warehouse://mart.daily_pnl")]:::table
+  d24[("warehouse://mart.daily_prices")]:::table
+  d25[("warehouse://mart.daily_returns")]:::table
+  d26[("warehouse://mart.v_desk_pnl")]:::table
+  d27[("warehouse://mart.v_pnl_latest")]:::table
+  d28[("warehouse://oms.exec_reports")]:::table
+  d29[("warehouse://oms.fills")]:::table
+  d30[("warehouse://oms.orders")]:::table
+  d31[("warehouse://raw.eod_prices")]:::table
+  d32[("warehouse://raw.trades")]:::table
+  d33[("warehouse://ref.desks")]:::table
+  d34[("warehouse://ref.fx_rates")]:::table
+  d35[("warehouse://ref.instruments")]:::table
+  d36[("warehouse://risk.exposures")]:::table
+  d37[("warehouse://risk.var_inputs")]:::table
+  d38[("warehouse://staging.prices")]:::table
+  d39[("warehouse://stg_fills")]:::table
+  d40[("warehouse://ticks.quotes")]:::table
+  d41[("warehouse://ticks.quotes_stage")]:::table
+  d1 -->|"etl_prices.py"| d14
+  d2 -->|"etl_prices.py"| d15
+  d3 -->|"factor_model.R"| d6
+  d9 -->|"etl_prices.py"| d1
+  d10 -->|"etl_prices.py"| d2
+  d11 -->|"sync_drop.sh"| d5
+  d12 -->|"client.ts"| d0
+  d12 -->|"client.ts"| d8
+  d13 -->|"Exposure.scala"| d16
+  d17 -->|"signals.ipynb"| d7
+  d18 -->|"spark_risk.py"| d21
+  d18 -->|"spark_risk.py"| d36
+  d19 -->|"sync_drop.sh"| d4
+  d20 -->|"daily_pnl.sql"| d32
+  d21 -->|"spark_risk.py"| d37
+  d23 -->|"mart.sql"| d26
+  d23 -->|"daily_pnl.sql"| d27
+  d24 -->|"spark_risk.py"| d21
+  d24 -->|"spark_risk.py"| d36
+  d25 -->|"factor_model.R"| d6
+  d28 -->|"OrderRepository.java"| d29
+  d29 -->|"stg_fills.sql"| d39
+  d30 -->|"stg_fills.sql"| d39
+  d31 -->|"sync_drop.sh"| d38
+  d32 -->|"daily_pnl.sql"| d23
+  d33 -->|"daily_pnl.sql"| d23
+  d34 -->|"Exposure.scala"| d16
+  d35 -->|"etl_prices.py"| d1
+  d35 -->|"etl_prices.py"| d2
+  d38 -->|"etl_prices.py"| d24
+  d39 -->|"fct_positions.sql"| d22
+  d41 -->|"client.ts"| d40
 ```
 
 ### Data sources by kind
 
-- **api**: 8
+- **api**: 9
 - **database**: 10
-- **file**: 9
+- **file**: 10
 - **market_data**: 3
-- **object_store**: 10
+- **object_store**: 11
 - **stream**: 4
 - **table**: 25
 
@@ -106,6 +112,7 @@ flowchart LR
 | Dataset | Kind | Modes | Where | Confidence |
 |---|---|---|---|---:|
 | `endpoint://internal/api/quotes` | api | write | services/marketdata/client.ts:12 | 0.90 |
+| `https://api.pricevendor.com/v2/eod/2024-01-02` | api | read | pipelines/etl_prices.py:41 | 0.60 |
 | `https://api.pricevendor.com/v2/eod/{day}` | api | read | pipelines/etl_prices.py:17 | 0.60 |
 | `https://calendar.exchange.io/v1/holidays` | api | read | scripts/sync_drop.sh:5 | 0.90 |
 | `https://fx.rates-provider.com/latest` | api | read | services/positions/main.go:13 | 0.90 |
@@ -125,6 +132,7 @@ flowchart LR
 | `redis://cache.internal:6379/0` | database | reference | config/.env:2 | 0.90 |
 | `file:///etc/oms/venues.csv` | file | read | services/oms/src/OrderRepository.java:22 | 0.90 |
 | `file:///var/data/positions_snapshot.csv` | file | write | services/positions/main.go:15 | 0.90 |
+| `file://data/curated/prices/2024-01-02.parquet` | file | read, write | pipelines/etl_prices.py:41 | 0.60 |
 | `file://data/curated/prices/{day}.parquet` | file | read, write | pipelines/etl_prices.py:33 | 0.60 |
 | `file://data/factors/fama_french.csv` | file | read | research/factor_model.R:6 | 0.90 |
 | `file://data/raw/eod_latest.csv` | file | write | scripts/sync_drop.sh:3 | 0.90 |
@@ -138,6 +146,7 @@ flowchart LR
 | `s3://quant-archive/oms` | object_store | reference | config/application.yml:12 | 0.90 |
 | `s3://quant-lake/` | object_store | reference | config/application.yml:11 | 0.90 |
 | `s3://quant-lake/positions` | object_store | read | risk/Exposure.scala:3 | 0.90 |
+| `s3://quant-lake/prices/2024-01-02.parquet` | object_store | write | pipelines/etl_prices.py:41 | 0.60 |
 | `s3://quant-lake/prices/latest.parquet` | object_store | read | services/positions/main.go:17 | 0.90 |
 | `s3://quant-lake/prices/{day}.parquet` | object_store | write | pipelines/etl_prices.py:35 | 0.60 |
 | `s3://quant-lake/risk/exposure_usd` | object_store | write | risk/Exposure.scala:6 | 0.90 |
@@ -179,8 +188,10 @@ flowchart LR
 
 | Source | Target | Via | Columns | Confidence |
 |---|---|---|---:|---:|
+| `file://data/curated/prices/2024-01-02.parquet` | `s3://quant-lake/prices/2024-01-02.parquet` | pipelines/etl_prices.py:41 | 0 | 0.60 |
 | `file://data/curated/prices/{day}.parquet` | `s3://quant-lake/prices/{day}.parquet` | pipelines/etl_prices.py:35 | 0 | 0.60 |
 | `file://data/factors/fama_french.csv` | `file://output/factor_exposures.csv` | research/factor_model.R:8 | 0 | 0.90 |
+| `https://api.pricevendor.com/v2/eod/2024-01-02` | `file://data/curated/prices/2024-01-02.parquet` | pipelines/etl_prices.py:41 | 0 | 0.60 |
 | `https://api.pricevendor.com/v2/eod/{day}` | `file://data/curated/prices/{day}.parquet` | pipelines/etl_prices.py:33 | 0 | 0.60 |
 | `https://calendar.exchange.io/v1/holidays` | `file://data/raw/holidays.json` | scripts/sync_drop.sh:5 | 0 | 0.90 |
 | `https://md.exchange-feed.io/v1/quotes/{symbol}` | `endpoint://internal/api/quotes` | services/marketdata/client.ts:12 | 0 | 0.90 |
@@ -204,6 +215,7 @@ flowchart LR
 | `warehouse://raw.trades` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 6 | 0.90 |
 | `warehouse://ref.desks` | `warehouse://mart.daily_pnl` | sql/daily_pnl.sql:2 | 3 | 0.90 |
 | `warehouse://ref.fx_rates` | `s3://quant-lake/risk/exposure_usd` | risk/Exposure.scala:6 | 0 | 0.90 |
+| `warehouse://ref.instruments` | `file://data/curated/prices/2024-01-02.parquet` | pipelines/etl_prices.py:41 | 0 | 0.60 |
 | `warehouse://ref.instruments` | `file://data/curated/prices/{day}.parquet` | pipelines/etl_prices.py:33 | 0 | 0.60 |
 | `warehouse://staging.prices` | `warehouse://mart.daily_prices` | pipelines/etl_prices.py:37 | 1 | 0.90 |
 | `warehouse://stg_fills` | `warehouse://fct_positions` | dbt/models/marts/fct_positions.sql:1 | 5 | 0.90 |

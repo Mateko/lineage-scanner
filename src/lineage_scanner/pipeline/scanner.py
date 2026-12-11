@@ -11,12 +11,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
+from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, SourceFile
+from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import Diagnostic, ExtractionResult, Severity, SourceLocation
-from lineage_scanner.extractors.registry import ExtractorRegistry
+from lineage_scanner.extractors.registry import ExtractorRegistry, build_context
 from lineage_scanner.schemas.collector import SchemaCollection, SchemaCollector
 
 _HEAD_BYTES: Final = 4096
@@ -35,6 +38,8 @@ class ScanResult:
     duration_seconds: float
     files: tuple[SourceFile, ...] = field(default=())
     catalog: SchemaCatalog = field(default_factory=SchemaCatalog)
+    linked: ExtractionResult = field(default_factory=lambda: ExtractionResult(path=LINKED_PATH, language="python"))
+    """Accesses and flows found by following data-flow across Python modules."""
 
 
 class Scanner:
@@ -65,9 +70,11 @@ class Scanner:
         project = self._config.project_name(root)
         files = self.discover(root)
         schemas = self.collect_schemas(files)
-        results = list(self._extract_all(files, project, schemas.catalog, progress))
+        modules = self.index_modules(files)
+        results = list(self._extract_all(files, project, schemas.catalog, modules, progress))
+        linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
-        graph = builder.add_all(results).add_diagnostics(schemas.diagnostics).build()
+        graph = builder.add_all(results).add_derived(linked).add_diagnostics(schemas.diagnostics).build()
         if self._config.min_confidence > 0:
             graph = graph.filtered(self._config.min_confidence)
         return ScanResult(
@@ -78,6 +85,7 @@ class Scanner:
             duration_seconds=time.perf_counter() - started,
             files=tuple(files),
             catalog=schemas.catalog,
+            linked=linked,
         )
 
     def collect_schemas(self, files: list[SourceFile]) -> SchemaCollection:
@@ -87,19 +95,38 @@ class Scanner:
         collector = SchemaCollector.create(self._config.sql_dialect, load_plugins=self._config.load_plugins)
         return collector.collect(files if self._config.infer_schemas else (), self._config.schema_files)
 
+    def index_modules(self, files: list[SourceFile]) -> ModuleIndex | None:
+        """Python modules of the project, so imports of project code can be followed (``cross_module``)."""
+        if not self._config.cross_module:
+            return None
+        return ModuleIndex.from_paths(f.relative_path for f in files if f.language is Language.PYTHON)
+
+    def link(self, results: list[ExtractionResult], project: str, catalog: SchemaCatalog) -> ExtractionResult:
+        """Resolve the per-module data-flow summaries against each other."""
+        linkages = [r.linkage for r in results if r.linkage is not None]
+        if not linkages:
+            return ExtractionResult(path=LINKED_PATH, language="python")
+        context = build_context(self._config, project, catalog)
+        return CrossModuleLinker.create(context.resolver, context.sql).link(linkages)
+
     def _extract_all(
-        self, files: list[SourceFile], project: str, catalog: SchemaCatalog, progress: ProgressCallback | None
+        self,
+        files: list[SourceFile],
+        project: str,
+        catalog: SchemaCatalog,
+        modules: ModuleIndex | None,
+        progress: ProgressCallback | None,
     ) -> Iterator[ExtractionResult]:
         workers = self._config.workers or os.cpu_count() or 1
         if workers <= 1 or len(files) < _PARALLEL_THRESHOLD:
-            registry = ExtractorRegistry.create(self._config, project, catalog)
+            registry = ExtractorRegistry.create(self._config, project, catalog, modules)
             for file in files:
                 yield extract_file(registry, file)
                 if progress:
                     progress(file)
             return
         with ProcessPoolExecutor(
-            max_workers=workers, initializer=_init_worker, initargs=(self._config, project, catalog)
+            max_workers=workers, initializer=_init_worker, initargs=(self._config, project, catalog, modules)
         ) as pool:
             chunk = max(1, min(32, len(files) // (workers * 4) or 1))
             for file, result in zip(files, pool.map(_worker_extract, files, chunksize=chunk), strict=True):
@@ -130,9 +157,9 @@ def extract_file(registry: ExtractorRegistry, file: SourceFile) -> ExtractionRes
 _WORKER_REGISTRY: ExtractorRegistry | None = None
 
 
-def _init_worker(config: ScanConfig, project: str, catalog: SchemaCatalog) -> None:
+def _init_worker(config: ScanConfig, project: str, catalog: SchemaCatalog, modules: ModuleIndex | None) -> None:
     global _WORKER_REGISTRY  # noqa: PLW0603 - per-process cache initialised once by the pool
-    _WORKER_REGISTRY = ExtractorRegistry.create(config, project, catalog)
+    _WORKER_REGISTRY = ExtractorRegistry.create(config, project, catalog, modules)
 
 
 def _worker_extract(file: SourceFile) -> ExtractionResult:

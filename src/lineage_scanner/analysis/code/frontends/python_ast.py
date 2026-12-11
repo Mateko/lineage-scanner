@@ -18,6 +18,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Final
 
 from lineage_scanner.analysis.code.model import (
@@ -31,6 +32,7 @@ from lineage_scanner.analysis.code.model import (
     Return,
     StringLiteral,
 )
+from lineage_scanner.analysis.code.modules import module_name, resolve_relative
 
 _PATH_JOINERS: Final = frozenset(
     {
@@ -73,9 +75,9 @@ class _Scope:
 
 
 class _ImportTable:
-    """Maps local aliases to fully qualified names."""
+    """Maps local aliases to fully qualified names (relative imports resolved against ``module``)."""
 
-    def __init__(self, tree: ast.AST) -> None:
+    def __init__(self, tree: ast.AST, module: str = "", *, is_package: bool = False) -> None:
         self._aliases: dict[str, str] = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -85,17 +87,32 @@ class _ImportTable:
                     else:
                         top = alias.name.split(".", 1)[0]
                         self._aliases.setdefault(top, top)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            elif isinstance(node, ast.ImportFrom):
+                base = (
+                    node.module
+                    if node.level == 0
+                    else resolve_relative(module, node.level, node.module, is_package=is_package)
+                )
+                if not base:
+                    continue
                 for alias in node.names:
                     if alias.name != "*":
-                        self._aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                        self._aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
+
+    @property
+    def aliases(self) -> dict[str, str]:
+        return dict(self._aliases)
 
     def qualify(self, dotted: str) -> str:
+        return self.resolve(dotted)[0]
+
+    def resolve(self, dotted: str) -> tuple[str, bool]:
+        """Qualified name of ``dotted`` and whether its head is an imported name."""
         head, sep, rest = dotted.partition(".")
         target = self._aliases.get(head)
         if target is None:
-            return dotted
-        return f"{target}{sep}{rest}" if rest else target
+            return dotted, False
+        return (f"{target}{sep}{rest}" if rest else target), True
 
 
 class PythonFrontend:
@@ -108,10 +125,13 @@ class PythonFrontend:
             tree = ast.parse(source, filename=path)
         except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
             raise FrontendError(f"{path}: cannot parse Python: {error}") from error
-        imports = _ImportTable(tree)
+        is_package = PurePosixPath(path.replace("\\", "/")).stem == "__init__"
+        imports = _ImportTable(tree, module_name(path), is_package=is_package)
         model = self._visit(tree, source, imports, {}, path)
         hints = parameter_hints(model)
-        return self._visit(tree, source, imports, hints, path) if hints else model
+        model = self._visit(tree, source, imports, hints, path) if hints else model
+        model.imports = imports.aliases
+        return model
 
     @staticmethod
     def _visit(
@@ -318,10 +338,11 @@ class _Visitor(ast.NodeVisitor):
         if not isinstance(receiver, ast.Name) or isinstance(func, ast.Attribute):
             parts.append(receiver)
         names, inputs = self._refs_many(parts)
+        callee, qualified = self._callee(func)
         self.model.calls.append(
             CallSite(
                 id=call_id,
-                callee=self._callee(func),
+                callee=callee,
                 arguments=arguments,
                 line=node.lineno,
                 column=node.col_offset,
@@ -331,6 +352,7 @@ class _Visitor(ast.NodeVisitor):
                 inputs=frozenset(inputs),
                 text=self._line(node.lineno),
                 via_attribute=isinstance(func, ast.Attribute),
+                qualified=qualified,
             )
         )
 
@@ -433,7 +455,7 @@ class _Visitor(ast.NodeVisitor):
         else:
             self._env[key].pop(name, None)
         if isinstance(value, ast.Call):
-            self._instances[key][name] = self._callee(value.func) + "()"
+            self._instances[key][name] = self._callee(value.func)[0] + "()"
         else:
             self._instances[key].pop(name, None)
 
@@ -531,19 +553,20 @@ class _Visitor(ast.NodeVisitor):
             case _:
                 return "<expr>"
 
-    def _callee(self, func: ast.expr) -> str:
+    def _callee(self, func: ast.expr) -> tuple[str, bool]:
+        """Qualified callee name, and whether it was resolved through an import or a tracked instance."""
         dotted = self._dotted(func)
         head, sep, rest = dotted.partition(".")
         if head in {"self", "cls"} and rest:
             attr, sep2, tail = rest.partition(".")
             instance = self._lookup_instance(f"self.{attr}")
             if instance and tail:
-                return f"{instance}{sep2}{tail}"
-            return dotted
+                return f"{instance}{sep2}{tail}", True
+            return dotted, False
         instance = self._lookup_instance(head)
         if instance is not None and rest:
-            return f"{instance}{sep}{rest}"
-        return self._imports.qualify(dotted)
+            return f"{instance}{sep}{rest}", True
+        return self._imports.resolve(dotted)
 
     def _lookup_instance(self, name: str) -> str | None:
         if name.startswith("self."):
@@ -634,7 +657,7 @@ class _Visitor(ast.NodeVisitor):
         return _Value(f"{left_text}{separator}{right_text}", static)
 
     def _eval_call(self, node: ast.Call) -> _Value | None:
-        callee = self._callee(node.func)
+        callee = self._callee(node.func)[0]
         args = [self._eval(arg) for arg in node.args]
         keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
         if callee in _ENV_GETTERS or callee.endswith((".getenv", "environ.get")):

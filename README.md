@@ -16,8 +16,8 @@ questions without running anything:
 $ lineage-scan scan ./platform -f html -f openlineage
  lineage-scanner - platform (0.1s)
  Files scanned             21
- Data sources (datasets)   69
- Lineage flows             38
+ Data sources (datasets)   72
+ Lineage flows             41
  Column mappings           38
  Known table schemas        5
 ```
@@ -56,6 +56,10 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 - **Data-flow, not just grep.** Constant propagation (f-strings, `os.path.join`, `Path /`, `.format`,
   `os.getenv` defaults, concatenated Java strings), instance tracking (`s3 = boto3.client("s3")`), and taint
   analysis with inter-procedural function summaries connect `read -> transform -> write` across helper functions.
+- **Across modules.** Python modules export symbolic summaries that are linked after extraction: data returned
+  by `from quant.lake import load_prices`, written by a shared `save(df, path)` helper or read by
+  `load(table)` running `f"select * from {table}"` is resolved at each call site, through re-exports, relative
+  imports, instance methods and chains of callers.
 - **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
@@ -166,16 +170,18 @@ flowchart LR
     E --> Q[SqlAnalyzer<br/>sqlglot]
     S --> Q
   end
+  D -- ModuleLinkage --> XL[CrossModuleLinker<br/>call-graph SCCs]
   subgraph Domain
-    E & L & D & Q & K & O & T & H --> G[LineageGraphBuilder]
+    E & L & D & Q & K & O & T & H & XL --> G[LineageGraphBuilder]
     G --> LG[(LineageGraph)]
   end
   LG --> X[Exporters<br/>JSON - OpenLineage - HTML - Mermaid - DOT - CSV - MD]
 ```
 
 Before extraction, a **schema pre-pass** builds a catalog of table schemas (see
-[Schema-aware column lineage](#schema-aware-column-lineage)); every SQL analyzer in every worker process
-uses it.
+[Schema-aware column lineage](#schema-aware-column-lineage)) and a **module index** maps the repository's Python
+modules; every worker process uses both. After extraction, the **cross-module linker** resolves what single
+files could not know (see [Cross-module data-flow](#cross-module-data-flow)).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
 [docs/RESEARCH.md](docs/RESEARCH.md) for the research and design decisions behind it.
@@ -214,6 +220,37 @@ Dataset-wide dependencies are exported in the OpenLineage facet's `dataset` list
 with `"target": null` in `lineage.json`. `MERGE` and `UPDATE` get column lineage too: each `WHEN` branch /
 `SET` list is analysed as a query, the merge condition yields `JOIN` and `WHEN ... AND` conditions `FILTER`.
 
+### Cross-module data-flow
+
+Each Python file is still analysed on its own (in parallel), but what it cannot know stays *symbolic* in a
+per-module summary: "the value returned by `quant.lake.load` at this call", "whatever the caller passes as
+`path`", "the table named by `{table}` in `select * from {table}`". After extraction the linker resolves the
+summaries over the project call graph, callees first (strongly connected components; a bounded worklist
+fixpoint for recursion), and instantiates them at every call site:
+
+```python
+# src/quant/lake.py                                  # jobs/daily.py
+def load(table):                                     from quant import save        # re-exported in __init__
+    return pd.read_sql(f"select * from {table}", E)  from quant.features import momentum
+
+def save(df, path):                                  def refresh(name):
+    df.to_parquet(path)                                  save(momentum(name), "out/" + name + ".parquet")
+
+# src/quant/features.py                              refresh("prices_eod")
+from .lake import load
+def momentum(table):
+    return load(table).pct_change()
+```
+
+yields `warehouse://prices_eod -> file://out/prices_eod.parquet`, attributed to `jobs/daily.py` (the call that
+names both datasets), plus the read and write accesses there (`"via": "src.quant.lake.load"`). Imports are
+resolved against the repository's own modules: exactly, then by a unique suffix (`quant.lake` finds
+`src/quant/lake.py`), then by proximity to the importer; ambiguous imports resolve to nothing. When a call site
+passes a value that is unknown statically, the templated dataset (`warehouse://{table}`) is used instead.
+Calls inside one file are linked the same way: `run("2024-01-02")` turns `f"{DATA_DIR}/prices/{day}.parquet"`
+in `run` into `data/prices/2024-01-02.parquet`. Flows found this way use the detector `dataflow.linked`.
+Disable with `--no-cross-module` / `cross_module: false`.
+
 ### Confidence
 
 Every access and flow carries a confidence score so consumers can choose precision vs. recall:
@@ -221,7 +258,7 @@ Every access and flow carries a confidence score so consumers can choose precisi
 | Score | Meaning |
 |---|---|
 | 0.9 | Specific rule with a statically resolved identifier, parsed SQL, IaC declaration |
-| 0.6 | Templated identifier (`f"s3://lake/{day}.parquet"`), regex-fallback SQL, generic heuristics, config literals |
+| 0.6 | Templated identifier (`f"s3://lake/{day}.parquet"`), regex-fallback SQL, generic heuristics, config literals, anything resolved across modules |
 | 0.35 | Free-standing data paths, co-occurrence inference (a write whose inputs could not be traced), dynamic sources (`pd.read_csv(path)` where `path` is only known at runtime) |
 
 ## Outputs
@@ -263,6 +300,7 @@ rule_files: [lineage-rules.yml]
 disabled_rules: ["generic.*"]      # glob over rule ids, see `lineage-scan rules`
 column_lineage: true
 infer_schemas: true                # learn schemas from DDL / dbt in the repository (--no-schema-inference)
+cross_module: true                 # follow Python data-flow into project modules (--no-cross-module)
 schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
 ```
 
@@ -307,8 +345,10 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 
 - Values only known at runtime (config services, CLI args, user input) appear as `dynamic://` datasets or
   `{placeholder}` templates rather than concrete names.
-- Data-flow is intra-file: functions are linked through summaries inside a module; across modules, datasets are
-  joined by identity (the same table/path/topic), not by call graphs.
+- Cross-module data-flow is Python-only and follows direct calls of project functions and methods on tracked
+  instances; higher-order calls (callbacks, `map(f, ...)`), dynamic imports, `*args`/`**kwargs` forwarding and
+  parameter defaults are not followed. Other languages link modules by dataset identity (the same
+  table/path/topic), not by call graphs.
 - Branches are not modelled (straight-line, last-assignment-wins semantics).
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.

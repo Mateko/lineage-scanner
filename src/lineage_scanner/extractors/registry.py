@@ -9,6 +9,7 @@ from pathlib import Path
 
 from lineage_scanner.analysis.code.analyzer import CodeAnalysisOptions, CodeAnalyzer
 from lineage_scanner.analysis.code.literals import LiteralClassifier
+from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.code.rules import (
     AssignmentRule,
     CallRule,
@@ -62,16 +63,31 @@ class ExtractorRegistry:
         return next((e for e in self._extractors if e.supports(file, head)), None)
 
     @classmethod
-    def create(cls, config: ScanConfig, project: str, catalog: SchemaCatalog | None = None) -> ExtractorRegistry:
-        context = build_context(config, project, catalog)
+    def create(
+        cls,
+        config: ScanConfig,
+        project: str,
+        catalog: SchemaCatalog | None = None,
+        modules: ModuleIndex | None = None,
+    ) -> ExtractorRegistry:
+        context = build_context(config, project, catalog, modules)
         factories: list[ExtractorFactory] = list(BUILTIN_EXTRACTORS)
         if config.load_plugins:
             factories.extend(_plugin_factories())
         return cls(factory(context) for factory in factories)
 
 
-def build_context(config: ScanConfig, project: str, catalog: SchemaCatalog | None = None) -> ExtractionContext:
-    """Composition root: instantiate and wire every shared service once."""
+def build_context(
+    config: ScanConfig,
+    project: str,
+    catalog: SchemaCatalog | None = None,
+    modules: ModuleIndex | None = None,
+) -> ExtractionContext:
+    """Composition root: instantiate and wire every shared service once.
+
+    ``catalog`` (known table schemas) and ``modules`` (Python modules of the project) are facts collected
+    before extraction; without them every file is analysed in isolation.
+    """
     resolver = DatasetResolver(sql_namespace=config.sql_namespace)
     call_rules, assignment_rules = collect_rules(config)
     engine = RuleEngine(call_rules, assignment_rules)
@@ -84,6 +100,7 @@ def build_context(config: ScanConfig, project: str, catalog: SchemaCatalog | Non
         resolver,
         classifier,
         options=CodeAnalysisOptions(include_dynamic=config.include_dynamic, include_literals=config.include_literals),
+        modules=modules if config.cross_module else None,
     )
     return ExtractionContext(config, project, resolver, sql, engine, classifier, code)
 
