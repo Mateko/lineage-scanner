@@ -1,6 +1,9 @@
 """Incremental scans: a content-addressed cache of per-file results with verifying dependency traces."""
 
 from lineage_scanner.cache.incremental import CacheStats, ScanCache
-from lineage_scanner.cache.trace import Recorder, Trace, TracedCatalog, TracedModules, verify
+from lineage_scanner.cache.trace import Recorder, Trace, TracedCatalog, TracedModules, TracedTerraform, traced, verify
 
-__all__ = ["CacheStats", "Recorder", "ScanCache", "Trace", "TracedCatalog", "TracedModules", "verify"]
+__all__ = [
+    "CacheStats", "Recorder", "ScanCache", "Trace", "TracedCatalog", "TracedModules", "TracedTerraform", "traced",
+    "verify",
+]  # fmt: skip

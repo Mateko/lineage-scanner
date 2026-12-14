@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from lineage_scanner.analysis.code.analyzer import CodeAnalyzer
 from lineage_scanner.analysis.code.literals import LiteralClassifier
 from lineage_scanner.analysis.code.rules.engine import RuleEngine
+from lineage_scanner.analysis.iac.terraform import TerraformSymbols
 from lineage_scanner.analysis.sql.mapper import SqlLineageMapper
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import SourceFile
@@ -37,6 +38,8 @@ class ExtractionContext:
     rules: RuleEngine
     classifier: LiteralClassifier
     code: CodeAnalyzer
+    terraform: TerraformSymbols | None = None
+    """Evaluated Terraform modules of the repository (``None``: each ``.tf`` file is evaluated on its own)."""
 
 
 class Extractor(ABC):

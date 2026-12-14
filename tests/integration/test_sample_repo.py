@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 24
+    assert result.graph.files_scanned == len(result.files) == 25
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -56,6 +56,7 @@ def test_every_file_is_handled(result: ScanResult) -> None:
         "s3://quant-lake/reports/daily_pnl",  # airflow asset
         "glue://market.vwap",  # cloudformation athena named query
         "kafka://cdc.oms.fills",  # debezium connector (strimzi)
+        "bigquery://research_prod.top_signals",  # terraform view (variable resolved)
     ],
 )
 def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> None:
@@ -87,6 +88,7 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("firehose://md-ticks-to-lake", "s3://quant-lake/ticks"),
         ("s3://quant-lake/ticks", "glue://market.ticks"),
         ("glue://market.ticks", "glue://market.vwap"),
+        ("bigquery://research_prod.signals", "bigquery://research_prod.top_signals"),  # terraform view
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -148,7 +150,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 24
+    assert json.loads(report.read_text())["stats"]["files"] == 25
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output
@@ -177,6 +179,19 @@ def test_schema_aware_lineage_from_repository_ddl(result: ScanResult) -> None:
         ("pnl", "pnl", "IDENTITY"),
         ("", "desk", "FILTER"),
     }
+
+
+def test_infrastructure_schemas_expand_views(result: ScanResult) -> None:
+    relation = result.catalog.lookup("research_prod.signals")
+    assert relation is not None and relation.columns == ("symbol", "score", "as_of")
+    (flow,) = result.graph.flows_between("bigquery://research_prod.signals", "bigquery://research_prod.top_signals")
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} == {
+        ("symbol", "symbol", "IDENTITY"),
+        ("score", "score", "IDENTITY"),
+        ("as_of", "as_of", "IDENTITY"),
+        ("", "score", "FILTER"),
+    }
+    assert (flow.location.path, flow.location.line) == ("infra/bigquery.tf", 24)
 
 
 def test_cli_accepts_schema_files(tmp_path: Path) -> None:

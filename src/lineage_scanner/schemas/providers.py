@@ -11,19 +11,18 @@ from __future__ import annotations
 
 import json
 import re
-from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final
 
 import yaml
 
-from lineage_scanner.analysis.sql.analyzer import RelationDefinition, SqlAnalyzer
+from lineage_scanner.analysis.sql.analyzer import SqlAnalyzer
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaOrigin
 from lineage_scanner.analysis.sql.dbt import dbt_model_definition
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.discovery.languages import Language
+from lineage_scanner.schemas.base import SchemaFacts, SchemaProvider, SchemaProviderFactory
 from lineage_scanner.schemas.formats import (
     SchemaFormatError,
     csv_header_relation,
@@ -34,36 +33,17 @@ from lineage_scanner.schemas.formats import (
     is_dbt_properties,
     mapping_relations,
 )
+from lineage_scanner.schemas.infrastructure import InfrastructureSchemaProvider
 
 _CREATE: Final = re.compile(r"\bcreate\b", re.IGNORECASE)
 _PROPERTIES_HINT: Final = re.compile(r"^\s*(?:models|sources|seeds|snapshots)\s*:", re.MULTILINE)
 _MAX_ARTIFACT_BYTES: Final = 256 * 1024 * 1024
 _MAX_SEEDS: Final = 5000
 
-
-@dataclass(slots=True)
-class SchemaFacts:
-    relations: list[RelationSchema] = field(default_factory=list)
-    definitions: list[RelationDefinition] = field(default_factory=list)
-
-
-class SchemaProvider(ABC):
-    """Port: learns relation schemas from one kind of file."""
-
-    name: str = "schema"
-
-    @abstractmethod
-    def supports(self, file: SourceFile) -> bool: ...
-
-    @abstractmethod
-    def collect(self, file: SourceFile, content: str) -> SchemaFacts: ...
-
-    def inputs(self, file: SourceFile) -> Iterator[Path]:
-        """Files outside the scan that :meth:`collect` reads for ``file`` (they are part of cache keys)."""
-        return iter(())
-
-
-SchemaProviderFactory = Callable[[SqlAnalyzer], SchemaProvider]
+__all__ = [
+    "BUILTIN_SCHEMA_PROVIDERS", "DbtProjectProvider", "DbtPropertiesProvider", "InfrastructureSchemaProvider",
+    "SchemaFacts", "SchemaProvider", "SchemaProviderFactory", "SqlSchemaProvider", "read_schema_file",
+]  # fmt: skip
 
 
 class SqlSchemaProvider(SchemaProvider):
@@ -220,4 +200,5 @@ BUILTIN_SCHEMA_PROVIDERS: tuple[SchemaProviderFactory, ...] = (
     DbtProjectProvider,
     SqlSchemaProvider,
     DbtPropertiesProvider,
+    InfrastructureSchemaProvider,
 )

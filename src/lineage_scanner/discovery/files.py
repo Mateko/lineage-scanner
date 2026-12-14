@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final
 
 import pathspec
@@ -35,6 +35,12 @@ class SourceFile:
 
     def read_text(self) -> str:
         return self.path.read_text(encoding="utf-8", errors="replace")
+
+    @property
+    def root(self) -> Path:
+        """The directory the file was discovered from (``relative_path`` is relative to it)."""
+        depth = len(PurePosixPath(self.relative_path).parts)
+        return self.path.parents[depth - 1] if depth else self.path
 
 
 @dataclass(frozen=True, slots=True)

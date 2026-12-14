@@ -12,9 +12,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
 from typing import Any, Final
 
+from lineage_scanner.analysis.iac.cloudformation import (
+    STORES,
+    SUB,
+    CloudFormationTemplate,
+    get_att,
+    intrinsic,
+    intrinsics,
+    is_template,
+)
+from lineage_scanner.analysis.iac.tables import cloudformation_table
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.domain.cloud import cloud_dataset, engine_system
 from lineage_scanner.domain.models import AccessMode, Confidence, Dataset, DatasetKind
@@ -22,7 +31,6 @@ from lineage_scanner.extractors.manifests.base import (
     Findings,
     Interpreter,
     Part,
-    Tagged,
     lookup,
     mappings,
     split_list,
@@ -30,47 +38,8 @@ from lineage_scanner.extractors.manifests.base import (
 )
 
 K = DatasetKind
-_PSEUDO: Final = {
-    "AWS::Region": "{region}", "AWS::AccountId": "{account}", "AWS::Partition": "aws", "AWS::StackName": "{stack}",
-    "AWS::StackId": "{stack}", "AWS::URLSuffix": "amazonaws.com", "AWS::NoValue": "",
-}  # fmt: skip
-_SUB: Final = re.compile(r"\$\{([^!}][^}]*)\}")
 
 
-@dataclass(frozen=True, slots=True)
-class _Store:
-    kind: DatasetKind
-    system: str  # `{Property}` = engine taken from that property
-    name: tuple[str, ...]  # property paths tried in order; `A+B` joins two with "."
-
-
-_STORES: Final[dict[str, _Store]] = {
-    "AWS::S3::Bucket": _Store(K.OBJECT_STORE, "s3", ("BucketName",)),
-    "AWS::DynamoDB::Table": _Store(K.TABLE, "dynamodb", ("TableName",)),
-    "AWS::DynamoDB::GlobalTable": _Store(K.TABLE, "dynamodb", ("TableName",)),
-    "AWS::Serverless::SimpleTable": _Store(K.TABLE, "dynamodb", ("TableName",)),
-    "AWS::Kinesis::Stream": _Store(K.STREAM, "kinesis", ("Name",)),
-    "AWS::KinesisFirehose::DeliveryStream": _Store(K.STREAM, "firehose", ("DeliveryStreamName",)),
-    "AWS::SQS::Queue": _Store(K.QUEUE, "sqs", ("QueueName",)),
-    "AWS::SNS::Topic": _Store(K.STREAM, "sns", ("TopicName",)),
-    "AWS::MSK::Cluster": _Store(K.STREAM, "kafka", ("ClusterName",)),
-    "AWS::MSK::ServerlessCluster": _Store(K.STREAM, "kafka", ("ClusterName",)),
-    "AWS::Glue::Database": _Store(K.DATABASE, "glue", ("DatabaseInput.Name",)),
-    "AWS::Glue::Table": _Store(K.TABLE, "glue", ("DatabaseName+TableInput.Name",)),
-    "AWS::RDS::DBInstance": _Store(K.DATABASE, "{Engine}", ("DBInstanceIdentifier", "DBName")),
-    "AWS::RDS::DBCluster": _Store(K.DATABASE, "{Engine}", ("DBClusterIdentifier", "DatabaseName")),
-    "AWS::Redshift::Cluster": _Store(K.DATABASE, "redshift", ("ClusterIdentifier", "DBName")),
-    "AWS::RedshiftServerless::Namespace": _Store(K.DATABASE, "redshift", ("NamespaceName", "DbName")),
-    "AWS::DocDB::DBCluster": _Store(K.DATABASE, "mongodb", ("DBClusterIdentifier",)),
-    "AWS::Neptune::DBCluster": _Store(K.DATABASE, "neptune", ("DBClusterIdentifier",)),
-    "AWS::ElastiCache::ReplicationGroup": _Store(K.DATABASE, "redis", ("ReplicationGroupId",)),
-    "AWS::ElastiCache::CacheCluster": _Store(K.DATABASE, "redis", ("ClusterName",)),
-    "AWS::OpenSearchService::Domain": _Store(K.DATABASE, "opensearch", ("DomainName",)),
-    "AWS::Elasticsearch::Domain": _Store(K.DATABASE, "opensearch", ("DomainName",)),
-    "AWS::Timestream::Database": _Store(K.DATABASE, "timestream", ("DatabaseName",)),
-    "AWS::Timestream::Table": _Store(K.TABLE, "timestream", ("DatabaseName+TableName",)),
-    "AWS::Events::EventBus": _Store(K.STREAM, "eventbridge", ("Name",)),
-}
 _FUNCTIONS: Final = frozenset({"AWS::Lambda::Function", "AWS::Serverless::Function"})
 _SAM_EVENTS: Final = {"S3": "Bucket", "SQS": "Queue", "Kinesis": "Stream", "DynamoDB": "Stream", "SNS": "Topic",
                       "MSK": "Stream", "DocumentDB": "Cluster"}  # fmt: skip
@@ -102,62 +71,19 @@ class CloudFormationInterpreter(Interpreter):
     name = "cloudformation"
 
     def matches(self, document: Mapping[str, Any], file: SourceFile) -> bool:
-        if "AWSTemplateFormatVersion" in document:
-            return True
-        resources = document.get("Resources")
-        return isinstance(resources, Mapping) and any(
-            isinstance(r, Mapping) and text(r.get("Type")).startswith(("AWS::", "Custom::")) for r in resources.values()
-        )
+        return is_template(document)
 
     def interpret(self, document: Mapping[str, Any], findings: Findings) -> Iterable[Part]:
         return _Template(intrinsics(document), findings).run()
 
 
-def intrinsics(node: object) -> Any:
-    """YAML short forms as their JSON equivalents: ``!Ref X`` -> ``{"Ref": "X"}``, ``!GetAtt A.B`` ..."""
-    if isinstance(node, Tagged):
-        name, value = node.tag.lstrip("!"), intrinsics(node.value)
-        if name == "Ref":
-            return {"Ref": value}
-        if name == "Condition":
-            return {"Condition": value}
-        if name == "GetAtt" and isinstance(value, str):
-            return {"Fn::GetAtt": value.split(".", 1)}
-        return {f"Fn::{name}": value}
-    if isinstance(node, Mapping):
-        return {key: intrinsics(value) for key, value in node.items()}
-    if isinstance(node, list):
-        return [intrinsics(item) for item in node]
-    return node
+class _Template(CloudFormationTemplate):
+    """A template being interpreted: evaluation plus what it records in ``findings``."""
 
-
-def _intrinsic(node: object) -> tuple[str, Any] | None:
-    if isinstance(node, Mapping) and len(node) == 1:
-        key, argument = next(iter(node.items()))
-        if key == "Ref" or str(key).startswith("Fn::"):
-            return str(key), argument
-    return None
-
-
-class _Template:
     def __init__(self, document: Mapping[str, Any], findings: Findings) -> None:
-        self.document = document
+        super().__init__(document)
         self.findings = findings
         self.resolver = findings.context.resolver
-        parameters = document.get("Parameters")
-        self.parameters = (
-            {name: spec.get("Default") for name, spec in parameters.items() if isinstance(spec, Mapping)}
-            if isinstance(parameters, Mapping)
-            else {}
-        )
-        resources = document.get("Resources")
-        self.resources: dict[str, Mapping[str, Any]] = (
-            {str(lid): r for lid, r in resources.items() if isinstance(r, Mapping)}
-            if isinstance(resources, Mapping)
-            else {}
-        )
-        self._names: dict[str, str] = {}
-        self._resolving: set[str] = set()
 
     # ------------------------------------------------------------- driver
     def run(self) -> list[Part]:
@@ -166,110 +92,28 @@ class _Template:
         for lid, resource in self.resources.items():
             kind = text(resource.get("Type"))
             handler = _HANDLERS.get(kind)
-            if kind not in _STORES and handler is None:
+            if kind not in STORES and handler is None:
                 parts.append(Part({"Resources": {lid: self.rendered(resource)}}, unit=lid))
                 continue
             with self.findings.unit(lid):
-                if kind in _STORES:
+                if kind in STORES:
                     self._store(lid)
                 if handler is not None:
                     handler(self, lid, self.properties(lid))
         return parts
 
-    # ------------------------------------------------------- evaluation
-    def properties(self, lid: str) -> Mapping[str, Any]:
-        properties = self.resources.get(lid, {}).get("Properties")
-        return properties if isinstance(properties, Mapping) else {}
-
-    def kind(self, lid: str) -> str:
-        return text(self.resources.get(lid, {}).get("Type"))
-
-    def value(self, node: object) -> str:
-        """Render a property value as text."""
-        intrinsic = _intrinsic(node)
-        if intrinsic is None:
-            return text(node)
-        function, argument = intrinsic
-        match function:
-            case "Ref":
-                return self._ref(text(argument))
-            case "Fn::GetAtt":
-                lid, attribute = _get_att(argument)
-                if lid in self.resources and self.kind(lid) in _STORES:
-                    return self.name(lid)
-                return f"{{{lid}.{attribute}}}"
-            case "Fn::Sub":
-                return self._sub(argument)
-            case "Fn::Join" if isinstance(argument, list) and len(argument) == 2 and isinstance(argument[1], list):
-                return text(argument[0]).join(self.value(item) for item in argument[1])
-            case "Fn::Select" if isinstance(argument, list) and len(argument) == 2 and isinstance(argument[1], list):
-                index = int(text(argument[0]) or 0) if text(argument[0]).isdigit() else 0
-                return self.value(argument[1][index]) if index < len(argument[1]) else ""
-            case "Fn::If" if isinstance(argument, list) and len(argument) == 3:
-                return self.value(argument[1])
-            case "Fn::ImportValue":
-                return f"{{{self.value(argument)}}}"
-            case "Fn::FindInMap" if isinstance(argument, list) and len(argument) == 3:
-                found = lookup(self.document.get("Mappings"), ".".join(self.value(a) for a in argument))
-                return text(found)
-            case _:
-                return ""
-
-    def _ref(self, target: str) -> str:
-        if target in _PSEUDO:
-            return _PSEUDO[target]
-        if target in self.parameters:
-            return text(self.parameters[target]) or f"{{{target}}}"
-        if target in self.resources:
-            return self.name(target) if self.kind(target) in _STORES else target
-        return f"{{{target}}}"
-
-    def _sub(self, argument: object) -> str:
-        template, variables = (argument[0], argument[1]) if isinstance(argument, list) and len(argument) == 2 else (
-            argument, {})  # fmt: skip
-        variables = variables if isinstance(variables, Mapping) else {}
-
-        def substitute(match: re.Match[str]) -> str:
-            name = match.group(1)
-            if name in variables:
-                return self.value(variables[name])
-            if "." in name and name.split(".", 1)[0] in self.resources:
-                return self.value({"Fn::GetAtt": name.split(".", 1)})
-            return self._ref(name)
-
-        return _SUB.sub(substitute, text(template)).replace("${!", "${")
-
-    def name(self, lid: str) -> str:
-        """Physical name of a data store; the logical id when CloudFormation generates it."""
-        if lid in self._names:
-            return self._names[lid]
-        if lid in self._resolving:
-            return lid
-        self._resolving.add(lid)
-        store = _STORES[self.kind(lid)]
-        properties = self.properties(lid)
-        name = lid
-        for path in store.name:
-            parts = [self.value(lookup(properties, step)) for step in path.split("+")]
-            if all(parts):
-                name = ".".join(parts)
-                break
-        self._resolving.discard(lid)
-        self._names[lid] = name
-        return name
-
     def function(self, node: object) -> str | None:
         """Name of the Lambda function a value refers to (``!Ref Fn``, ``!GetAtt Fn.Arn``, a name, an ARN)."""
-        intrinsic = _intrinsic(node)
-        if intrinsic is not None and intrinsic[0] in {"Ref", "Fn::GetAtt"}:
-            lid = text(intrinsic[1]) if intrinsic[0] == "Ref" else _get_att(intrinsic[1])[0]
+        call = intrinsic(node)
+        if call is not None and call[0] in {"Ref", "Fn::GetAtt"}:
+            lid = text(call[1]) if call[0] == "Ref" else get_att(call[1])[0]
             if self.kind(lid) in _FUNCTIONS:
                 return self.value(self.properties(lid).get("FunctionName")) or lid
         rendered = self.value(node)
         return rendered.rsplit(":function:", 1)[-1] or None
 
     def resource_dataset(self, lid: str) -> Dataset | None:
-        store = _STORES.get(self.kind(lid))
+        store = STORES.get(self.kind(lid))
         if store is None:
             return None
         system = store.system
@@ -280,30 +124,30 @@ class _Template:
 
     def referenced(self, node: object) -> str | None:
         """Logical id of the data store a value refers to (``!Ref``, ``!GetAtt``, a ``!Sub`` naming one store)."""
-        intrinsic = _intrinsic(node)
-        if intrinsic is None:
+        call = intrinsic(node)
+        if call is None:
             return None
-        function, argument = intrinsic
+        function, argument = call
         if function == "Ref":
             lid = text(argument)
         elif function == "Fn::GetAtt":
-            lid = _get_att(argument)[0]
+            lid = get_att(argument)[0]
         else:
-            ids = {lid for lid in self._mentions(node) if self.kind(lid) in _STORES}
+            ids = {lid for lid in self._mentions(node) if self.kind(lid) in STORES}
             return ids.pop() if len(ids) == 1 else None
         return lid if lid in self.resources else None
 
     def _mentions(self, node: object) -> Iterator[str]:
-        intrinsic = _intrinsic(node)
-        if intrinsic is not None:
-            function, argument = intrinsic
+        call = intrinsic(node)
+        if call is not None:
+            function, argument = call
             if function == "Ref":
                 yield text(argument)
             elif function == "Fn::GetAtt":
-                yield _get_att(argument)[0]
+                yield get_att(argument)[0]
             elif function == "Fn::Sub":
                 template = argument[0] if isinstance(argument, list) and argument else argument
-                yield from (m.split(".", 1)[0] for m in _SUB.findall(text(template)))
+                yield from (m.split(".", 1)[0] for m in SUB.findall(text(template)))
             else:
                 yield from self._mentions(argument)
         elif isinstance(node, list):
@@ -312,8 +156,8 @@ class _Template:
 
     def dataset(self, node: object) -> Dataset | None:
         """The data store a property value points at: a store resource, an ARN, a URI, a queue URL."""
-        intrinsic = _intrinsic(node)
-        if intrinsic is not None and intrinsic[0] in {"Ref", "Fn::GetAtt"}:
+        call = intrinsic(node)
+        if call is not None and call[0] in {"Ref", "Fn::GetAtt"}:
             lid = self.referenced(node)
             return self.resource_dataset(lid) if lid is not None else None
         rendered = self.value(node)
@@ -325,7 +169,7 @@ class _Template:
 
     def rendered(self, node: object) -> Any:
         """``node`` with every intrinsic function replaced by its rendered value (for generic analysis)."""
-        if _intrinsic(node) is not None:
+        if intrinsic(node) is not None:
             return self.value(node)
         if isinstance(node, Mapping):
             return {key: self.rendered(value) for key, value in node.items()}
@@ -359,13 +203,6 @@ class _Template:
         if dataset is not None:
             generated = "true" if self.name(lid) == lid else None
             self.declare(lid, dataset, AccessMode.REFERENCE, "cloudformation.resource", generated_name=generated)
-
-
-def _get_att(argument: object) -> tuple[str, str]:
-    if isinstance(argument, list) and argument:
-        return text(argument[0]), text(argument[1]) if len(argument) > 1 else ""
-    lid, _, attribute = text(argument).partition(".")
-    return lid, attribute
 
 
 # ----------------------------------------------------------------- handlers
@@ -418,7 +255,7 @@ def _event_source_mapping(template: _Template, lid: str, properties: Mapping[str
 def _function(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:
     function = template.value(properties.get("FunctionName")) or lid
     variables = lookup(properties, "Environment.Variables")
-    for variable, value in variables.items() if isinstance(variables, Mapping) and not _intrinsic(variables) else ():
+    for variable, value in variables.items() if isinstance(variables, Mapping) and not intrinsic(variables) else ():
         dataset = template.dataset(value)
         if dataset is not None:
             template.declare(lid, dataset, AccessMode.REFERENCE, "cloudformation.environment",
@@ -562,6 +399,11 @@ def _crawler(template: _Template, lid: str, properties: Mapping[str, Any]) -> No
 def _glue_table(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:
     location = template.dataset(lookup(properties, "TableInput.StorageDescriptor.Location"))
     template.move(lid, location, template.resource_dataset(lid), "cloudformation.glue_table")
+    table = cloudformation_table(template, lid)
+    if table is not None and table.query:  # an Athena / Hive view: its SQL writes the view
+        template.findings.derive(table.name, table.query, template.findings.key_line(lid),
+                                 detector="cloudformation.glue_view", system="glue", dialect="athena",
+                                 relative=False)  # fmt: skip
 
 
 def _named_query(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:

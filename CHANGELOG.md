@@ -36,7 +36,29 @@
   task whose code produced them; `inlets` / `outlets`, asset schedules and `@asset`. The OpenLineage export
   adds `parent` and `jobDependencies` run facets.
 
+- Terraform is parsed with a tolerant HCL parser and evaluated per module: variables (with `terraform.tfvars` /
+  `*.auto.tfvars`), locals, references across the module's files, `for_each` / `count` instances, `dynamic`
+  blocks, conditionals, for-expressions and built-in functions including `file()`, `fileset()` and
+  `templatefile()` (confined to the repository). Module symbols are a repository fact traced by the incremental
+  cache.
+- Tables and views declared as infrastructure: Glue (`aws_glue_catalog_table`, `AWS::Glue::Table`, Crossplane
+  `CatalogTable`, Athena views decoded from `ViewOriginalText`), S3 Tables, BigQuery (`google_bigquery_table`,
+  Config Connector `BigQueryTable`, Crossplane `Table`; legacy SQL references rewritten), Snowflake tables /
+  views / materialized views / dynamic tables, Databricks `databricks_sql_table`. Their columns feed the schema
+  catalog (`InfrastructureSchemaProvider`), view SQL becomes lineage into the view, external locations flows
+  into the table.
+- Terraform BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks and pipes, Redshift Data
+  statements.
+- SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
+  `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
+
 ### Changed
+- Every schema provider that supports a file reads it (previously only the first).
+- Tables of query engines are named canonically everywhere: BigQuery `dataset.table` (project dropped), lower
+  case for Glue, BigQuery, Snowflake, Databricks and Redshift.
+- Terraform names that reference variables or other resources are evaluated (`{var.id}` when unknown) instead of
+  falling back to the resource label.
+- `build_context`, `ExtractorRegistry.create`, `ScanCache.partition` and `verify` take a `RepositoryFacts`.
 - JSON report schema 1.1: column mappings carry `type` (`DIRECT`/`INDIRECT`); dataset-level mappings have
   `"target": null`.
 - `LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` are `TRANSFORMATION`, not `AGGREGATION`.
@@ -45,6 +67,8 @@
   configuration document.
 
 ### Fixed
+- Configuration files with many entries no longer take quadratic time (line numbers are looked up only for
+  findings).
 - Statements with correlated subqueries, `HAVING` on a name that is both an alias and a column, or columns
   missing from a known schema no longer lose all column lineage.
 

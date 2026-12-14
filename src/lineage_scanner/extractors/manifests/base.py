@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from lineage_scanner.analysis.iac.documents import Tagged, lookup, mappings, plain, split_list, text
 from lineage_scanner.analysis.sql.mapper import SqlContext, SqlFindings
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.domain.models import (
@@ -32,6 +33,10 @@ from lineage_scanner.extractors.base import line_of
 
 if TYPE_CHECKING:
     from lineage_scanner.extractors.base import ExtractionContext, Extractor
+
+__all__ = [
+    "Findings", "Interpreter", "Part", "Tagged", "lookup", "mappings", "plain", "split_list", "text",
+]  # fmt: skip
 
 
 class Findings:
@@ -120,13 +125,33 @@ class Findings:
             job = self._extractor.job(self.file)
             self.result.flows.append(Flow(source, target, job, location, detector, confidence))
 
-    def sql(self, sql: str, line: int, *, detector: str, system: str | None = None) -> SqlFindings:
-        """Map SQL found in the document; ``system`` is the namespace of its unqualified tables."""
-        context = SqlContext(
+    def sql(
+        self, sql: str, line: int, *, detector: str, system: str | None = None, dialect: str | None = None,
+        relative: bool = True,
+    ) -> SqlFindings:  # fmt: skip
+        """Map SQL found in the document; ``system`` is the namespace of its tables, ``dialect`` its engine's.
+
+        ``relative``: ``line`` is where the SQL text starts and its lines map onto the file.
+        """
+        return self._record(self.context.sql.map_sql(sql, self._sql_context(line, detector, system, dialect, relative)))
+
+    def derive(
+        self, name: str, query: str, line: int, *, detector: str, system: str | None = None,
+        dialect: str | None = None, relative: bool = True,
+    ) -> SqlFindings:  # fmt: skip
+        """``query`` defines the relation ``name`` - a view, a materialized view, a scheduled query's table."""
+        context = self._sql_context(line, detector, system, dialect, relative)
+        return self._record(self.context.sql.map_derived(name, query, context))
+
+    def _sql_context(
+        self, line: int, detector: str, system: str | None, dialect: str | None, relative: bool
+    ) -> SqlContext:
+        return SqlContext(
             self._extractor.job(self.file), self.file.relative_path, line, detector, Confidence.HIGH,
-            system=system, relative_lines=True,
+            system=system, relative_lines=relative, dialect=dialect,
         )  # fmt: skip
-        findings = self.context.sql.map_sql(sql, context)
+
+    def _record(self, findings: SqlFindings) -> SqlFindings:
         findings.accesses[:] = [self.within_unit(a) for a in findings.accesses]
         self.result.accesses.extend(findings.accesses)
         self.result.flows.extend(findings.flows)
@@ -158,54 +183,3 @@ class Interpreter(ABC):
     @abstractmethod
     def interpret(self, document: Mapping[str, Any], findings: Findings) -> Iterable[Part]:
         """Record what ``document`` declares; return the parts it leaves for generic analysis."""
-
-
-# ------------------------------------------------------------------ helpers
-@dataclass(frozen=True, slots=True)
-class Tagged:
-    """A YAML node with a local tag - CloudFormation ``!Ref``, Ansible ``!vault`` ..."""
-
-    tag: str
-    value: Any
-
-
-def plain(node: object) -> Any:
-    """``node`` without YAML tags: what a tag-unaware reader sees."""
-    if isinstance(node, Tagged):
-        return plain(node.value)
-    if isinstance(node, Mapping):
-        return {key: plain(value) for key, value in node.items()}
-    if isinstance(node, list):
-        return [plain(item) for item in node]
-    return node
-
-
-def lookup(node: object, path: str, default: Any = None) -> Any:
-    """``lookup(doc, "spec.config.topics")`` - ``default`` when any step is missing."""
-    current = node
-    for step in path.split("."):
-        if not isinstance(current, Mapping) or step not in current:
-            return default
-        current = current[step]
-    return current
-
-
-def text(node: object) -> str:
-    """Scalar as text (``""`` for mappings, lists and ``None``)."""
-    if isinstance(node, bool):
-        return str(node).lower()
-    return str(node).strip() if isinstance(node, str | int | float) else ""
-
-
-def split_list(value: object) -> list[str]:
-    """``"a, b"`` / ``["a", "b"]`` -> ``["a", "b"]``."""
-    items: Iterable[object] = value if isinstance(value, list | tuple) else text(value).split(",")
-    return [item for item in (text(i) for i in items) if item]
-
-
-def mappings(node: object) -> Iterator[Mapping[str, Any]]:
-    """The mappings of a list (or the mapping itself)."""
-    if isinstance(node, Mapping):
-        yield node
-    elif isinstance(node, list):
-        yield from (item for item in node if isinstance(item, Mapping))

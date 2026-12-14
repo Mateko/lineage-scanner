@@ -122,12 +122,25 @@ class SqlAnalyzer:
         self._dialect = dialect
         self._dialects = tuple(dict.fromkeys((dialect, *fallback_dialects)))
         self._column_lineage = column_lineage
+        self._catalog = catalog
         self._columns = ColumnLineageResolver(catalog)
         self._max_chars = max_statement_chars
 
     @property
     def dialect(self) -> str | None:
         return self._dialect
+
+    def preferring(self, dialect: str | None) -> SqlAnalyzer:
+        """A copy that tries ``dialect`` first (SQL whose engine is known: a BigQuery view, an Athena query)."""
+        if dialect is None or dialect == self._dialect:
+            return self
+        return SqlAnalyzer(
+            dialect,
+            column_lineage=self._column_lineage,
+            catalog=self._catalog,
+            fallback_dialects=self._dialects,
+            max_statement_chars=self._max_chars,
+        )
 
     def with_catalog(self, catalog: SchemaLookup | None) -> SqlAnalyzer:
         """A copy of this analyzer that resolves columns against ``catalog``."""

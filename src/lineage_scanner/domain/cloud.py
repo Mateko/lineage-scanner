@@ -15,6 +15,7 @@ from lineage_scanner.domain.models import Dataset, DatasetKind
 
 K = DatasetKind
 OBJECT_STORE_SYSTEMS: Final = frozenset({"s3", "gs"})
+SQL_ENGINES: Final = frozenset({"glue", "athena", "bigquery", "snowflake", "databricks", "redshift", "s3tables"})
 ENGINES: Final[dict[str, str]] = {
     "aurora-postgresql": "postgres", "postgres": "postgres", "postgresql": "postgres", "aurora-mysql": "mysql",
     "aurora": "mysql", "mysql": "mysql", "mariadb": "mysql", "sqlserver-ee": "sqlserver", "sqlserver-se": "sqlserver",
@@ -22,6 +23,7 @@ ENGINES: Final[dict[str, str]] = {
     "docdb": "mongodb", "neptune": "neptune",
 }  # fmt: skip
 
+_NAME_PART: Final = re.compile(r"(?:\{[^{}]*\}|[^.{}])+|\{")
 _ARN: Final = re.compile(r"^arn:[\w\-]+:(?P<service>[\w\-]+):(?P<region>[^:]*):(?P<account>[^:]*):(?P<resource>.+)$")
 _SQS_URL: Final = re.compile(
     r"^https?://(?:sqs\.[^/]+\.amazonaws\.com(?:\.cn)?|queue\.amazonaws\.com)/[^/]+/(?P<name>[\w\-{}.]+)/?$",
@@ -30,11 +32,33 @@ _SQS_URL: Final = re.compile(
 
 
 def cloud_dataset(system: str, name: str, kind: DatasetKind) -> Dataset:
-    """``s3`` / ``gs`` buckets are object-store roots (``s3://bucket`` + key), everything else ``system://name``."""
+    """``s3`` / ``gs`` buckets are object-store roots (``s3://bucket`` + key), everything else ``system://name``.
+
+    Tables of query engines are named as their SQL names them (see :func:`engine_table`).
+    """
     if kind is DatasetKind.OBJECT_STORE and system in OBJECT_STORE_SYSTEMS:
         bucket, _, key = name.partition("/")
         return Dataset(f"{system}://{bucket}", key.strip("/") or "/", kind)
+    if kind is DatasetKind.TABLE and system in SQL_ENGINES:
+        return Dataset(system, engine_table(system, name).lower(), kind)
     return Dataset(system, name, kind)
+
+
+def name_parts(name: str) -> list[str]:
+    """The parts of a dotted name; placeholders stay whole (``{var.dataset}.t`` -> ``{var.dataset}``, ``t``)."""
+    return _NAME_PART.findall(name)
+
+
+def engine_table(system: str, name: str) -> str:
+    """A table name of a query engine in its canonical form.
+
+    BigQuery tables are ``dataset.table``: the project (``project.dataset.table``, legacy ``project:dataset``)
+    is dropped, because code and infrastructure rarely spell it the same way (a variable, the default project).
+    """
+    if system != "bigquery":
+        return name
+    parts = name_parts(name.replace(":", "."))
+    return ".".join(parts[-2:]) if len(parts) > 2 else ".".join(parts)
 
 
 def engine_system(engine: str) -> str:

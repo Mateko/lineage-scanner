@@ -16,8 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
-from lineage_scanner.analysis.code.modules import ModuleResolver
-from lineage_scanner.analysis.sql.catalog import SchemaCatalog, SchemaLookup
+from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.cache import codec
 from lineage_scanner.cache.keys import (
     cache_file,
@@ -32,6 +31,7 @@ from lineage_scanner.cache.trace import Trace, verify
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.domain.models import ExtractionResult
+from lineage_scanner.facts import RepositoryFacts
 from lineage_scanner.schemas.collector import SchemaCollection
 
 SCHEMAS: Final = "schemas"
@@ -104,7 +104,7 @@ class ScanCache:
 
     # ---------------------------------------------------------------- files
     def partition(
-        self, files: Sequence[SourceFile], catalog: SchemaLookup, modules: ModuleResolver | None
+        self, files: Sequence[SourceFile], facts: RepositoryFacts
     ) -> tuple[dict[str, ExtractionResult], list[SourceFile]]:
         """Results that can be reused, and the files that must be extracted."""
         stored = self._store.files()
@@ -113,7 +113,7 @@ class ScanCache:
             for file in files
             if (entry := stored.get(file.relative_path)) is not None
             and entry.key == self._key(file)
-            and verify(entry.trace, catalog, modules)
+            and verify(entry.trace, facts)
         ]
         reused: dict[str, ExtractionResult] = {}
         for path, payload in self._store.payloads(candidates).items():

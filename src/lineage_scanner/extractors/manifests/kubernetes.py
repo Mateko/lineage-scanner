@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from lineage_scanner.analysis.iac.tables import kubernetes_table
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.domain.cloud import cloud_dataset, engine_system
 from lineage_scanner.domain.models import AccessMode, Confidence, Dataset, DatasetKind
@@ -215,6 +216,26 @@ def _line(resource: _Resource, findings: Findings) -> int:
     return findings.line(f"name: {text(resource.document['metadata'].get('name'))}", resource.kind)
 
 
+def _table(resource: _Resource, findings: Findings) -> None:
+    """A table store, plus its view SQL and external data locations (BigQuery, Glue)."""
+    _store(resource, findings)
+    table = kubernetes_table(resource.document)
+    if table is None:
+        return
+    target = cloud_dataset(table.system, table.name, K.TABLE)
+    line = _line(resource, findings)
+    for location in table.locations:
+        source = findings.context.resolver.from_uri(location)
+        if source is not None:
+            findings.transfer(source, target, line, detector="kubernetes.table", snippet=location,
+                              attributes=resource.attributes())  # fmt: skip
+    if table.query:
+        first = next((row for row in table.query.splitlines() if row.strip()), "")
+        start = findings.line(first.strip()) if first.strip() in findings.content else line
+        findings.derive(table.name, table.query, start, detector="kubernetes.view", system=table.system,
+                        dialect=table.dialect, relative=start != line)  # fmt: skip
+
+
 def _kafka_topic(resource: _Resource, findings: Findings) -> None:
     topic = text(lookup(resource.document, "spec.topicName")) or resource.name
     cluster = text(lookup(resource.document, "metadata.labels", {}).get("strimzi.io/cluster"))
@@ -384,6 +405,9 @@ _HANDLERS: Final[dict[tuple[str, str, str], Callable[[_Resource, Findings], None
     ("cnrm", "pubsub", "PubSubSubscription"): _subscription(lambda r: r.get("@topic"), "spec."),
     ("gcp", "pubsub", "Subscription"): _subscription(lambda r: r.get("spec.forProvider.topic"), "spec.forProvider."),
     ("cnrm", "bigquery", "BigQueryJob"): _bigquery_job,
+    ("cnrm", "bigquery", "BigQueryTable"): _table,
+    ("gcp", "bigquery", "Table"): _table,
+    ("aws", "glue", "CatalogTable"): _table,
     ("ack", "lambda", "EventSourceMapping"): _consumer(
         "spec.eventSourceARN", "{spec.functionName|spec.functionRef.from.name}", "spec.topics"
     ),

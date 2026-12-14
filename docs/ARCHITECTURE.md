@@ -13,7 +13,7 @@ flowchart TB
   subgraph App["Application"]
     SC[pipeline.Scanner<br/>facade + process pool]
     COL[schemas.SchemaCollector<br/>pre-pass]
-    MI[ModuleIndex<br/>pre-pass]
+    MI[ModuleIndex<br/>TerraformIndex<br/>pre-pass]
     REG[extractors.registry<br/>composition root]
     LNK[CrossModuleLinker<br/>post-pass]
     CA[cache.ScanCache<br/>incremental]
@@ -34,7 +34,7 @@ flowchart TB
     X1[Code / SQL / Notebook / Config / ApiSpec / Terraform / Shell extractors]
     X2[python-ast / tree-sitter / lexical frontends]
     X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown]
-    X4[SQL DDL / dbt properties / dbt project artifacts + seeds]
+    X4[SQL DDL / dbt properties / dbt project artifacts + seeds /<br/>tables declared as infrastructure]
     X5[(SQLite cache store)]
   end
   CLI --> SC
@@ -74,13 +74,15 @@ flowchart TB
 | Strategy | `Frontend`, `Exporter`, `SchemaProvider`, `ModeStrategy`, `ValueFilter`, `Interpreter` | Interchangeable algorithms chosen at runtime |
 | Adapter | tree-sitter / lexical / `ast` frontends -> `CodeModel` | One downstream analysis for every language |
 | Chain of responsibility | `ExtractorRegistry.select`, `ConfigFileExtractor.interpreters` | The most specific extractor (OpenAPI before generic YAML) / document interpreter (CloudFormation before Kubernetes before Kafka Connect) wins |
-| Table-driven dispatch | `_STORES` / `_HANDLERS` (CloudFormation, Kubernetes), `_HANDLERS` (Kafka Connect), `_ARN_RESOURCES` | A resource type, operator or connector class is a table row; specialised handlers only where semantics differ |
+| Table-driven dispatch | `_STORES` / `_HANDLERS` (CloudFormation, Kubernetes, Terraform), `_HANDLERS` (Kafka Connect), `_ARN_RESOURCES`, `_TERRAFORM_TABLES` | A resource type, operator or connector class is a table row; specialised handlers only where semantics differ |
 | Interpreter / data-driven rules | `CallRule` + `RuleEngine` | New libraries are data, not code (Open/Closed) |
 | Facade | `Scanner`, `lineage_scanner.scan()` | One call hides discovery, pooling and graph building |
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
-| Proxy | `TracedCatalog`, `TracedModules` | Record the repository facts each file consults without the analyzers knowing |
+| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform` | Record the repository facts each file consults without the analyzers knowing |
+| Parameter object | `facts.RepositoryFacts` | The facts computed before extraction travel together (composition root, worker pool, cache verification) |
+| Interpreter (language) | `analysis/iac/hcl.py` + `terraform.Evaluator` | A tolerant recursive-descent parser builds an AST; evaluation is a separate, total function (unknown values never raise) |
 | Repository | `cache.store.CacheStore` | Persistence behind a small interface; failures degrade to "no cache" |
 | Compositional analysis (map / reduce) | `DataflowAnalyzer` -> `ModuleLinkage` -> `CrossModuleLinker` | Files stay independent (parallel, cacheable); facts spanning files are resolved once, in the parent process |
 
@@ -187,11 +189,46 @@ Kafka Connect connectors are analysed the same way whether they come from a REST
 `<prefix>.<schema>.<table>`, MirrorMaker `<alias>.<topic>`, JDBC `<prefix><table>`); `RegexRouter` and
 `ByLogicalTableRouter` are applied, any other routing transform lowers confidence to medium.
 
+## Infrastructure as code
+
+`analysis/iac/` holds what extractors and schema providers share about infrastructure formats, free of any
+extraction concern:
+
+* `hcl.py` - HCL native syntax: a regex-driven lexer (templates and heredocs lexed recursively, so
+  interpolations may nest quotes) and a recursive-descent parser with precedence climbing. It never raises:
+  an unreadable expression becomes `Raw`, a malformed line is skipped up to a bracket-matched line end.
+* `terraform.py` - evaluation. A module is a directory; `TerraformIndex` holds the sources of every module and
+  evaluates a module's symbols (variables with auto-loaded `tfvars`, locals, every instance of every resource)
+  the first time one is asked for, once per process. `Evaluator` resolves references through the index,
+  binds `each` / `count` / for-expression and splat variables, and implements the common built-in functions;
+  file functions read through the index, confined to the repository. Unknown values are `Unknown(label)` and
+  render as `{label}`, the dataset placeholder convention, so a name like `raw-{var.env}` stays visible.
+* `cloudformation.py` - intrinsic functions and physical names (`CloudFormationTemplate`); the interpreter in
+  `extractors/manifests` extends it with what it records.
+* `tables.py` - `TableDefinition` (system, name, columns, view SQL and dialect, external locations) read from
+  CloudFormation, Kubernetes resources and Terraform resources.
+
+```mermaid
+flowchart LR
+  TF[.tf / .tfvars] --> IDX[TerraformIndex<br/>lazy, per module]
+  TF --> P[hcl.parse] --> EV[Evaluator] --> R[resources: instances]
+  IDX --> EV
+  YML[CloudFormation / K8s YAML, JSON] --> TD
+  R --> TD[TableDefinition]
+  TD -->|columns, view definitions| SP[InfrastructureSchemaProvider] --> CAT[(SchemaCatalog)]
+  TD -->|view SQL, locations| EX[Terraform extractor /<br/>CloudFormation, K8s interpreters] --> L[accesses, flows]
+```
+
+A view's query is mapped as `CREATE VIEW <name> AS <query>` (`SqlLineageMapper.map_derived`), which gives it
+table and column lineage through the regular SQL path; the prefix shares the query's first line, so statement
+lines still point into the heredoc or YAML block. SQL whose engine is known (BigQuery, Athena, Snowflake,
+Databricks, Redshift) is parsed in that dialect first.
+
 ## Schema pre-pass and column lineage
 
 ```mermaid
 flowchart LR
-  F[discovered files] --> P{SchemaProvider<br/>first that supports}
+  F[discovered files] --> P{SchemaProviders<br/>that support the file}
   S[--schema files] --> R[read_schema_file]
   P -->|relations| B[SchemaCatalogBuilder]
   R --> B
@@ -203,7 +240,8 @@ flowchart LR
 
 1. **Collect.** `SqlSchemaProvider` (DDL column lists; CTAS/views/dbt models as *definitions*),
    `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
-   seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned) and explicit schema files.
+   seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned), `InfrastructureSchemaProvider`
+   (tables and views declared in Terraform, CloudFormation and Kubernetes manifests) and explicit schema files.
    Each relation carries a `SchemaOrigin`; the most trustworthy one wins (catalog > declared > inferred >
    documented), independent of file order.
 2. **Resolve.** Definitions are processed in dependency order (`graphlib`), each one's output columns computed
@@ -289,11 +327,13 @@ flowchart LR
   interpreter and sqlglot / tree-sitter versions, plugin entry points and versions, every configuration field
   that influences extraction, and the content of rule files. Discovery settings, `min_confidence`,
   `infer_cooccurrence` and `workers` are not part of it: they act before or after extraction.
-* **Verifying traces.** Extraction reads two repository-wide facts. The registry is built over proxies of
-  both (`TracedCatalog`, `TracedModules`) that record each query - a relation name, a `(callee, importer)`
-  pair - with a digest of the answer. A cached result is valid if the same queries give the same answers
-  today, which gives early cutoff per relation and per import: a new column in `raw.trades` re-extracts the
-  readers of `raw.trades` only, a new module re-extracts the files whose imports it changes.
+* **Verifying traces.** Extraction reads three repository-wide facts (`RepositoryFacts`). The registry is
+  built over proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`) that record each query - a relation
+  name, a `(callee, importer)` pair, a Terraform symbol `(module, var.env)`, a file `file()` read, a directory
+  `fileset()` listed - with a digest of the answer. A cached result is valid if the same queries give the same
+  answers today, which gives early cutoff per relation, import and symbol: a new column in `raw.trades`
+  re-extracts the readers of `raw.trades` only, a new module re-extracts the files whose imports it changes, a
+  changed `terraform.tfvars` re-extracts the `.tf` files that use the variables it sets.
 * **Durable facts.** The schema catalog is keyed by the digests of the scanned files a schema provider claims,
   the explicit schema files, and size + mtime of the files providers read outside the scan (`SchemaProvider.inputs`:
   dbt artifacts, seeds). The four most recent catalogs are kept, so switching branches back and forth stays
@@ -307,8 +347,9 @@ flowchart LR
 ## Concurrency
 
 `Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
-builds its registry once (pool initializer), receiving the `SchemaCatalog` and the `ModuleIndex` from the
-pre-pass; module summaries travel back with each result and are linked in the parent process. With the cache
+builds its registry once (pool initializer), receiving the `RepositoryFacts` from the pre-pass (the
+`SchemaCatalog`, the `ModuleIndex`, and the `TerraformIndex` - module sources only, evaluated lazily in each
+worker); module summaries travel back with each result and are linked in the parent process. With the cache
 enabled, only files that need extraction are sent to the pool, each worker owns a `Recorder`, and traces come
 back with the results. Results are plain
 picklable value objects; `Attributes` is a custom immutable mapping precisely because `MappingProxyType` cannot

@@ -45,6 +45,8 @@ class _Pending:
 class SchemaCollector:
     """Explicit schema files + repository providers -> resolved catalog.
 
+    Every provider that supports a file reads it (a YAML file may hold dbt properties or a CloudFormation table).
+
     Derived relations (``CREATE VIEW v AS SELECT * FROM t``, dbt models) are resolved in dependency order so
     stars expand through whole chains of views/models; names that only match after qualification get a few
     extra passes.
@@ -66,10 +68,11 @@ class SchemaCollector:
         relevant: list[SourceFile] = []
         external: list[Path] = []
         for file in files:
-            provider = next((p for p in self._providers if p.supports(file)), None)
-            if provider is not None:
+            providers = [p for p in self._providers if p.supports(file)]
+            if providers:
                 relevant.append(file)
-                external.extend(provider.inputs(file))
+                for provider in providers:
+                    external.extend(provider.inputs(file))
         return relevant, external
 
     def collect(self, files: Iterable[SourceFile] = (), schema_files: Iterable[Path] = ()) -> SchemaCollection:
@@ -82,17 +85,23 @@ class SchemaCollector:
                 diagnostics.append(_diagnostic(str(path), f"cannot read schema file: {error}", Severity.ERROR))
         pending: list[_Pending] = []
         for file in files:
-            provider = next((p for p in self._providers if p.supports(file)), None)
-            if provider is None:
+            providers = [p for p in self._providers if p.supports(file)]
+            if not providers:
                 continue
             try:
-                facts = provider.collect(file, file.read_text())
-            except Exception as error:  # noqa: BLE001 - one bad file must not stop schema collection
-                _log.debug("schema collection failed for %s", file.relative_path, exc_info=True)
+                content = file.read_text()
+            except OSError as error:
                 diagnostics.append(_diagnostic(file.relative_path, f"schema collection failed: {error!r}"))
                 continue
-            builder.add_all(facts.relations)
-            pending.extend(_Pending(file.relative_path, d) for d in facts.definitions)
+            for provider in providers:
+                try:
+                    facts = provider.collect(file, content)
+                except Exception as error:  # noqa: BLE001 - one bad file must not stop schema collection
+                    _log.debug("schema collection failed for %s", file.relative_path, exc_info=True)
+                    diagnostics.append(_diagnostic(file.relative_path, f"schema collection failed: {error!r}"))
+                    continue
+                builder.add_all(facts.relations)
+                pending.extend(_Pending(file.relative_path, d) for d in facts.definitions)
         _resolve(builder, pending)
         return SchemaCollection(builder.build(), tuple(diagnostics))
 

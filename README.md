@@ -64,7 +64,9 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
   Kafka Connect connectors (Debezium CDC, JDBC, S3/GCS, BigQuery, Snowflake, ...) become datasets and flows
   named exactly like the code's. Airflow tasks are jobs of their own (`<dag_id>.<task_id>`, with their DAG and
-  upstream tasks), as the Airflow OpenLineage integration names them at runtime.
+  upstream tasks), as the Airflow OpenLineage integration names them at runtime. Terraform is evaluated, not
+  grepped: variables, `tfvars`, locals, references across files, `for_each` and `file()` resolve, and table
+  definitions (Glue, BigQuery, Snowflake, Databricks) contribute schemas and view lineage.
 - **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
@@ -150,8 +152,8 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
 | Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
-| Infrastructure | Terraform: S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables and crawlers, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants |
-| Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery jobs (SQL, load, extract, copy), Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
+| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants |
+| Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery tables (schema, views, external data) and jobs (SQL, load, extract, copy), Glue `CatalogTable`s, Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
 | Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
 | Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators |
 | Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
@@ -209,7 +211,8 @@ in order of trust (a more trusted source replaces a less trusted one for the sam
 |---|---|---|
 | dbt `target/catalog.json` | warehouse | found next to every `dbt_project.yml`, although `target/` is not scanned |
 | DDL column lists, `--schema` / `schema_files` | declared | JSON/YAML (`{table: [cols]}`, `{table: {col: type}}`, nested `{db: {table: ...}}`), `information_schema.columns` CSV, `.sql` dumps, dbt artifacts |
-| views, CTAS, dbt models | inferred | output columns derived in dependency order, so `*` expands through chains |
+| tables declared as infrastructure | declared | Glue storage descriptors and partition keys, Athena view metadata, BigQuery JSON schemas (inline, `jsonencode`, `file()`), Iceberg schemas of S3 Tables, Snowflake / Databricks column blocks - in Terraform, CloudFormation, Config Connector and Crossplane |
+| views, CTAS, dbt models, infrastructure views | inferred | output columns derived in dependency order, so `*` expands through chains |
 | dbt properties YAML, `manifest.json` | documented | often partial; used when nothing better is known |
 
 Names are matched exactly, then by a unique suffix (`trades` finds `raw.trades`); ambiguous names resolve to
@@ -293,6 +296,39 @@ the task id, as Airflow does). Task jobs record their DAG and upstream tasks; th
 as `parent` and `jobDependencies` run facets, so the static lineage lines up with the events the Airflow
 OpenLineage provider emits at runtime. `inlets` / `outlets` are the task's declared inputs and outputs, an
 asset `schedule` an input of the DAG.
+
+### Tables and views declared as infrastructure
+
+Terraform is parsed with a tolerant HCL parser and evaluated per module - all `.tf` files of a directory, with
+variable defaults overridden by `terraform.tfvars` / `*.auto.tfvars`, locals, references to other resources,
+`for_each` / `count` instances, `dynamic` blocks and about sixty built-in functions, `file()`, `fileset()` and
+`templatefile()` included. What stays unknown is kept visible as a placeholder (`{var.project}`). Table
+resources then feed both halves of the scanner:
+
+```hcl
+resource "google_bigquery_table" "raw" {            # schema -> catalog: mart_prod.trades (trade_id, px, qty)
+  for_each   = { for f in fileset(path.module, "schemas/*.json") : trimsuffix(basename(f), ".json") => f }
+  dataset_id = google_bigquery_dataset.mart.dataset_id      # "mart_${var.env}", env = "prod" in tfvars
+  table_id   = each.key
+  schema     = file("${path.module}/${each.value}")
+}
+resource "google_bigquery_table" "enriched" {       # view -> bigquery://mart_prod.trades -> ...trades_enriched
+  dataset_id = google_bigquery_dataset.mart.dataset_id      #   columns: trade_id, px, qty, notional <- px, qty
+  table_id   = "trades_enriched"
+  view {
+    query          = "SELECT *, px * qty AS notional FROM `${var.project}.mart_prod.trades`"
+    use_legacy_sql = false
+  }
+}
+```
+
+The same holds for Glue tables and Athena views (whose SQL and columns Athena stores base64-encoded), S3
+Tables, Snowflake tables, views and dynamic tables, Databricks tables and views, in Terraform, CloudFormation
+and the Kubernetes operators. Views become lineage into the view with column mappings, external locations
+(Glue / Databricks storage, BigQuery external data) flows into the table. BigQuery jobs and scheduled queries,
+Athena named queries, Snowflake tasks and pipes and Redshift Data statements contribute their SQL; SQL whose
+engine is known is parsed in its dialect first. BigQuery tables are `dataset.table` everywhere - code that
+queries `` `my-project.mart_prod.trades_enriched` `` through a BigQuery client meets the Terraform view.
 
 ### Incremental scans
 
@@ -411,7 +447,7 @@ cobol = "acme_lineage:CobolExtractor"  # Extractor subclass (takes ExtractionCon
 [project.entry-points."lineage_scanner.exporters"]
 collibra = "acme_lineage:CollibraExporter"
 [project.entry-points."lineage_scanner.schema_providers"]
-glue = "acme_lineage:GlueSchemaProvider"  # SchemaProvider subclass (takes the SqlAnalyzer)
+hive = "acme_lineage:HiveMetastoreProvider"  # SchemaProvider subclass (takes the SqlAnalyzer)
 ```
 
 ## Limitations
@@ -428,6 +464,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
+- Terraform: module calls are not instantiated - a child module's variables keep their defaults, a resource
+  whose `for_each` is empty by default is reported once with `{each.key}`; provider-computed attributes
+  (`.arn`, `.id`) stay unknown; `.tf.json` files are read as plain JSON configuration.
 - CloudFormation: `Fn::If` takes its first branch, nested stacks, macros other than SAM and Step Functions state
   machines are not followed; IAM grants are recorded as references, never as reads or writes. Kafka Connect
   include lists and routing written as regular expressions cannot be expanded to concrete tables or topics.

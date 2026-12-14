@@ -11,8 +11,9 @@ import pytest
 from typer.testing import CliRunner
 
 from lineage_scanner.analysis.code.modules import ModuleIndex
+from lineage_scanner.analysis.iac.terraform import TerraformIndex
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaCatalog, SchemaOrigin
-from lineage_scanner.cache import Recorder, TracedCatalog, TracedModules, codec, verify
+from lineage_scanner.cache import Recorder, TracedCatalog, TracedModules, TracedTerraform, codec, verify
 from lineage_scanner.cache.keys import cache_file, context_fingerprint, default_cache_dir
 from lineage_scanner.cache.store import CacheStore, FileRow
 from lineage_scanner.cli.app import app
@@ -33,6 +34,7 @@ from lineage_scanner.domain.models import (
     TransformationType,
     freeze_attributes,
 )
+from lineage_scanner.facts import RepositoryFacts
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
 
 JOB = Job("p", "etl.py", "python")
@@ -137,12 +139,57 @@ def test_traces_verify_against_changed_facts() -> None:
     trace = recorder.take()
     assert len(trace) == 3
     assert not recorder.take()
-    assert verify(trace, catalog, modules)
+    assert verify(trace, RepositoryFacts(catalog, modules))
     wider = SchemaCatalog([RelationSchema("raw.trades", ("sym", "qty", "px"))])
-    assert not verify(trace, wider, modules)
-    assert not verify(trace, SchemaCatalog([*catalog, RelationSchema("missing", ("a",))]), modules)
-    assert not verify(trace, catalog, ModuleIndex(["jobs.daily", "other.lake"]))
-    assert not verify(trace, catalog, None)
+    assert not verify(trace, RepositoryFacts(wider, modules))
+    assert not verify(trace, RepositoryFacts(SchemaCatalog([*catalog, RelationSchema("missing", ("a",))]), modules))
+    assert not verify(trace, RepositoryFacts(catalog, ModuleIndex(["jobs.daily", "other.lake"])))
+    assert not verify(trace, RepositoryFacts(catalog, None))
+
+
+def test_terraform_traces_record_symbols_files_and_listings(tmp_path: Path) -> None:
+    (tmp_path / "m/schemas").mkdir(parents=True)
+    (tmp_path / "m/schemas/a.json").write_text("[]")
+    index = TerraformIndex.build(tmp_path, [("m/main.tf", 'variable "env" { default = "dev" }\n')])
+    recorder = Recorder()
+    symbols = TracedTerraform(index, recorder)
+    assert symbols.symbol("m", "var.env") == "dev"
+    assert symbols.read("m/schemas/a.json") == "[]"
+    assert symbols.files("m/schemas") == ("a.json",)
+    trace = recorder.take()
+    assert {fact for fact, _, _ in trace} == {"terraform", "file", "listing"}
+    assert verify(trace, RepositoryFacts(terraform=index))
+    (tmp_path / "m/schemas/a.json").write_text('[{"name": "x"}]')
+    assert not verify(trace, RepositoryFacts(terraform=TerraformIndex(str(tmp_path), index.__getstate__()[1])))
+    assert not verify(trace, RepositoryFacts())
+
+
+TERRAFORM = {
+    "infra/variables.tf": 'variable "env" { default = "dev" }\n',
+    "infra/main.tf": """
+        resource "google_bigquery_table" "v" {
+          dataset_id = "mart_${var.env}"
+          table_id   = "trades_v"
+          view {
+            query = "SELECT px FROM mart_${var.env}.trades"
+          }
+        }
+    """,
+    "infra/storage.tf": 'resource "aws_s3_bucket" "b" { bucket = "raw" }\n',
+}
+
+
+def test_terraform_variables_invalidate_only_the_files_that_use_them(tmp_path: Path) -> None:
+    root, cache = tmp_path / "repo", tmp_path / "cache"
+    _write(root, TERRAFORM)
+    _scan(root, cache)
+    _write(root, {"infra/terraform.tfvars": 'env = "prod"\n'})
+    result = _scan(root, cache)
+    assert result.cache is not None
+    assert (result.cache.extracted, result.cache.schemas_reused) == (2, False)  # the tfvars and main.tf
+    assert {d for d in result.graph.datasets if "mart_" in d} == {"bigquery://mart_prod.trades",
+                                                                    "bigquery://mart_prod.trades_v"}  # fmt: skip
+    assert _graph(result) == _graph(Scanner(ScanConfig(load_plugins=False)).scan(root))
 
 
 # ------------------------------------------------------------------------- store

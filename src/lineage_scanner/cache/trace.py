@@ -1,12 +1,13 @@
 """Dependency traces: which shared facts a file's extraction consulted, and what they answered.
 
-Extracting a file depends on its content and on two facts computed from the *whole* repository: the schema
-catalog (``SELECT *`` expansion, column lineage) and the module index (cross-module calls). Hashing those
-facts into every cache key would invalidate every file whenever one table or module changes. Instead the
-facts are wrapped in recording proxies; each query and a digest of its answer form the file's
-:class:`Trace`. A cached result is reused when re-asking the same queries of today's facts gives the same
-answers - *verifying traces*, the scheme of Shake and Ninja ("Build Systems a la Carte"), with early cutoff at
-the granularity of a single relation or import.
+Extracting a file depends on its content and on facts computed from the *whole* repository
+(:class:`~lineage_scanner.facts.RepositoryFacts`): the schema catalog (``SELECT *`` expansion, column
+lineage), the module index (cross-module calls) and Terraform module symbols (references across a module's
+files, files read by ``file()``). Hashing those facts into every cache key would invalidate every file whenever
+one table or module changes. Instead the facts are wrapped in recording proxies; each query and a digest of its
+answer form the file's :class:`Trace`. A cached result is reused when re-asking the same queries of today's
+facts gives the same answers - *verifying traces*, the scheme of Shake and Ninja ("Build Systems a la Carte"),
+with early cutoff at the granularity of a single relation, import or Terraform symbol.
 """
 
 from __future__ import annotations
@@ -16,10 +17,16 @@ from collections.abc import Iterable
 from typing import Final
 
 from lineage_scanner.analysis.code.modules import ModuleResolver
+from lineage_scanner.analysis.iac.terraform import TerraformSymbols, Value
+from lineage_scanner.analysis.iac.terraform import digest as value_digest
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaLookup
+from lineage_scanner.facts import RepositoryFacts
 
 SCHEMA: Final = "schema"
 MODULE: Final = "module"
+TERRAFORM: Final = "terraform"
+FILE: Final = "file"
+LISTING: Final = "listing"
 
 type Trace = tuple[tuple[str, str, str], ...]
 """``(fact, query, answer digest)`` triples, sorted."""
@@ -73,6 +80,40 @@ class TracedModules:
         return target
 
 
+class TracedTerraform:
+    """:class:`TerraformSymbols` that record every symbol, file and directory listing they answer."""
+
+    __slots__ = ("_recorder", "_symbols")
+
+    def __init__(self, symbols: TerraformSymbols, recorder: Recorder) -> None:
+        self._symbols = symbols
+        self._recorder = recorder
+
+    def symbol(self, directory: str, address: str) -> Value:
+        value = self._symbols.symbol(directory, address)
+        self._recorder.record(TERRAFORM, f"{directory}\x00{address}", value_digest(value))
+        return value
+
+    def read(self, path: str) -> str | None:
+        content = self._symbols.read(path)
+        self._recorder.record(FILE, path, _text_digest(content))
+        return content
+
+    def files(self, directory: str) -> tuple[str, ...]:
+        names = self._symbols.files(directory)
+        self._recorder.record(LISTING, directory, _text_digest("\n".join(names)))
+        return names
+
+
+def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
+    """``facts`` behind recording proxies."""
+    return RepositoryFacts(
+        catalog=TracedCatalog(facts.catalog, recorder) if facts.catalog is not None else None,
+        modules=TracedModules(facts.modules, recorder) if facts.modules is not None else None,
+        terraform=TracedTerraform(facts.terraform, recorder) if facts.terraform is not None else None,
+    )
+
+
 def relation_digest(relation: RelationSchema | None) -> str:
     """What a lookup answered, as far as extraction can observe it (the name found and its columns)."""
     if relation is None:
@@ -81,19 +122,35 @@ def relation_digest(relation: RelationSchema | None) -> str:
     return hashlib.blake2b(text.encode(), digest_size=12).hexdigest()
 
 
-def verify(trace: Iterable[tuple[str, str, str]], catalog: SchemaLookup, modules: ModuleResolver | None) -> bool:
+def verify(trace: Iterable[tuple[str, str, str]], facts: RepositoryFacts) -> bool:
     """Would the same queries get the same answers from today's facts?"""
-    for fact, query, answer in trace:
-        if fact == SCHEMA:
-            current = relation_digest(catalog.lookup(query))
-        elif fact == MODULE and modules is not None:
-            callee, _, importer = query.partition("\x00")
-            current = modules.resolve_callee(callee, importer or None) or ""
-        else:
-            return False
-        if current != answer:
-            return False
-    return True
+    return all(_answer(fact, query, facts) == answer for fact, query, answer in trace)
+
+
+def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
+    """Today's answer digest; ``None`` when the fact is unavailable (the trace cannot verify)."""
+    if fact == SCHEMA and facts.catalog is not None:
+        return relation_digest(facts.catalog.lookup(query))
+    if fact == MODULE and facts.modules is not None:
+        callee, _, importer = query.partition("\x00")
+        return facts.modules.resolve_callee(callee, importer or None) or ""
+    terraform = facts.terraform
+    if terraform is None:
+        return None
+    if fact == TERRAFORM:
+        directory, _, address = query.partition("\x00")
+        return value_digest(terraform.symbol(directory, address))
+    if fact == FILE:
+        return _text_digest(terraform.read(query))
+    if fact == LISTING:
+        return _text_digest("\n".join(terraform.files(query)))
+    return None
+
+
+def _text_digest(content: str | None) -> str:
+    if content is None:
+        return ""
+    return hashlib.blake2b(content.encode("utf-8", "replace"), digest_size=12).hexdigest()
 
 
 def _module_query(callee: str, importer: str | None) -> str:

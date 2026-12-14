@@ -1,0 +1,28 @@
+"""Facts about the whole repository that the extraction of a single file may consult.
+
+They are computed before extraction, from every discovered file, and shipped to worker processes:
+
+* ``catalog`` - known table schemas (``SELECT *`` expansion, column lineage),
+* ``modules`` - Python modules of the project (cross-module calls),
+* ``terraform`` - evaluated symbols of every Terraform module (references across a module's files).
+
+Each is optional: without it a file is analysed in isolation. The incremental cache records which questions a
+file asked of them (:mod:`lineage_scanner.cache.trace`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lineage_scanner.analysis.code.modules import ModuleResolver
+    from lineage_scanner.analysis.iac.terraform import TerraformSymbols
+    from lineage_scanner.analysis.sql.catalog import SchemaLookup
+
+
+@dataclass(frozen=True, slots=True)
+class RepositoryFacts:
+    catalog: SchemaLookup | None = None
+    modules: ModuleResolver | None = None
+    terraform: TerraformSymbols | None = None

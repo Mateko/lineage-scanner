@@ -70,8 +70,11 @@ and transferable between worker processes.
 
 * 200+ unit and integration tests, including a detection matrix (24 ecosystems), a polyglot sample repository
   (Python, Spark, SQL, dbt, Java, TypeScript, Go, Scala, R, notebook, YAML, `.env`, OpenAPI, Terraform, shell,
-  docker-compose, Airflow, CloudFormation / SAM, Strimzi Kafka Connect) with expected cross-language lineage, a secret-leak check across every output format and
-  sequential/parallel equivalence.
+  docker-compose, Airflow, CloudFormation / SAM, Strimzi Kafka Connect, a Terraform BigQuery module) with
+  expected cross-language lineage, a secret-leak check across every output format and sequential/parallel
+  equivalence.
+* The HCL parser read 132k lines of public Terraform (Cloud Foundation Fabric, terraform-google-bigquery,
+  cloudposse terraform-aws-glue, terraform-aws-modules s3-bucket and rds) without an unreadable attribute.
 * Stress tests on real projects (sqlglot, networkx, mypy - up to ~900 files in ~2s) used to tune precision:
   language scoping, shape-dependent filters without dynamic targets, library-prefixed dataframe readers and
   bounded co-occurrence inference.
@@ -83,8 +86,10 @@ and transferable between worker processes.
 * ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
 * ~~Cross-module call graphs for Python~~ (0.2, see section 6); JVM languages remain.
 * ~~CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies~~ (0.2, see section 8), plus Kafka Connect.
-  Remaining: Step Functions state machines, AWS DMS tasks, Glue / BigQuery table definitions as a schema
-  provider, Dagster / Prefect, DAG factories.
+  ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
+  BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
+  evaluator). Remaining: Step Functions state machines, AWS DMS tasks, Dagster / Prefect, DAG factories,
+  Terraform module instantiation.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -268,3 +273,55 @@ shared by two tasks is attributed to the file, not guessed. Dependencies through
 *Decision:* IAM policies, SAM policy templates and Lambda permissions produce `reference` accesses with the
 granted permission and principal as attributes (medium confidence), never reads or writes. *Consequences:*
 the inventory shows which function may touch which table, while flows stay limited to observed movement.
+
+## 9. Tables and views declared as infrastructure (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [HCL native syntax specification](https://github.com/hashicorp/hcl/blob/main/hclsyntax/spec.md) | Identifiers may contain `-`; newlines end attributes but separate tuple / object elements and are ignored inside parentheses and brackets; operator precedence `* / %` > `+ -` > comparisons > `== !=` > `&&` > `\|\|` > `?:`; a template that is a single interpolation evaluates to the raw value; `$${` / `%%{` escapes; `<<-` heredocs strip the common indentation. |
+| [python-hcl2](https://pypi.org/project/python-hcl2/) (8.1.1) | Maintained Lark-based parser, but it returns expressions as `"${...}"` strings, so `jsonencode([...])` schemas, references and heredoc SQL would need a second parser - a small tolerant parser and evaluator of our own was the simpler dependency-free option. |
+| CloudFormation [`AWS::Glue::Table` TableInput](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-glue-table-tableinput.html), Glue API [`TableInput`](https://docs.aws.amazon.com/glue/latest/webapi/API_TableInput.html) | Columns live in `StorageDescriptor.Columns`, partition columns in `PartitionKeys`; views carry `TableType: VIRTUAL_VIEW` with `ViewOriginalText` / `ViewExpandedText`. |
+| Athena views in Glue ([classmethod](https://dev.classmethod.jp/articles/athena-view-query), [gist](https://gist.github.com/ecmonsen/e1e3e6906def081a5fbf43ad3a653171), [Glue ViewRepresentation](https://docs.aws.amazon.com/glue/latest/webapi/API_ViewRepresentation.html)) | Athena stores a view as `/* Presto View: <base64 JSON> */`; the JSON holds `originalSql` and the view's `columns` - both a schema and lineage. |
+| [`AWS::S3Tables::Table` IcebergSchema](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-s3tables-table-icebergschema.html) | `IcebergMetadata.IcebergSchema.SchemaFieldList` lists `Name` / `Type` / `Required`. |
+| Terraform `google_bigquery_table` ([provider docs](https://third-party-mirror.googlesource.com/terraform-provider-google-beta/+/7018e2f3f116fdacfd66c03551fbf0c3db62170a/v5.18.0/website/docs/r/bigquery_table.html.markdown)), [BigQuery tables resource](https://docs.cloud.google.com/bigquery/docs/reference/v2/tables) | The schema is a JSON string (inline, `jsonencode`, `file()`); `view` and `materialized_view` blocks hold SQL (`use_legacy_sql` defaults to true for views); `external_data_configuration.source_uris` names the backing files. |
+| Config Connector [`BigQueryTable`](https://docs.cloud.google.com/config-connector/docs/reference/resource-docs/bigquery/bigquerytable) | `spec.schema` (JSON string), `spec.view.query`, `spec.datasetRef.external` (`projects/p/datasets/d`) and `spec.resourceID`. |
+| Terraform [`google_bigquery_data_transfer_config`](https://third-party-mirror.googlesource.com/terraform-provider-google-beta/+/b9c4dd45f637f009e6ebbee053c562b25e63e4f7/v6.2.0/website/docs/r/bigquery_data_transfer_config.html.markdown), [scheduled query sample](https://docs.cloud.google.com/bigquery/docs/samples/bigquerydatatransfer-create-scheduled-query) | A scheduled query is `data_source_id = "scheduled_query"` with `params.query` and `params.destination_table_name_template` (`{run_date}` placeholders) in `destination_dataset_id`. |
+
+### ADR-22: A tolerant HCL parser and a total evaluator, per Terraform module
+*Context:* the Terraform extractor matched `key = "value"` lines with regular expressions, so references
+(`dataset_id = google_bigquery_dataset.mart.dataset_id`), heredocs, `jsonencode` and nested blocks were lost -
+names silently fell back to the resource label. *Decision:* parse HCL into a syntax tree (never raising) and
+evaluate it per module: a directory's `.tf` files plus auto-loaded `tfvars`, references across files,
+`for_each` / `count`, `dynamic` blocks and ~60 built-in functions; unknowns are values that render as
+`{label}`. The module index is a third repository fact next to the schema catalog and the module index,
+traced by the cache per symbol, file and directory listing, and evaluated lazily per process. *Consequences:*
+names are evaluated or visibly unresolved (`bigquery://{var.id}`), never guessed; the index costs nothing for
+modules no extractor asks about (Cloud Foundation Fabric, 2,958 files, scans as fast as before while the
+parser handles 60-100k lines/s); module calls are not instantiated yet.
+
+### ADR-23: One table model for infrastructure, two consumers
+*Decision:* `analysis/iac/tables.py` reads a `TableDefinition` (system, name, columns, view SQL and dialect,
+external locations) from each supported declaration; `InfrastructureSchemaProvider` turns it into catalog
+entries (columns as *declared*, views as definitions resolved with the rest of the catalog), the extractors into
+lineage (the view's query writes the view, locations flow into the table). Every schema provider that supports
+a file now reads it, since one YAML file may hold dbt properties and a CloudFormation table. *Consequences:* a
+format is described once; `SELECT *` over a BigQuery view declared in Terraform expands through the
+`jsonencode` schema of the table below it.
+
+### ADR-24: Derived relations are mapped as `CREATE VIEW`
+*Decision:* SQL that defines a relation - a view, a materialized view, a dynamic table, a job's or scheduled
+query's destination - is mapped as `CREATE VIEW <name> AS <query>` when it is a plain query, as written
+otherwise; SQL carries its engine's dialect (`SqlContext.dialect`, defaulting from the system). *Consequences:*
+infrastructure SQL gets the same table and column lineage as SQL files, with line numbers pointing into the
+heredoc; legacy BigQuery references are rewritten before parsing.
+
+### ADR-25: Canonical names for tables of query engines
+*Decision:* `domain.cloud.engine_table` is the one place that spells a table of Glue, BigQuery, Snowflake,
+Databricks or Redshift: lower case, and BigQuery as `dataset.table` (the project - a variable, the default
+project, `project:` in legacy SQL - is dropped, as ADR-18 already did for Terraform). `DatasetResolver.table`
+and `cloud_dataset` both use it. *Consequences:* Python that queries `` `my-project.mart.trades` `` through a
+BigQuery client, the Terraform view that reads it and the Config Connector table that declares it are one
+node; two projects with equally named datasets would merge (accepted: rare inside one repository).
+

@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Final
 import yaml
 
 from lineage_scanner.analysis.code.literals import LiteralKind
+from lineage_scanner.analysis.iac.documents import TolerantLoader
 from lineage_scanner.analysis.sql.detection import looks_like_sql
 from lineage_scanner.analysis.sql.mapper import SqlContext
 from lineage_scanner.discovery.files import SourceFile
@@ -28,7 +29,7 @@ from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, Language
 from lineage_scanner.domain.models import AccessMode, Confidence, Dataset, DatasetKind, ExtractionResult
 from lineage_scanner.domain.naming import has_data_extension, is_table_identifier
 from lineage_scanner.extractors.base import Extractor, line_of
-from lineage_scanner.extractors.manifests import DEFAULT_INTERPRETERS, Findings, Interpreter, Part, Tagged, plain
+from lineage_scanner.extractors.manifests import DEFAULT_INTERPRETERS, Findings, Interpreter, Part, plain
 from lineage_scanner.extractors.shell import ShellCommandAnalyzer
 
 _MAX_FINDINGS: Final = 500
@@ -125,24 +126,6 @@ class _Entry:
         return self.keys[-1].lower() if self.keys else ""
 
 
-class _TolerantLoader(yaml.SafeLoader):
-    """SafeLoader that keeps unknown local tags (CloudFormation ``!Ref``, Ansible ``!vault`` ...) as :class:`Tagged`."""
-
-
-def _construct_unknown(loader: yaml.SafeLoader, suffix: str, node: yaml.Node) -> Any:
-    value: Any = None
-    if isinstance(node, yaml.ScalarNode):
-        value = loader.construct_scalar(node)
-    elif isinstance(node, yaml.SequenceNode):
-        value = loader.construct_sequence(node, deep=True)
-    elif isinstance(node, yaml.MappingNode):
-        value = loader.construct_mapping(node, deep=True)
-    return Tagged(f"!{suffix}", value)
-
-
-_TolerantLoader.add_multi_constructor("!", _construct_unknown)
-
-
 class ConfigFileExtractor(Extractor):
     name = "config"
     priority = 5
@@ -179,13 +162,16 @@ class ConfigFileExtractor(Extractor):
         if entry.key in _IGNORED_KEYS or not entry.value.strip():
             return
         value = _expand_env(entry.value.strip())
-        line = line_of(content, entry.value.strip()[:80])
+
+        def line() -> int:  # searched only for entries that yield something: most yield nothing
+            return line_of(content, entry.value.strip()[:80])
+
         mode = _mode_hint(entry.keys)
         if entry.key in _RUN_KEYS and file.language is Language.YAML:
-            self._shell(file, value, line, result)
+            self._shell(file, value, line(), result)
             return
         if _SQL_KEYS.search(entry.key) and looks_like_sql(value):
-            self._sql(file, value, line, result)
+            self._sql(file, value, line(), result)
             return
         typed = self._typed(entry, value)
         if typed is not None:
@@ -194,7 +180,7 @@ class ConfigFileExtractor(Extractor):
                     file,
                     typed,
                     mode,
-                    line,
+                    line(),
                     detector="config.key",
                     snippet=f"{'.'.join(entry.keys)}: {value}",
                     attributes={"key": ".".join(entry.keys)},
@@ -206,7 +192,7 @@ class ConfigFileExtractor(Extractor):
             dataset = self.context.resolver.file(value)
             confidence = Confidence.MEDIUM
         elif finding is not None and finding.kind is LiteralKind.SQL:
-            self._sql(file, value, line, result)
+            self._sql(file, value, line(), result)
             return
         elif finding is not None and finding.dataset is not None:
             dataset = finding.dataset
@@ -219,7 +205,7 @@ class ConfigFileExtractor(Extractor):
                     file,
                     dataset,
                     mode,
-                    line,
+                    line(),
                     detector=f"config.{_kind_label(dataset)}",
                     confidence=confidence,
                     snippet=f"{'.'.join(entry.keys)}: {value}",
@@ -288,7 +274,7 @@ def _parse(language: Language, content: str) -> Iterator[Any]:
     try:
         match language:
             case Language.YAML:
-                yield from (doc for doc in yaml.load_all(content, Loader=_TolerantLoader) if doc is not None)
+                yield from (doc for doc in yaml.load_all(content, Loader=TolerantLoader) if doc is not None)
             case Language.JSON:
                 yield _json(content)
             case Language.TOML:

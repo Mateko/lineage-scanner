@@ -13,14 +13,16 @@ from typing import Final
 
 from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
 from lineage_scanner.analysis.code.modules import ModuleIndex
+from lineage_scanner.analysis.iac.terraform import TerraformIndex, is_terraform_file
 from lineage_scanner.analysis.sql.catalog import SchemaCatalog
-from lineage_scanner.cache import CacheStats, Recorder, ScanCache, Trace, TracedCatalog, TracedModules
+from lineage_scanner.cache import CacheStats, Recorder, ScanCache, Trace, traced
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, SourceFile
 from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import Diagnostic, ExtractionResult, Severity, SourceLocation
 from lineage_scanner.extractors.registry import ExtractorRegistry, build_context
+from lineage_scanner.facts import RepositoryFacts
 from lineage_scanner.schemas.collector import SchemaCollection, SchemaCollector
 
 _HEAD_BYTES: Final = 4096
@@ -76,9 +78,10 @@ class Scanner:
         files = self.discover(root, ignore=cache.path if cache else None)
         if cache is not None:
             cache.index(files)
+        terraform = self.index_terraform(root, files)
         schemas = self.collect_schemas(files, cache)
-        modules = self.index_modules(files)
-        results = self._results(files, project, schemas.catalog, modules, cache, progress)
+        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform)
+        results = self._results(files, project, facts, cache, progress)
         linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
         graph = builder.add_all(results).add_derived(linked).add_diagnostics(schemas.diagnostics).build()
@@ -113,6 +116,12 @@ class Scanner:
             cache.remember_schemas(key, collection)
         return collection
 
+    @staticmethod
+    def index_terraform(root: Path, files: list[SourceFile]) -> TerraformIndex | None:
+        """Evaluated symbols of the Terraform modules (directories of ``.tf`` files) of the repository."""
+        sources = [(f.relative_path, f.read_text()) for f in files if is_terraform_file(f.relative_path)]
+        return TerraformIndex.build(root, sources) if sources else None
+
     def index_modules(self, files: list[SourceFile]) -> ModuleIndex | None:
         """Python modules of the project, so imports of project code can be followed (``cross_module``)."""
         if not self._config.cross_module:
@@ -124,26 +133,25 @@ class Scanner:
         linkages = [r.linkage for r in results if r.linkage is not None]
         if not linkages:
             return ExtractionResult(path=LINKED_PATH, language="python")
-        context = build_context(self._config, project, catalog)
+        context = build_context(self._config, project, RepositoryFacts(catalog=catalog))
         return CrossModuleLinker.create(context.resolver, context.sql).link(linkages)
 
     def _results(
         self,
         files: list[SourceFile],
         project: str,
-        catalog: SchemaCatalog,
-        modules: ModuleIndex | None,
+        facts: RepositoryFacts,
         cache: ScanCache | None,
         progress: ProgressCallback | None,
     ) -> list[ExtractionResult]:
         """Per-file results in discovery order: reused from the cache or extracted (in parallel)."""
-        reused, pending = cache.partition(files, catalog, modules) if cache is not None else ({}, files)
+        reused, pending = cache.partition(files, facts) if cache is not None else ({}, files)
         if progress:
             for file in files:
                 if file.relative_path in reused:
                     progress(file)
         extracted: dict[str, ExtractionResult] = {}
-        for file, result, trace in self._extract_all(pending, project, catalog, modules, cache is not None, progress):
+        for file, result, trace in self._extract_all(pending, project, facts, cache is not None, progress):
             extracted[file.relative_path] = result
             if cache is not None:
                 cache.remember(file, result, trace)
@@ -153,20 +161,19 @@ class Scanner:
         self,
         files: list[SourceFile],
         project: str,
-        catalog: SchemaCatalog,
-        modules: ModuleIndex | None,
-        traced: bool,
+        facts: RepositoryFacts,
+        record: bool,
         progress: ProgressCallback | None,
     ) -> Iterator[tuple[SourceFile, ExtractionResult, Trace]]:
         workers = self._config.workers or os.cpu_count() or 1
         if workers <= 1 or len(files) < _PARALLEL_THRESHOLD:
-            unit = ExtractionUnit.create(self._config, project, catalog, modules, traced=traced)
+            unit = ExtractionUnit.create(self._config, project, facts, record=record)
             for file in files:
                 yield (file, *unit.extract(file))
                 if progress:
                     progress(file)
             return
-        initargs = (self._config, project, catalog, modules, traced)
+        initargs = (self._config, project, facts, record)
         with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker, initargs=initargs) as pool:
             chunk = max(1, min(32, len(files) // (workers * 4) or 1))
             for file, (result, trace) in zip(files, pool.map(_worker_extract, files, chunksize=chunk), strict=True):
@@ -184,20 +191,12 @@ class ExtractionUnit:
 
     @classmethod
     def create(
-        cls,
-        config: ScanConfig,
-        project: str,
-        catalog: SchemaCatalog,
-        modules: ModuleIndex | None,
-        *,
-        traced: bool = False,
+        cls, config: ScanConfig, project: str, facts: RepositoryFacts, *, record: bool = False
     ) -> ExtractionUnit:
-        if not traced:
-            return cls(ExtractorRegistry.create(config, project, catalog, modules))
+        if not record:
+            return cls(ExtractorRegistry.create(config, project, facts))
         recorder = Recorder()
-        traced_modules = TracedModules(modules, recorder) if modules is not None else None
-        registry = ExtractorRegistry.create(config, project, TracedCatalog(catalog, recorder), traced_modules)
-        return cls(registry, recorder)
+        return cls(ExtractorRegistry.create(config, project, traced(facts, recorder)), recorder)
 
     def extract(self, file: SourceFile) -> tuple[ExtractionResult, Trace]:
         if self.recorder is None:
@@ -229,11 +228,9 @@ def extract_file(registry: ExtractorRegistry, file: SourceFile) -> ExtractionRes
 _WORKER: ExtractionUnit | None = None
 
 
-def _init_worker(
-    config: ScanConfig, project: str, catalog: SchemaCatalog, modules: ModuleIndex | None, traced: bool
-) -> None:
+def _init_worker(config: ScanConfig, project: str, facts: RepositoryFacts, record: bool) -> None:
     global _WORKER  # noqa: PLW0603 - per-process unit initialised once by the pool
-    _WORKER = ExtractionUnit.create(config, project, catalog, modules, traced=traced)
+    _WORKER = ExtractionUnit.create(config, project, facts, record=record)
 
 
 def _worker_extract(file: SourceFile) -> tuple[ExtractionResult, Trace]:

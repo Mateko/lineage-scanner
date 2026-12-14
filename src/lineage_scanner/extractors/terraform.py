@@ -1,28 +1,52 @@
-"""Terraform / HCL: data stores declared as infrastructure."""
+"""Terraform / HCL: data stores declared as infrastructure, and the data their resources move.
+
+Files are parsed with the HCL parser and evaluated against their module (see
+:mod:`lineage_scanner.analysis.iac.terraform`): variables, locals and references to the module's other
+resources resolve, ``for_each`` / ``count`` instances are expanded, ``file()`` / ``templatefile()`` are read.
+Every managed data store becomes a reference. Resources that carry SQL or move data add lineage:
+
+* tables and views (Glue, BigQuery, Snowflake, Databricks): the view's query writes the view, external
+  locations (Glue / Databricks storage, BigQuery external data) feed the table;
+* BigQuery jobs (query / load / extract / copy) and scheduled queries (data transfer configs);
+* Athena named queries, Snowflake tasks and pipes, Redshift Data statements.
+
+Findings of one resource instance share a unit (its address), so co-occurrence inference never pairs two
+resources.
+"""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
+from lineage_scanner.analysis.iac.hcl import parse
+from lineage_scanner.analysis.iac.tables import TERRAFORM_TABLE_TYPES, TableDefinition, terraform_table
+from lineage_scanner.analysis.iac.terraform import (
+    Evaluator,
+    Node,
+    Resource,
+    TerraformIndex,
+    TerraformSymbols,
+    directory_of,
+    resources,
+)
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.cloud import cloud_dataset, engine_system
-from lineage_scanner.domain.models import AccessMode, DatasetKind, ExtractionResult
+from lineage_scanner.domain.models import AccessMode, Dataset, DatasetKind, ExtractionResult
 from lineage_scanner.extractors.base import Extractor
+from lineage_scanner.extractors.manifests.base import Findings
 
-_BLOCK: Final = re.compile(r'^\s*(?P<block>resource|data)\s+"(?P<type>[\w\-]+)"\s+"(?P<name>[\w\-]+)"\s*\{', re.M)
-_ATTRIBUTE: Final = re.compile(r'^\s*(?P<key>[\w\-]+)\s*=\s*"(?P<value>[^"\n]*)"', re.M)
-_INTERPOLATION: Final = re.compile(r"\$\{([^}]*)\}")
+_PLACEHOLDER: Final = re.compile(r"\{([^{}]+)\}")
 
 
 @dataclass(frozen=True, slots=True)
 class _Mapping:
     kind: DatasetKind
     system: str
-    template: str  # attribute names in braces; ``{_name}`` = resource label
+    template: str  # attribute names in braces, alternatives separated by `|`; ``_name`` = resource label
 
 
 K = DatasetKind
@@ -40,6 +64,7 @@ _RESOURCES: Final[dict[str, _Mapping]] = {
     "aws_glue_catalog_database": _Mapping(K.DATABASE, "glue", "{name|_name}"),
     "aws_glue_catalog_table": _Mapping(K.TABLE, "glue", "{database_name}.{name|_name}"),
     "aws_athena_database": _Mapping(K.DATABASE, "athena", "{name|_name}"),
+    "aws_s3tables_table": _Mapping(K.TABLE, "s3tables", "{namespace}.{name|_name}"),
     "aws_elasticache_cluster": _Mapping(K.DATABASE, "redis", "{cluster_id|_name}"),
     "aws_opensearch_domain": _Mapping(K.DATABASE, "opensearch", "{domain_name|_name}"),
     "aws_elasticsearch_domain": _Mapping(K.DATABASE, "elasticsearch", "{domain_name|_name}"),
@@ -66,6 +91,8 @@ _RESOURCES: Final[dict[str, _Mapping]] = {
     "snowflake_schema": _Mapping(K.DATABASE, "snowflake", "{database}.{name|_name}"),
     "snowflake_table": _Mapping(K.TABLE, "snowflake", "{database}.{schema}.{name|_name}"),
     "snowflake_view": _Mapping(K.TABLE, "snowflake", "{database}.{schema}.{name|_name}"),
+    "snowflake_materialized_view": _Mapping(K.TABLE, "snowflake", "{database}.{schema}.{name|_name}"),
+    "snowflake_dynamic_table": _Mapping(K.TABLE, "snowflake", "{database}.{schema}.{name|_name}"),
     "snowflake_stage": _Mapping(K.OBJECT_STORE, "stage", "{database}.{schema}.{name|_name}"),
     "databricks_table": _Mapping(K.TABLE, "databricks", "{catalog_name}.{schema_name}.{name|_name}"),
     "databricks_sql_table": _Mapping(K.TABLE, "databricks", "{catalog_name}.{schema_name}.{name|_name}"),
@@ -86,52 +113,172 @@ class TerraformExtractor(Extractor):
 
     def extract(self, file: SourceFile, content: str) -> ExtractionResult:
         result = self.new_result(file)
-        for block_type, resource, label, body, line in _blocks(content):
-            mapping = _RESOURCES.get(resource)
-            if mapping is None:
-                continue
-            attributes = {m.group("key"): _clean(m.group("value")) for m in _ATTRIBUTE.finditer(body)}
-            attributes["_name"] = label
-            name = _render(mapping.template, attributes)
-            system = engine_system(_render(mapping.system, attributes)) if "{" in mapping.system else mapping.system
-            if not system or "{" in system:
-                system = "database"
-            dataset = cloud_dataset(system, name, mapping.kind)
-            result.accesses.append(
-                self.access(
-                    file,
-                    dataset,
-                    AccessMode.REFERENCE,
-                    line,
-                    detector="terraform.resource",
-                    snippet=f'{block_type} "{resource}" "{label}"',
-                    attributes={"terraform_address": f"{resource}.{label}", "block": block_type},
-                )
-            )
+        findings = Findings(self, file, content, result)
+        evaluator = Evaluator(self._symbols(file, content), directory_of(file.relative_path))
+        for resource in resources(parse(content), evaluator, _TYPES):
+            with findings.unit(resource.address):
+                _Resource(resource, findings).record()
         return result.deduplicated()
 
-
-def _blocks(content: str) -> Iterator[tuple[str, str, str, str, int]]:
-    for match in _BLOCK.finditer(content):
-        depth = 1
-        index = match.end()
-        while index < len(content) and depth:
-            depth += {"{": 1, "}": -1}.get(content[index], 0)
-            index += 1
-        body = content[match.end() : index - 1]
-        line = content.count("\n", 0, match.start()) + 1
-        yield match.group("block"), match.group("type"), match.group("name"), body, line
+    def _symbols(self, file: SourceFile, content: str) -> TerraformSymbols:
+        """The repository's Terraform index, or - analysing one file - an index of the file alone."""
+        if self.context.terraform is not None:
+            return self.context.terraform
+        return TerraformIndex.build(file.root, [(file.relative_path, content)])
 
 
-def _render(template: str, attributes: dict[str, str]) -> str:
-    def substitute(match: re.Match[str]) -> str:
-        for key in match.group(1).split("|"):
-            if attributes.get(key):
-                return attributes[key]
-        return "{" + match.group(1).split("|")[0] + "}"
+class _Resource:
+    """What one resource instance declares and moves."""
 
-    return re.sub(r"\{([^{}]+)\}", substitute, template)
+    def __init__(self, resource: Resource, findings: Findings) -> None:
+        self.resource = resource
+        self.node = resource.node
+        self.findings = findings
+        self.resolver = findings.context.resolver
+        self.detector = f"terraform.{resource.type}"
+        self.attributes = {"terraform_address": resource.address, "block": resource.mode}
+
+    def record(self) -> None:
+        mapping = _RESOURCES.get(self.resource.type)
+        if mapping is not None:
+            self.findings.access(
+                self.store(mapping), AccessMode.REFERENCE, self.resource.line, detector="terraform.resource",
+                snippet=f'{self.resource.mode} "{self.resource.type}" "{self.resource.name}"',
+                attributes=self.attributes,
+            )  # fmt: skip
+        table = terraform_table(self.resource)
+        if table is not None:
+            self.table(table)
+        handler = _HANDLERS.get(self.resource.type) if self.resource.mode == "resource" else None
+        if handler is not None:
+            handler(self)
+
+    # ------------------------------------------------------------ naming
+    def store(self, mapping: _Mapping) -> Dataset:
+        system = mapping.system
+        if system.startswith("{"):  # an engine attribute (RDS)
+            engine = self.render(system)
+            system = "database" if engine.startswith("{") else engine_system(engine)
+        return cloud_dataset(system, self.render(mapping.template), mapping.kind)
+
+    def render(self, template: str, node: Node | None = None) -> str:
+        """Fill ``{attribute|alternative}`` placeholders; unresolved ones stay as ``{attribute}``."""
+        node = node or self.node
+
+        def substitute(match: re.Match[str]) -> str:
+            for key in match.group(1).split("|"):
+                value = self.resource.name if key == "_name" else node.text(key)
+                if value:
+                    return value
+            return "{" + match.group(1).split("|")[0] + "}"
+
+        return _PLACEHOLDER.sub(substitute, template)
+
+    def table_ref(self, node: Node | None) -> str:
+        """A BigQuery ``{project_id, dataset_id, table_id}`` block as ``dataset.table``."""
+        if node is None:
+            return ""
+        dataset, table = node.text("dataset_id"), node.text("table_id")
+        return f"{dataset}.{table}" if dataset and table else ""
+
+    # ----------------------------------------------------------- lineage
+    def table(self, table: TableDefinition) -> None:
+        target = cloud_dataset(table.system, table.name, K.TABLE)
+        for location in table.locations:
+            source = self.resolver.from_uri(location)
+            if source is not None:
+                self.findings.transfer(source, target, table.line, detector=self.detector, snippet=location,
+                                       attributes=self.attributes)  # fmt: skip
+        if table.query:
+            self.findings.derive(
+                table.name, table.query, table.query_line or table.line, detector=self.detector,
+                system=table.system, dialect=table.dialect, relative=bool(table.query_line),
+            )  # fmt: skip
+
+    def query(self, node: Node, attribute: str, *, system: str, dialect: str, into: str = "") -> None:
+        """SQL of an attribute; with ``into``, the query fills that relation (a job's destination table)."""
+        sql = node.text(attribute)
+        if not sql or sql.startswith("{"):
+            return
+        line, inline = node.source_line(attribute)
+        common = {"detector": self.detector, "system": system, "dialect": dialect, "relative": inline}
+        if into:
+            self.findings.derive(into, sql, line, **common)  # type: ignore[arg-type]
+        else:
+            self.findings.sql(sql, line, **common)  # type: ignore[arg-type]
+
+    def move(self, source: Dataset | None, target: Dataset | None, line: int) -> None:
+        if source is not None and target is not None:
+            self.findings.transfer(source, target, line, detector=self.detector, attributes=self.attributes)
+
+    def bigquery(self, name: str) -> Dataset | None:
+        return self.resolver.table(name, "bigquery") if name else None
 
 
-def _clean(value: str) -> str:
-    return _INTERPOLATION.sub(lambda m: "{" + m.group(1).strip() + "}", value)
+# ------------------------------------------------------------------ handlers
+
+
+def _bigquery_job(resource: _Resource) -> None:
+    node = resource.node
+    query = node.block("query")
+    if query is not None:
+        destination = resource.table_ref(query.block("destination_table"))
+        resource.query(query, "query", system="bigquery", dialect="bigquery", into=destination)
+    load = node.block("load")
+    if load is not None:
+        target = resource.bigquery(resource.table_ref(load.block("destination_table")))
+        for uri in _strings(load.value("source_uris")):
+            resource.move(resource.resolver.from_uri(uri), target, load.line)
+    extract = node.block("extract")
+    if extract is not None:
+        source = resource.bigquery(resource.table_ref(extract.block("source_table")))
+        for uri in _strings(extract.value("destination_uris")):
+            resource.move(source, resource.resolver.from_uri(uri), extract.line)
+    copy = node.block("copy")
+    if copy is not None:
+        target = resource.bigquery(resource.table_ref(copy.block("destination_table")))
+        for table in copy.blocks("source_tables"):
+            resource.move(resource.bigquery(resource.table_ref(table)), target, copy.line)
+
+
+def _scheduled_query(resource: _Resource) -> None:
+    node = resource.node
+    if node.text("data_source_id") != "scheduled_query":
+        return
+    params = node.value("params")
+    if not isinstance(params, dict):
+        return
+    sql, template = params.get("query"), params.get("destination_table_name_template")
+    if not isinstance(sql, str) or not sql.strip():
+        return
+    dataset = node.text("destination_dataset_id")
+    into = f"{dataset}.{template}" if dataset and isinstance(template, str) and template else ""
+    line, _ = node.source_line("params")
+    common = {"detector": resource.detector, "system": "bigquery", "dialect": "bigquery", "relative": False}
+    if into:
+        resource.findings.derive(into, sql, line, **common)  # type: ignore[arg-type]
+    else:
+        resource.findings.sql(sql, line, **common)  # type: ignore[arg-type]
+
+
+def _sql(attribute: str, system: str, dialect: str) -> Callable[[_Resource], None]:
+    def handle(resource: _Resource) -> None:
+        resource.query(resource.node, attribute, system=system, dialect=dialect)
+
+    return handle
+
+
+def _strings(value: object) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    return [item for item in items if isinstance(item, str) and item]
+
+
+_HANDLERS: Final[dict[str, Callable[[_Resource], None]]] = {
+    "google_bigquery_job": _bigquery_job,
+    "google_bigquery_data_transfer_config": _scheduled_query,
+    "aws_athena_named_query": _sql("query", "glue", "athena"),
+    "snowflake_task": _sql("sql_statement", "snowflake", "snowflake"),
+    "snowflake_pipe": _sql("copy_statement", "snowflake", "snowflake"),
+    "aws_redshiftdata_statement": _sql("sql", "redshift", "redshift"),
+}
+_TYPES: Final = frozenset(_RESOURCES) | frozenset(_HANDLERS) | TERRAFORM_TABLE_TYPES
