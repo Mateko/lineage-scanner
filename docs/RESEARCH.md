@@ -88,8 +88,8 @@ and transferable between worker processes.
 * ~~CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies~~ (0.2, see section 8), plus Kafka Connect.
   ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
   BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
-  evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). Remaining: Dagster /
-  Prefect, DAG factories, Terraform module instantiation.
+  evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). ~~DAG factories~~ (0.2, see
+  section 11). Remaining: Dagster / Prefect, Terraform module instantiation.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -354,4 +354,23 @@ flows from the source table (SQL namespace, as for CDC connectors - ADR-18) to t
 transformation rules; wildcard selections become one medium-confidence flow between the endpoints' containers.
 *Consequences:* CDC into a lake joins the SQL lineage of the tables replicated; a same-name relational migration
 is a copy onto itself under this identity model and produces no flow (the endpoints remain as references).
+
+## 11. Airflow DAG factories (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Airflow [DAGs](https://airflow.apache.org/docs/apache-airflow/2.10.2/core-concepts/dags.html) (dynamic DAGs) | A DAG file may create any number of DAGs, in loops or factory functions; Airflow registers every DAG object reachable from the module's globals (`globals()[dag_id] = dag`). |
+| [dag-factory](https://github.com/astronomer/dag-factory): [configuring workflows](https://astronomer.github.io/dag-factory/dev/configuration/configuring_workflows), Astronomer's [guide](https://www.astronomer.io/docs/learn/dag-factory) | Each top-level YAML key is a DAG id (`default` holds shared settings); tasks are a list with `task_id` (1.x, recommended) or a mapping keyed by task id (0.x); `operator` is an import path and every other key an operator argument; `dependencies` and `task_group_name` define the graph. |
+
+### ADR-28: Unroll DAG factories with a small evaluator, analyse YAML tasks as calls
+*Decision:* the Airflow parser evaluates names bound by `for` loops and factory parameters (plus module
+constants) with a small, total evaluator - literals, f-strings, `+`, `%`, `.format`, subscripts, `.items()` - and
+collects DAG definitions recursively (depth 3, 64 iterations); unrolled DAGs share source spans, so a finding in a
+shared callable belongs to every task that runs it. dag-factory tasks become a synthetic `CallSite` of their
+operator class with the YAML keys as keyword arguments, analysed by the same rule engine as Python code.
+*Consequences:* config-driven DAG generation with literal inputs gets the same task jobs Airflow creates; a new
+operator rule serves Python and YAML DAGs alike. Values not known statically (files read at import time) leave the
+DAG out rather than inventing ids.
 

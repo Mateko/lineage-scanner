@@ -58,6 +58,11 @@
   (selection, exclusion, transformation rules) give table-level flows to relational, S3, Kinesis, Kafka,
   DynamoDB, Redshift, OpenSearch and DocumentDB targets.
 - `RepositoryFacts.files`: documents may read other repository files (traced by the incremental cache).
+- Airflow DAG factories: `for` loops over literals / module constants and calls of DAG-building functions
+  (`globals()[name] = make_dag(name, table)`) are unrolled into one DAG per iteration / call, with DAG ids, task
+  ids, group ids and assets evaluated from the bindings (f-strings, `+`, `%`, `.format`, subscripts, `.items()`).
+- dag-factory YAML (list and mapping task formats, task groups, dependencies): tasks are jobs; operator arguments
+  go through the code rules and `bash_command` through the shell analysis.
 - SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
   `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
 

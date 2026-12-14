@@ -223,3 +223,90 @@ def test_dag_without_own_io_still_parents_its_tasks(tmp_path: Path) -> None:
     assert set(events) == {"daily", "daily.refresh"}  # the file job has nothing left of its own
     assert (events["daily"]["inputs"], events["daily"]["outputs"]) == ([], [])
     assert events["daily.refresh"]["run"]["facets"]["parent"]["run"]["runId"] == events["daily"]["run"]["runId"]
+
+
+FACTORIES = """
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+
+TABLES = {"prices": "vendor.prices", "trades": "oms.trades"}
+REGIONS = ["eu", "us"]
+
+
+def load(table):
+    import pandas as pd
+    pd.read_sql(f"select * from {table}", "postgresql://db/oms").to_parquet("s3://lake/out.parquet")
+
+
+for name, source in TABLES.items():
+    with DAG(f"ingest_{name}") as dag:
+        extract = PythonOperator(task_id=f"extract_{name}", python_callable=load, op_kwargs={"table": source})
+        check = PythonOperator(task_id="check_" + name.upper(), python_callable=load)
+        extract >> check
+    globals()[dag.dag_id] = dag
+
+
+def make_report(region, kind="daily"):
+    dag = DAG(dag_id="report_{}_{}".format(region, kind))
+    PythonOperator(task_id="render_%s" % region, python_callable=load, dag=dag)
+    return dag
+
+
+for region in REGIONS:
+    globals()[f"report_{region}"] = make_report(region)
+weekly = make_report("apac", kind="weekly")
+unknown = make_report(open("regions.txt").read())
+"""
+
+
+def test_dag_factories_and_loops_are_unrolled(analyze_code: AnalyzeCode) -> None:
+    dags = {dag.dag_id: dag for dag in parse_dags(ast.parse(FACTORIES))}
+    assert set(dags) == {"ingest_prices", "ingest_trades", "report_eu_daily", "report_us_daily", "report_apac_weekly"}
+    assert _upstream(dags["ingest_trades"]) == {"extract_trades": (), "check_TRADES": ("extract_trades",)}
+    assert _upstream(dags["report_apac_weekly"]) == {"render_apac": ()}
+    result = analyze_code(FACTORIES, path="dags/factory.py")
+    owners = {a.job.name for a in result.accesses if a.dataset.id == "s3://lake/out.parquet"}
+    assert {"ingest_prices.extract_prices", "ingest_trades.check_TRADES", "report_us_daily.render_us"} <= owners
+
+
+def test_dag_factory_yaml(tmp_path: Path) -> None:
+    (tmp_path / "dags").mkdir()
+    (tmp_path / "dags" / "etl.yml").write_text(
+        dedent("""
+        default:
+          default_args: {owner: data}
+        eod:
+          task_groups: [{group_name: load}]
+          tasks:
+            - task_id: stage
+              operator: airflow.providers.amazon.aws.transfers.s3_to_redshift.S3ToRedshiftOperator
+              s3_bucket: drop
+              s3_key: eod/prices.csv
+              schema: staging
+              table: prices
+            - task_id: publish
+              operator: airflow.providers.common.sql.operators.sql.SQLExecuteQueryOperator
+              sql: "INSERT INTO mart.prices SELECT * FROM staging.prices"
+              task_group_name: load
+              dependencies: [stage]
+            - task_id: archive
+              operator: airflow.operators.bash.BashOperator
+              bash_command: "aws s3 cp s3://drop/eod/prices.csv s3://archive/prices.csv"
+              dependencies: [load]
+        legacy:
+          tasks:
+            first: {operator: airflow.operators.bash.BashOperator, bash_command: "echo 1"}
+            second: {operator: airflow.operators.bash.BashOperator, bash_command: "echo 2", dependencies: [first]}
+    """)
+    )
+    graph = Scanner(ScanConfig(load_plugins=False, workers=1)).scan(tmp_path).graph
+    jobs = {job.name: job for job in graph.jobs.values()}
+    assert jobs["eod.load.publish"].upstream == ("eod.stage",)
+    assert jobs["eod.archive"].upstream == ("eod.load.publish",)
+    assert jobs["legacy.second"].upstream == ("legacy.first",)
+    owners = {(f.source.id, f.target.id): f.job.name for f in graph.flows}
+    assert owners == {
+        ("s3://drop/eod/prices.csv", "redshift://staging.prices"): "eod.stage",
+        ("warehouse://staging.prices", "warehouse://mart.prices"): "eod.load.publish",
+        ("s3://drop/eod/prices.csv", "s3://archive/prices.csv"): "eod.archive",
+    }

@@ -173,7 +173,9 @@ flowchart LR
   KC -- yes --> H3[Kafka Connect<br/>topics, routing, sinks]
   KC -- no --> SF{StartAt + States?}
   SF -- yes --> H4[Step Functions<br/>task jobs, integrations]
-  SF -- no --> CO{compose / dbt?}
+  SF -- no --> DF{dag-factory YAML?}
+  DF -- yes --> H5[Airflow tasks<br/>operator calls via the rule engine]
+  DF -- no --> CO{compose / dbt?}
   H1 & H2 & H3 & CO --> P[remaining Parts] --> GEN[generic key/value analysis]
 ```
 
