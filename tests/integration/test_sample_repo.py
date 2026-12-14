@@ -89,6 +89,8 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("s3://quant-lake/ticks", "glue://market.ticks"),
         ("glue://market.ticks", "glue://market.vwap"),
         ("bigquery://research_prod.signals", "bigquery://research_prod.top_signals"),  # terraform view
+        ("glue://market.vwap", "glue://market.vwap_daily"),  # step functions athena task
+        ("warehouse://oms.fills", "s3://quant-lake/dms/oms/fills"),  # dms replication task
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -109,6 +111,16 @@ def test_airflow_tasks_are_jobs(result: ScanResult) -> None:
     owners = {f.job.name for f in result.graph.flows_between("warehouse://mart.daily_pnl",
                                                              "s3://quant-lake/reports/daily_pnl/latest.parquet")}  # fmt: skip
     assert owners == {"eod.export_report"}
+
+
+def test_step_function_states_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["vwap-refresh.PublishVwap"].parent == "vwap-refresh"
+    assert jobs["vwap-refresh.PublishVwap"].upstream == ("vwap-refresh.RecomputeVwap",)
+    (flow,) = result.graph.flows_between("glue://market.vwap", "glue://market.vwap_daily")
+    assert flow.job.name == "vwap-refresh.RecomputeVwap"
+    downstream = {d.id for d in result.graph.downstream("warehouse://oms.exec_reports")}
+    assert "s3://quant-lake/dms/oms/fills" in downstream  # code -> oms.fills -> DMS -> the lake
 
 
 def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:

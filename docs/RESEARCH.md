@@ -88,8 +88,8 @@ and transferable between worker processes.
 * ~~CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies~~ (0.2, see section 8), plus Kafka Connect.
   ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
   BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
-  evaluator). Remaining: Step Functions state machines, AWS DMS tasks, Dagster / Prefect, DAG factories,
-  Terraform module instantiation.
+  evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). Remaining: Dagster /
+  Prefect, DAG factories, Terraform module instantiation.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -324,4 +324,34 @@ project, `project:` in legacy SQL - is dropped, as ADR-18 already did for Terraf
 and `cloud_dataset` both use it. *Consequences:* Python that queries `` `my-project.mart.trades` `` through a
 BigQuery client, the Terraform view that reads it and the Config Connector table that declares it are one
 node; two projects with equally named datasets would merge (accepted: rare inside one repository).
+
+## 10. Step Functions and DMS (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Optimized integrations](https://docs.aws.amazon.com/step-functions/latest/dg/integrate-optimized.html): [Athena](https://docs.aws.amazon.com/step-functions/latest/dg/connect-athena.html), [Glue](https://docs.aws.amazon.com/step-functions/latest/dg/connect-glue.html), [DynamoDB](https://docs.aws.amazon.com/step-functions/latest/dg/connect-ddb.html); [AWS SDK integrations](https://docs.aws.amazon.com/step-functions/latest/dg/supported-services-awssdk.html) | A task's `Resource` is `arn:aws:states:::<service>:<action>[.sync \| .waitForTaskToken]` or `arn:aws:states:::aws-sdk:<service>:<action>`; arguments keep the API's PascalCase names (`QueryString`, `TableName`, `Bucket`, `Key`). |
+| [ItemReader](https://docs.aws.amazon.com/step-functions/latest/dg/input-output-itemreader.html), [ResultWriter](https://docs.aws.amazon.com/step-functions/latest/dg/input-output-resultwriter.html), [Distributed Map over S3 prefixes](https://aws.amazon.com/blogs/compute/processing-amazon-s3-objects-at-scale-with-aws-step-functions-distributed-map-s3-prefix) | A Distributed Map reads items through `s3:getObject` / `s3:listObjectsV2` (`Bucket`, `Key` / `Prefix`) and exports results with `s3:putObject` (`Bucket`, `Prefix`). |
+| [JSONata in Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/transforming-data.html) | `QueryLanguage: JSONata` replaces `Parameters` with `Arguments`; expressions are whole strings `{% ... %}`; JSONPath marks run-time values with a `.$` key suffix. |
+| CloudFormation [`AWS::StepFunctions::StateMachine`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-stepfunctions-statemachine.html), SAM [`AWS::Serverless::StateMachine`](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-statemachine.html) | `Definition` (object), `DefinitionString` or `DefinitionS3Location` / SAM `DefinitionUri` (a local file at package time); `DefinitionSubstitutions` fills `${Name}` placeholders. |
+| DMS [table mappings](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Tasks.CustomizingTasks.TableMapping.SelectionTransformation.html), [transformation rules](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Tasks.CustomizingTasks.TableMapping.SelectionTransformation.Transformations.html) | `selection` rules include / exclude `object-locator`s (`%` wildcards); `transformation` rules rename schemas and tables; for one object the lowest `rule-id` applies. |
+| DMS [S3 target](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Target.S3.html), [S3Settings](https://docs.aws.amazon.com/dms/latest/APIReference/API_S3Settings.html) | Full-load and CDC files of a table land in `<bucket>/<BucketFolder>/<schema>/<table>/`. |
+
+### ADR-26: State machines are DAGs of task jobs
+*Decision:* model a state machine like an Airflow DAG (ADR-20): a parent job per machine, a job per `Task` state
+(and per Distributed `Map` doing S3 I/O itself) named `<state machine>.<state>`, upstream = the nearest task
+states before it, found by walking transitions backwards through non-task states and into / out of `Parallel`
+branches and `Map` iterators. Findings are attributed through `Findings.job`; integrations are a table keyed by
+`(service, action)`. A definition with `${...}` placeholders is consumed silently and analysed where it is
+deployed, with its substitutions. *Consequences:* the OpenLineage export carries `parent` and `jobDependencies`
+for Step Functions too; a SAM application's ASL file is reported once, with real resource names; Lambda tasks
+contribute ordering but no datasets.
+
+### ADR-27: DMS replications as table-level flows, named like the target writes them
+*Decision:* one endpoint model for CloudFormation and Terraform (keys normalised); literal selections become
+flows from the source table (SQL namespace, as for CDC connectors - ADR-18) to the target's location after
+transformation rules; wildcard selections become one medium-confidence flow between the endpoints' containers.
+*Consequences:* CDC into a lake joins the SQL lineage of the tables replicated; a same-name relational migration
+is a copy onto itself under this identity model and produces no flow (the endpoints remain as references).
 

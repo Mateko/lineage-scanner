@@ -6,11 +6,13 @@ from lineage_scanner.extractors.manifests.compose import ComposeInterpreter
 from lineage_scanner.extractors.manifests.dbt import DbtPropertiesInterpreter
 from lineage_scanner.extractors.manifests.kafka_connect import KafkaConnectInterpreter
 from lineage_scanner.extractors.manifests.kubernetes import KubernetesInterpreter
+from lineage_scanner.extractors.manifests.stepfunctions import StateMachineInterpreter
 
 DEFAULT_INTERPRETERS: tuple[Interpreter, ...] = (
     CloudFormationInterpreter(),
     KubernetesInterpreter(),
     KafkaConnectInterpreter(),
+    StateMachineInterpreter(),
     ComposeInterpreter(),
     DbtPropertiesInterpreter(),
 )

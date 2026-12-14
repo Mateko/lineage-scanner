@@ -152,10 +152,10 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
 | Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
-| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants |
+| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants. AWS DMS endpoints and replication tasks / configs (CloudFormation and Terraform): selection and transformation rules, S3 / Kinesis / Kafka / DynamoDB / Redshift / OpenSearch / DocumentDB targets |
 | Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery tables (schema, views, external data) and jobs (SQL, load, extract, copy), Glue `CatalogTable`s, Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
 | Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
-| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators |
+| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators. AWS Step Functions (`*.asl.json` / `.asl.yaml`, CloudFormation, SAM `DefinitionUri` + `DefinitionSubstitutions`, Terraform): task states become jobs `<state machine>.<state>` with upstream states; Athena / Redshift Data SQL, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map `ItemReader` / `ResultWriter` |
 | Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
 
 Anything else is still caught by low-priority heuristics: any call receiving SQL text, an absolute URL or a
@@ -289,6 +289,21 @@ config: {topic.prefix: cdc, table.include.list: oms.fills}
 Every CloudFormation resource, connector and Kubernetes object is a *unit*: flows are only inferred between
 reads and writes of the same unit, so a template defining forty resources does not pair every input with every
 output.
+
+Step Functions state machines are orchestration too: each `Task` state (and a Distributed `Map` that reads or
+writes S3) is a job `<state machine>.<state>` whose upstream jobs are the nearest task states before it, through
+`Choice`, `Parallel` and `Map`. The data a state touches follows from its service integration - an Athena or
+Redshift Data query, an S3 copy, a DynamoDB write, an SQS message - and from its `Parameters` / `Arguments`;
+values computed at run time (`"Key.$"`, JSONata `{% %}`) are not datasets. A SAM template's `DefinitionUri`
+file is read with the template's `DefinitionSubstitutions` applied. DMS replication tasks move the tables their
+selection rules list to where the target endpoint writes them (`s3://lake/<folder>/<schema>/<table>`, a Kinesis
+stream, a Kafka topic), after the transformation rules rename them:
+
+```yaml
+OmsToLake:                    # warehouse://oms.fills -> s3://quant-lake/dms/oms/fills
+  Type: AWS::DMS::ReplicationTask
+  Properties: {SourceEndpointArn: !Ref OmsSource, TargetEndpointArn: !Ref LakeTarget, TableMappings: ...}
+```
 
 In Airflow DAG files, each finding is attributed to the task whose code produced it - the operator call, its
 `python_callable` or the `@task` body - and becomes part of the job `<dag_id>.<task_id>` (task groups prefix
@@ -472,6 +487,11 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   include lists and routing written as regular expressions cannot be expanded to concrete tables or topics.
 - Airflow: DAGs built by factories or loops and task ids computed at runtime are not recognised; dynamic
   task mapping is one task.
+- Step Functions: a definition with `${Name}` placeholders is analysed where it is deployed (SAM / CloudFormation
+  `DefinitionUri`, Terraform `templatefile`) - one deployed only by the CDK or the CLI has no lineage; a final
+  definition that a template also deploys is reported under both names. Lambda invocations are compute, not
+  data: what a function does is the lineage of its code. DMS: wildcard selections are one database-level flow;
+  a relational replication that keeps every name maps tables onto themselves (no flow).
 
 ## Development
 

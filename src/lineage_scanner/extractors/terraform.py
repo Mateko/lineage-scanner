@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
-from lineage_scanner.analysis.iac.hcl import parse
+from lineage_scanner.analysis.iac.hcl import Call, parse
 from lineage_scanner.analysis.iac.tables import TERRAFORM_TABLE_TYPES, TableDefinition, terraform_table
 from lineage_scanner.analysis.iac.terraform import (
     Evaluator,
@@ -37,6 +37,7 @@ from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.cloud import cloud_dataset, engine_system
 from lineage_scanner.domain.models import AccessMode, Dataset, DatasetKind, ExtractionResult
 from lineage_scanner.extractors.base import Extractor
+from lineage_scanner.extractors.manifests import dms, stepfunctions
 from lineage_scanner.extractors.manifests.base import Findings
 
 _PLACEHOLDER: Final = re.compile(r"\{([^{}]+)\}")
@@ -261,6 +262,46 @@ def _scheduled_query(resource: _Resource) -> None:
         resource.findings.sql(sql, line, **common)  # type: ignore[arg-type]
 
 
+def _state_machine(resource: _Resource) -> None:
+    definition = stepfunctions.load_definition(resource.node.text("definition"))
+    if definition is not None:
+        name = resource.node.text("name") or resource.resource.name
+        attribute = resource.node.attribute("definition")
+        written_here = (
+            attribute is not None and isinstance(attribute.expr, Call) and attribute.expr.name == "jsonencode"
+        )
+        inline = written_here or resource.node.source_line("definition")[1]  # not file() / templatefile()
+        stepfunctions.analyze(definition, name, resource.findings, resource.resource.line, inline=inline)
+
+
+def _endpoint(engine: str = "") -> Callable[[_Resource], None]:
+    def handle(resource: _Resource) -> None:
+        node = resource.node
+        endpoint = dms.Endpoint.of(node.value_tree(), resource.resource.name, engine)
+        container = endpoint.container(resource.resolver)
+        if container is not None:
+            resource.findings.access(container, AccessMode.REFERENCE, resource.resource.line,
+                                     detector=resource.detector, attributes={**resource.attributes,
+                                     "endpoint_type": node.text("endpoint_type") or None})  # fmt: skip
+
+    return handle
+
+
+def _replication(resource: _Resource) -> None:
+    node = resource.node
+    endpoints = []
+    for key in ("source_endpoint_arn", "target_endpoint_arn"):
+        found = node.referenced(key)
+        if found is None or not found[0].startswith("aws_dms_"):
+            return
+        kind, arguments = found
+        endpoints.append(dms.Endpoint.of(arguments, kind, "s3" if kind == "aws_dms_s3_endpoint" else ""))
+    migration = node.text("migration_type") or node.text("replication_type")
+    source, target = endpoints
+    dms.replicate(source, target, node.value("table_mappings"), resource.findings, resource.resource.line,
+                  attributes={**resource.attributes, "migration_type": migration or None})  # fmt: skip
+
+
 def _sql(attribute: str, system: str, dialect: str) -> Callable[[_Resource], None]:
     def handle(resource: _Resource) -> None:
         resource.query(resource.node, attribute, system=system, dialect=dialect)
@@ -280,5 +321,10 @@ _HANDLERS: Final[dict[str, Callable[[_Resource], None]]] = {
     "snowflake_task": _sql("sql_statement", "snowflake", "snowflake"),
     "snowflake_pipe": _sql("copy_statement", "snowflake", "snowflake"),
     "aws_redshiftdata_statement": _sql("sql", "redshift", "redshift"),
+    "aws_sfn_state_machine": _state_machine,
+    "aws_dms_endpoint": _endpoint(),
+    "aws_dms_s3_endpoint": _endpoint("s3"),
+    "aws_dms_replication_task": _replication,
+    "aws_dms_replication_config": _replication,
 }
 _TYPES: Final = frozenset(_RESOURCES) | frozenset(_HANDLERS) | TERRAFORM_TABLE_TYPES

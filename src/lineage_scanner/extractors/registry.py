@@ -92,7 +92,7 @@ def build_context(config: ScanConfig, project: str, facts: RepositoryFacts | Non
         options=CodeAnalysisOptions(include_dynamic=config.include_dynamic, include_literals=config.include_literals),
         modules=modules if config.cross_module else None,
     )
-    return ExtractionContext(config, project, resolver, sql, engine, classifier, code, facts.terraform)
+    return ExtractionContext(config, project, resolver, sql, engine, classifier, code, facts.terraform, facts.files)
 
 
 def collect_rules(config: ScanConfig) -> tuple[list[CallRule], list[AssignmentRule]]:

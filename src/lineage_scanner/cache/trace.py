@@ -20,7 +20,7 @@ from lineage_scanner.analysis.code.modules import ModuleResolver
 from lineage_scanner.analysis.iac.terraform import TerraformSymbols, Value
 from lineage_scanner.analysis.iac.terraform import digest as value_digest
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaLookup
-from lineage_scanner.facts import RepositoryFacts
+from lineage_scanner.facts import RepositoryFacts, RepositoryFiles
 
 SCHEMA: Final = "schema"
 MODULE: Final = "module"
@@ -80,6 +80,26 @@ class TracedModules:
         return target
 
 
+class TracedFiles:
+    """Repository files that record every file and directory listing they answer."""
+
+    __slots__ = ("_files", "_recorder")
+
+    def __init__(self, files: RepositoryFiles, recorder: Recorder) -> None:
+        self._files = files
+        self._recorder = recorder
+
+    def read(self, path: str) -> str | None:
+        content = self._files.read(path)
+        self._recorder.record(FILE, path, _text_digest(content))
+        return content
+
+    def files(self, directory: str) -> tuple[str, ...]:
+        names = self._files.files(directory)
+        self._recorder.record(LISTING, directory, _text_digest("\n".join(names)))
+        return names
+
+
 class TracedTerraform:
     """:class:`TerraformSymbols` that record every symbol, file and directory listing they answer."""
 
@@ -111,6 +131,7 @@ def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
         catalog=TracedCatalog(facts.catalog, recorder) if facts.catalog is not None else None,
         modules=TracedModules(facts.modules, recorder) if facts.modules is not None else None,
         terraform=TracedTerraform(facts.terraform, recorder) if facts.terraform is not None else None,
+        files=TracedFiles(facts.files, recorder) if facts.files is not None else None,
     )
 
 
@@ -134,16 +155,14 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
     if fact == MODULE and facts.modules is not None:
         callee, _, importer = query.partition("\x00")
         return facts.modules.resolve_callee(callee, importer or None) or ""
-    terraform = facts.terraform
-    if terraform is None:
-        return None
-    if fact == TERRAFORM:
+    if fact == TERRAFORM and facts.terraform is not None:
         directory, _, address = query.partition("\x00")
-        return value_digest(terraform.symbol(directory, address))
-    if fact == FILE:
-        return _text_digest(terraform.read(query))
-    if fact == LISTING:
-        return _text_digest("\n".join(terraform.files(query)))
+        return value_digest(facts.terraform.symbol(directory, address))
+    files = facts.files or facts.terraform
+    if fact == FILE and files is not None:
+        return _text_digest(files.read(query))
+    if fact == LISTING and files is not None:
+        return _text_digest("\n".join(files.files(query)))
     return None
 
 

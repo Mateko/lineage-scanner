@@ -861,6 +861,20 @@ class Node:
         attribute = self.body.attributes.get(name)
         return self.evaluator.evaluate(attribute.expr) if attribute is not None else None
 
+    def referenced(self, name: str) -> tuple[str, dict[str, Value]] | None:
+        """The resource an attribute points at (``aws_dms_endpoint.src.endpoint_arn``): its type and arguments.
+
+        Provider-computed attributes (ARNs, ids) are unknown, but the resource they belong to is not.
+        """
+        attribute = self.body.attributes.get(name)
+        if attribute is None or not isinstance(attribute.expr, GetAttr):
+            return None
+        target = self.evaluator.evaluate(attribute.expr.target)
+        if not isinstance(target, dict):
+            return None
+        parts = _label(attribute.expr.target).split(".")
+        return (parts[1] if parts[0] == "data" and len(parts) > 1 else parts[0]), target
+
     def text(self, name: str) -> str:
         """An attribute as text (``""`` when absent)."""
         attribute = self.body.attributes.get(name)

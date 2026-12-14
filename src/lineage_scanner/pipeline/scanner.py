@@ -13,7 +13,7 @@ from typing import Final
 
 from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
 from lineage_scanner.analysis.code.modules import ModuleIndex
-from lineage_scanner.analysis.iac.terraform import TerraformIndex, is_terraform_file
+from lineage_scanner.analysis.iac.terraform import FileReader, TerraformIndex, is_terraform_file
 from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.cache import CacheStats, Recorder, ScanCache, Trace, traced
 from lineage_scanner.config import ScanConfig
@@ -80,7 +80,7 @@ class Scanner:
             cache.index(files)
         terraform = self.index_terraform(root, files)
         schemas = self.collect_schemas(files, cache)
-        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform)
+        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)))
         results = self._results(files, project, facts, cache, progress)
         linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)

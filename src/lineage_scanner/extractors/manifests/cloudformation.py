@@ -10,8 +10,10 @@ references that carry the permission (a grant is not proof of use, so it never p
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from pathlib import PurePosixPath
 from typing import Any, Final
 
 from lineage_scanner.analysis.iac.cloudformation import (
@@ -27,6 +29,7 @@ from lineage_scanner.analysis.iac.tables import cloudformation_table
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.domain.cloud import cloud_dataset, engine_system
 from lineage_scanner.domain.models import AccessMode, Confidence, Dataset, DatasetKind
+from lineage_scanner.extractors.manifests import dms, stepfunctions
 from lineage_scanner.extractors.manifests.base import (
     Findings,
     Interpreter,
@@ -413,6 +416,51 @@ def _named_query(template: _Template, lid: str, properties: Mapping[str, Any]) -
         template.findings.sql(sql, line, detector="cloudformation.athena", system="glue")
 
 
+def _state_machine(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:
+    """``Definition`` (object), ``DefinitionString`` or - SAM - a ``DefinitionUri`` file of the repository."""
+    name = template.value(properties.get("StateMachineName") or properties.get("Name")) or lid
+    found = properties.get("DefinitionSubstitutions")
+    substitutions = {str(k): template.value(v) for k, v in found.items()} if isinstance(found, Mapping) else {}
+    definition = properties.get("Definition")
+    document: Mapping[str, Any] | None = None
+    inline = True
+    if isinstance(definition, Mapping):
+        rendered = stepfunctions.substitute(template.rendered(definition), substitutions)
+        document = rendered if stepfunctions.is_state_machine(rendered) else None
+    elif properties.get("DefinitionString") is not None:
+        document = stepfunctions.load_definition(template.value(properties.get("DefinitionString")), substitutions)
+    elif isinstance(properties.get("DefinitionUri"), str):
+        folder = PurePosixPath(template.findings.file.relative_path).parent
+        content = template.findings.read(posixpath.normpath((folder / properties["DefinitionUri"]).as_posix()))
+        document = stepfunctions.load_definition(content, substitutions) if content else None
+        inline = False
+    if document is not None:
+        stepfunctions.analyze(document, name, template.findings, template.findings.key_line(lid), inline=inline)
+
+
+def _dms_endpoint(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:
+    endpoint = dms.Endpoint.of(template.rendered(properties), lid)
+    container = endpoint.container(template.resolver)
+    if container is not None:
+        template.declare(lid, container, AccessMode.REFERENCE, "cloudformation.dms_endpoint",
+                         endpoint_type=dms.normalized(properties).get("endpointtype"))  # fmt: skip
+
+
+def _replication(template: _Template, lid: str, properties: Mapping[str, Any]) -> None:
+    endpoints = []
+    for key in ("SourceEndpointArn", "TargetEndpointArn"):
+        endpoint_id = template.referenced(properties.get(key))
+        if endpoint_id is None or template.kind(endpoint_id) != "AWS::DMS::Endpoint":
+            return
+        endpoints.append(dms.Endpoint.of(template.rendered(template.properties(endpoint_id)), endpoint_id))
+    mapping = properties.get("TableMappings")
+    rules = template.rendered(mapping) if isinstance(mapping, Mapping) else template.value(mapping)
+    migration = template.value(properties.get("MigrationType") or properties.get("ReplicationType"))
+    source, target = endpoints
+    dms.replicate(source, target, rules, template.findings, template.findings.key_line(lid),
+                  attributes=template.attributes(lid, migration_type=migration or None))  # fmt: skip
+
+
 _HANDLERS: Final[dict[str, _Handler]] = {
     "AWS::KinesisFirehose::DeliveryStream": _firehose,
     "AWS::Lambda::EventSourceMapping": _event_source_mapping,
@@ -429,4 +477,9 @@ _HANDLERS: Final[dict[str, _Handler]] = {
     "AWS::Glue::Crawler": _crawler,
     "AWS::Glue::Table": _glue_table,
     "AWS::Athena::NamedQuery": _named_query,
+    "AWS::StepFunctions::StateMachine": _state_machine,
+    "AWS::Serverless::StateMachine": _state_machine,
+    "AWS::DMS::Endpoint": _dms_endpoint,
+    "AWS::DMS::ReplicationTask": _replication,
+    "AWS::DMS::ReplicationConfig": _replication,
 }

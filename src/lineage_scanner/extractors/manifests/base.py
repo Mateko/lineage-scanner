@@ -26,6 +26,7 @@ from lineage_scanner.domain.models import (
     Dataset,
     ExtractionResult,
     Flow,
+    Job,
     SourceLocation,
     freeze_attributes,
 )
@@ -48,6 +49,7 @@ class Findings:
         self.content = content
         self.result = result
         self._unit: str | None = None
+        self._job: Job | None = None
 
     @property
     def context(self) -> ExtractionContext:
@@ -62,6 +64,25 @@ class Findings:
         finally:
             self._unit = outer
 
+    @contextmanager
+    def job(self, job: Job) -> Iterator[Job]:
+        """Findings recorded inside belong to ``job`` (an orchestrated task) instead of the file's job."""
+        if all(existing.id != job.id for existing in self.result.jobs):
+            self.result.jobs.append(job)
+        outer, self._job = self._job, job
+        try:
+            yield job
+        finally:
+            self._job = outer
+
+    def file_job(self) -> Job:
+        return self._extractor.job(self.file)
+
+    def read(self, path: str) -> str | None:
+        """A repository file named by the document (``None`` when unavailable)."""
+        files = self.context.files
+        return files.read(path) if files is not None else None
+
     def line(self, *needles: object) -> int:
         """Line of the first needle present in the file (1 when none is)."""
         for needle in needles:
@@ -71,8 +92,8 @@ class Findings:
         return 1
 
     def key_line(self, key: str) -> int:
-        """Line where ``key`` is defined as a mapping key (YAML or JSON)."""
-        match = re.search(rf"""(?m)^[ \t-]*["']?{re.escape(key)}["']?[ \t]*:""", self.content)
+        """Line where ``key`` is defined as a mapping key (YAML / JSON ``key:``, HCL ``key =``)."""
+        match = re.search(rf"""(?m)^[ \t-]*["']?{re.escape(key)}["']?[ \t]*(?::|=(?!=))""", self.content)
         return self.content.count("\n", 0, match.start()) + 1 if match else self.line(key)
 
     def access(
@@ -86,18 +107,11 @@ class Findings:
         snippet: str = "",
         attributes: Mapping[str, str | None] | None = None,
     ) -> None:
-        self.result.accesses.append(
-            self._extractor.access(
-                self.file,
-                dataset,
-                mode,
-                line,
-                detector=detector,
-                confidence=confidence,
-                snippet=snippet,
-                attributes={**(attributes or {}), UNIT_ATTRIBUTE: self._unit},
-            )
-        )
+        access = self._extractor.access(
+            self.file, dataset, mode, line, detector=detector, confidence=confidence, snippet=snippet,
+            attributes={**(attributes or {}), UNIT_ATTRIBUTE: self._unit},
+        )  # fmt: skip
+        self.result.accesses.append(access if self._job is None else replace(access, job=self._job))
 
     def transfer(
         self,
@@ -122,7 +136,7 @@ class Findings:
         """Only the flow - for sources and targets that are already recorded as accesses."""
         if source != target:
             location = SourceLocation(self.file.relative_path, line)
-            job = self._extractor.job(self.file)
+            job = self._job or self._extractor.job(self.file)
             self.result.flows.append(Flow(source, target, job, location, detector, confidence))
 
     def sql(
@@ -147,7 +161,7 @@ class Findings:
         self, line: int, detector: str, system: str | None, dialect: str | None, relative: bool
     ) -> SqlContext:
         return SqlContext(
-            self._extractor.job(self.file), self.file.relative_path, line, detector, Confidence.HIGH,
+            self._job or self._extractor.job(self.file), self.file.relative_path, line, detector, Confidence.HIGH,
             system=system, relative_lines=relative, dialect=dialect,
         )  # fmt: skip
 

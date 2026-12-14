@@ -171,7 +171,9 @@ flowchart LR
   K8 -- yes --> H2[_Resource<br/>ACK / Crossplane / KCC / Strimzi / CNPG]
   K8 -- no --> KC{connector.class?}
   KC -- yes --> H3[Kafka Connect<br/>topics, routing, sinks]
-  KC -- no --> CO{compose / dbt?}
+  KC -- no --> SF{StartAt + States?}
+  SF -- yes --> H4[Step Functions<br/>task jobs, integrations]
+  SF -- no --> CO{compose / dbt?}
   H1 & H2 & H3 & CO --> P[remaining Parts] --> GEN[generic key/value analysis]
 ```
 
@@ -182,6 +184,16 @@ Unknown CloudFormation resource types therefore keep the old behaviour (URIs, `t
 scoped to their logical id. CloudFormation values are rendered before analysis: `Ref` to parameters (defaults),
 pseudo parameters and resources (physical name, else the logical id), `Fn::GetAtt`, `Fn::Sub`, `Fn::Join`,
 `Fn::Select`, `Fn::FindInMap`, `Fn::ImportValue` and the first branch of `Fn::If`.
+
+Interpreters may also attribute findings to orchestrated jobs (`Findings.job`): a Step Functions definition -
+standalone, inside a CloudFormation / SAM template, or in Terraform - becomes a parent job and one job per task
+state, with upstream states computed over the state graph (`Choice`, `Parallel` branches, `Map` iterators and
+`Catch` transitions are traversed; only task states are jobs). Service integrations are a dispatch table keyed by
+`(service, action)`, the same for optimized (`arn:aws:states:::sns:publish`) and AWS SDK
+(`arn:aws:states:::aws-sdk:sns:publish`) resources. DMS endpoints are normalised from either syntax (keys compared
+case- and underscore-insensitively), so one `replicate()` serves CloudFormation and Terraform. Documents that point
+at other files (SAM `DefinitionUri`) read them through `RepositoryFacts.files`, which the cache traces like any
+other fact.
 
 Kafka Connect connectors are analysed the same way whether they come from a REST JSON payload, a
 `.properties` file or a Strimzi `KafkaConnector` (the Kubernetes interpreter delegates to

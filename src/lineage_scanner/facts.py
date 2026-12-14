@@ -4,7 +4,8 @@ They are computed before extraction, from every discovered file, and shipped to 
 
 * ``catalog`` - known table schemas (``SELECT *`` expansion, column lineage),
 * ``modules`` - Python modules of the project (cross-module calls),
-* ``terraform`` - evaluated symbols of every Terraform module (references across a module's files).
+* ``terraform`` - evaluated symbols of every Terraform module (references across a module's files),
+* ``files`` - the repository's files, for documents that name others (``DefinitionUri: statemachine/x.json``).
 
 Each is optional: without it a file is analysed in isolation. The incremental cache records which questions a
 file asked of them (:mod:`lineage_scanner.cache.trace`).
@@ -13,7 +14,7 @@ file asked of them (:mod:`lineage_scanner.cache.trace`).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from lineage_scanner.analysis.code.modules import ModuleResolver
@@ -21,8 +22,17 @@ if TYPE_CHECKING:
     from lineage_scanner.analysis.sql.catalog import SchemaLookup
 
 
+class RepositoryFiles(Protocol):
+    """Read access to files below the repository root (paths relative to it; ``None`` outside or missing)."""
+
+    def read(self, path: str) -> str | None: ...
+
+    def files(self, directory: str) -> tuple[str, ...]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class RepositoryFacts:
     catalog: SchemaLookup | None = None
     modules: ModuleResolver | None = None
     terraform: TerraformSymbols | None = None
+    files: RepositoryFiles | None = None

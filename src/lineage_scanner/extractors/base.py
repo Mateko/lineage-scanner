@@ -25,6 +25,7 @@ from lineage_scanner.domain.models import (
 )
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
+from lineage_scanner.facts import RepositoryFiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,8 @@ class ExtractionContext:
     code: CodeAnalyzer
     terraform: TerraformSymbols | None = None
     """Evaluated Terraform modules of the repository (``None``: each ``.tf`` file is evaluated on its own)."""
+    files: RepositoryFiles | None = None
+    """The repository's files (``None``: documents that name other files are analysed without them)."""
 
 
 class Extractor(ABC):

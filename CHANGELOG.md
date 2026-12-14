@@ -49,6 +49,15 @@
   into the table.
 - Terraform BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks and pipes, Redshift Data
   statements.
+- AWS Step Functions: standalone ASL files, CloudFormation / SAM (`Definition`, `DefinitionString`,
+  `DefinitionUri` with `DefinitionSubstitutions`) and Terraform state machines. Task states are jobs
+  `<state machine>.<state>` with parent and upstream states (OpenLineage `parent` / `jobDependencies`); Athena,
+  Redshift Data, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map
+  readers and writers.
+- AWS DMS: endpoints and replication tasks / configs in CloudFormation and Terraform; table mappings
+  (selection, exclusion, transformation rules) give table-level flows to relational, S3, Kinesis, Kafka,
+  DynamoDB, Redshift, OpenSearch and DocumentDB targets.
+- `RepositoryFacts.files`: documents may read other repository files (traced by the incremental cache).
 - SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
   `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
 

@@ -30,3 +30,41 @@ Resources:
     Properties:
       Database: market
       QueryString: "INSERT INTO market.vwap SELECT sym, sum(px * qty) / sum(qty) AS vwap FROM market.ticks GROUP BY sym"
+  VwapRefresh:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: vwap-refresh
+      Definition:
+        StartAt: RecomputeVwap
+        States:
+          RecomputeVwap:
+            Type: Task
+            Resource: arn:aws:states:::athena:startQueryExecution.sync
+            Parameters:
+              QueryString: "INSERT INTO market.vwap_daily SELECT sym, vwap FROM market.vwap"
+            Next: PublishVwap
+          PublishVwap:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:s3:copyObject
+            Parameters:
+              Bucket: quant-reports
+              Key: vwap/latest.csv
+              CopySource: quant-lake/athena-results/vwap_daily.csv
+            End: true
+  OmsSource:
+    Type: AWS::DMS::Endpoint
+    Properties: {EndpointType: source, EngineName: postgres, ServerName: oms-db.prod, Port: 5432, DatabaseName: oms}
+  LakeTarget:
+    Type: AWS::DMS::Endpoint
+    Properties:
+      EndpointType: target
+      EngineName: s3
+      S3Settings: {BucketName: quant-lake, BucketFolder: dms}
+  OmsToLake:
+    Type: AWS::DMS::ReplicationTask
+    Properties:
+      MigrationType: full-load-and-cdc
+      SourceEndpointArn: !Ref OmsSource
+      TargetEndpointArn: !Ref LakeTarget
+      TableMappings: '{"rules": [{"rule-type": "selection", "rule-id": "1", "rule-name": "fills",
+        "object-locator": {"schema-name": "oms", "table-name": "fills"}, "rule-action": "include"}]}'
