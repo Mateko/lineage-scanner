@@ -157,6 +157,15 @@ classDiagram
 8. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
    low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
 
+## Workflows in code
+
+The Python frontend parses the workflows a module defines - Airflow DAGs (`airflow.py`), Dagster assets and op
+jobs (`dagster.py`), Prefect flows (`prefect.py`) - into one model (`orchestration.py`): `Dag`s of `Task`s with
+source spans, upstream tasks and declared input / output assets. After code analysis, `attribute_tasks` moves each
+access and flow to the innermost task span containing its line (else the workflow, else the file) and records the
+declared assets; jobs are `<workflow>.<task>` with the workflow as parent. Factories (loops, DAG-building
+functions) are unrolled by a small evaluator before tasks are collected.
+
 ## Document interpreters
 
 `ConfigFileExtractor` loads YAML (keeping unknown local tags such as `!Ref` as `Tagged` nodes), JSON, TOML, INI

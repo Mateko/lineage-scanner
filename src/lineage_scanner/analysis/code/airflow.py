@@ -18,87 +18,35 @@ from __future__ import annotations
 
 import ast
 import itertools
-from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Final
 
-from lineage_scanner.domain.linkage import ModuleLinkage, SymbolicWrite
-from lineage_scanner.domain.models import (
-    Access,
-    AccessMode,
-    Confidence,
-    ExtractionResult,
-    Flow,
-    Job,
-    SourceLocation,
-    freeze_attributes,
+from lineage_scanner.analysis.code.orchestration import (
+    AssetRef,
+    Dag,
+    Span,
+    Task,
+    attribute_tasks,
+    decorated_span,
+    dotted_name,
+    keyword,
+    span,
+    string,
 )
-from lineage_scanner.domain.naming import DatasetResolver
 
 _ASSETS: Final = ("Asset", "Dataset")
 _TASK_GROUP: Final = "TaskGroup"
 _GROUP: Final = "@group:"
 _MAX_UNROLL: Final = 64
 _MAX_DEPTH: Final = 3
-type Span = tuple[int, int]
 type Bindings = Mapping[str, object]
-
-
-@dataclass(frozen=True, slots=True)
-class AssetRef:
-    value: str
-    line: int
-
-
-@dataclass(frozen=True, slots=True)
-class Task:
-    task_id: str
-    spans: tuple[Span, ...]
-    upstream: tuple[str, ...] = ()
-    inlets: tuple[AssetRef, ...] = ()
-    outlets: tuple[AssetRef, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class Dag:
-    dag_id: str
-    spans: tuple[Span, ...]
-    tasks: tuple[Task, ...] = ()
-    schedule: tuple[AssetRef, ...] = ()
 
 
 # ------------------------------------------------------------------- parsing
 def parse_dags(tree: ast.Module) -> tuple[Dag, ...]:
     """The DAGs a module defines (empty for modules that are not DAG files)."""
     return tuple(_Module(tree).dags())
-
-
-def _name(node: ast.expr) -> str:
-    """Dotted name of a callee / decorator (``airflow.models.DAG``, ``task.virtualenv``)."""
-    if isinstance(node, ast.Call):
-        return _name(node.func)
-    if isinstance(node, ast.Attribute):
-        base = _name(node.value)
-        return f"{base}.{node.attr}" if base else node.attr
-    return node.id if isinstance(node, ast.Name) else ""
-
-
-def _keyword(call: ast.Call, name: str) -> ast.expr | None:
-    return next((k.value for k in call.keywords if k.arg == name), None)
-
-
-def _string(node: ast.expr | None) -> str:
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
-
-
-def _span(node: ast.stmt | ast.expr) -> Span:
-    return node.lineno, node.end_lineno or node.lineno
-
-
-def _decorated(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Span:
-    first = min([function.lineno, *(d.lineno for d in function.decorator_list)])
-    return first, function.end_lineno or function.lineno
 
 
 @dataclass
@@ -211,15 +159,15 @@ class _Module:
         elif isinstance(node, ast.Name) and node.id in self.assets:
             yield from self.assets[node.id]
         elif isinstance(node, ast.Call):
-            callee = _name(node.func).rsplit(".", 1)[-1]
+            callee = dotted_name(node.func).rsplit(".", 1)[-1]
             first = node.args[0] if node.args else None
             if callee in _ASSETS:
-                value = self.text(_keyword(node, "uri"), bound) or self.text(first, bound)
-                value = value or self.text(_keyword(node, "name"), bound)
+                value = self.text(keyword(node, "uri"), bound) or self.text(first, bound)
+                value = value or self.text(keyword(node, "name"), bound)
             elif callee == "File":
-                value = self.text(_keyword(node, "url"), bound) or self.text(first, bound)
+                value = self.text(keyword(node, "url"), bound) or self.text(first, bound)
             elif callee == "Table":
-                parts = (self.text(_keyword(node, "database"), bound), self.text(_keyword(node, "name"), bound))
+                parts = (self.text(keyword(node, "database"), bound), self.text(keyword(node, "name"), bound))
                 value = ".".join(p for p in parts if p)
             else:
                 value = ""
@@ -276,7 +224,7 @@ class _Module:
         return scopes[dag_id]
 
     def _dag_id(self, call: ast.Call, bindings: Bindings) -> str:
-        return self.text(_keyword(call, "dag_id"), bindings) or self.text(call.args[0] if call.args else None, bindings)
+        return self.text(keyword(call, "dag_id"), bindings) or self.text(call.args[0] if call.args else None, bindings)
 
     def _factory_call(self, node: ast.stmt) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ast.Call] | None:
         """``make_dag(...)``, ``dag = make_dag(...)``, ``globals()[name] = make_dag(...)``."""
@@ -299,26 +247,26 @@ class _Module:
             bound[name] = self.value(keyword_default, {}) if keyword_default is not None else None
         for name, argument in zip(parameters, call.args, strict=False):
             bound[name] = self.value(argument, bindings)
-        for keyword in call.keywords:
-            if keyword.arg:
-                bound[keyword.arg] = self.value(keyword.value, bindings)
+        for named in call.keywords:
+            if named.arg:
+                bound[named.arg] = self.value(named.value, bindings)
         return {name: value for name, value in bound.items() if value is not None}
 
     def _decorated_dag(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[Dag]:
         for decorator in function.decorator_list:
-            kind = _name(decorator).rsplit(".", 1)[-1]
+            kind = dotted_name(decorator).rsplit(".", 1)[-1]
             call = decorator if isinstance(decorator, ast.Call) else None
             if kind == "dag":
-                dag_id = _string(_keyword(call, "dag_id")) if call else ""
+                dag_id = string(keyword(call, "dag_id")) if call else ""
                 definition = _DagScope()
                 definition.add(function, call, function.body)
                 yield self._dag(dag_id or function.name, definition)
             elif kind == "asset":  # Airflow 3: one DAG with one task that updates the asset
-                value = (_string(_keyword(call, "uri")) or _string(_keyword(call, "name"))) if call else ""
+                value = (string(keyword(call, "uri")) or string(keyword(call, "name"))) if call else ""
                 outlet = AssetRef(value or function.name, function.lineno)
-                schedule = tuple(self.asset_refs(_keyword(call, "schedule"))) if call else ()
-                task = Task(function.name, (_decorated(function),), outlets=(outlet,))
-                yield Dag(function.name, (_decorated(function),), (task,), schedule)
+                schedule = tuple(self.asset_refs(keyword(call, "schedule"))) if call else ()
+                task = Task(function.name, (decorated_span(function),), outlets=(outlet,))
+                yield Dag(function.name, (decorated_span(function),), (task,), schedule)
             else:
                 continue
             return
@@ -328,7 +276,7 @@ class _Module:
         schedule = tuple(
             ref
             for call in definition.calls
-            for ref in self.asset_refs(_keyword(call, "schedule") or _keyword(call, "schedule_interval"), bindings)
+            for ref in self.asset_refs(keyword(call, "schedule") or keyword(call, "schedule_interval"), bindings)
         )
         scope = _Scope(self, definition.variables, bindings)
         for statement in definition.body:
@@ -342,7 +290,7 @@ class _Module:
             for t in scope.finish().values()
         )
         spans = tuple(
-            _decorated(o) if isinstance(o, ast.FunctionDef | ast.AsyncFunctionDef) else _span(o)
+            decorated_span(o) if isinstance(o, ast.FunctionDef | ast.AsyncFunctionDef) else span(o)
             for o in definition.owners
         )
         return Dag(dag_id, spans, tasks, schedule)
@@ -370,7 +318,7 @@ class _DagScope:
 
 
 def _is_dag(call: ast.Call) -> bool:
-    return _name(call.func).rsplit(".", 1)[-1] == "DAG"
+    return dotted_name(call.func).rsplit(".", 1)[-1] == "DAG"
 
 
 def _items(value: object) -> list[object]:
@@ -451,13 +399,13 @@ class _Scope:
                 self._dependency_call(inner, prefix)
 
     def _group(self, expression: ast.expr) -> str:
-        if isinstance(expression, ast.Call) and _name(expression.func).rsplit(".", 1)[-1] == _TASK_GROUP:
+        if isinstance(expression, ast.Call) and dotted_name(expression.func).rsplit(".", 1)[-1] == _TASK_GROUP:
             first = expression.args[0] if expression.args else None
-            return self._text(_keyword(expression, "group_id")) or self._text(first)
+            return self._text(keyword(expression, "group_id")) or self._text(first)
         return ""
 
     def _attached(self, call: ast.Call) -> bool:
-        target = _keyword(call, "dag")
+        target = keyword(call, "dag")
         return isinstance(target, ast.Name) and target.id in self.dag_variables
 
     # ---------------------------------------------------------------- tasks
@@ -466,28 +414,28 @@ class _Scope:
         if id(call) in self._calls:
             return self._calls[id(call)]
         created: list[str] = []
-        task_id = self._text(_keyword(call, "task_id"))
+        task_id = self._text(keyword(call, "task_id"))
         if task_id and not self._is_override(call):
-            draft = self._draft(prefix + task_id, _span(call))
-            draft.inlets.extend(self.module.asset_refs(_keyword(call, "inlets"), self.bindings))
-            draft.outlets.extend(self.module.asset_refs(_keyword(call, "outlets"), self.bindings))
-            callable_ = _keyword(call, "python_callable")
+            draft = self._draft(prefix + task_id, span(call))
+            draft.inlets.extend(self.module.asset_refs(keyword(call, "inlets"), self.bindings))
+            draft.outlets.extend(self.module.asset_refs(keyword(call, "outlets"), self.bindings))
+            callable_ = keyword(call, "python_callable")
             if isinstance(callable_, ast.Name):
                 function = self._local_functions.get(callable_.id) or self.module.functions.get(callable_.id)
                 if function is not None:
-                    draft.spans.append(_decorated(function))
+                    draft.spans.append(decorated_span(function))
             created.append(draft.task_id)
         else:
             function, override = self._taskflow(call)
             if function is not None:
                 decorator = _task_decorator(function)
-                name = (self._text(_keyword(override, "task_id")) if override else "") or (
-                    self._text(_keyword(decorator, "task_id")) if isinstance(decorator, ast.Call) else ""
+                name = (self._text(keyword(override, "task_id")) if override else "") or (
+                    self._text(keyword(decorator, "task_id")) if isinstance(decorator, ast.Call) else ""
                 )
-                draft = self._draft(prefix + (name or function.name), _decorated(function))
+                draft = self._draft(prefix + (name or function.name), decorated_span(function))
                 if isinstance(decorator, ast.Call):
-                    draft.inlets.extend(self.module.asset_refs(_keyword(decorator, "inlets")))
-                    draft.outlets.extend(self.module.asset_refs(_keyword(decorator, "outlets")))
+                    draft.inlets.extend(self.module.asset_refs(keyword(decorator, "inlets")))
+                    draft.outlets.extend(self.module.asset_refs(keyword(decorator, "outlets")))
                 created.append(draft.task_id)
                 for argument in [*call.args, *(k.value for k in call.keywords)]:
                     for upstream in self.evaluate(argument, prefix):
@@ -541,7 +489,7 @@ class _Scope:
         return []
 
     def _dependency_call(self, call: ast.Call, prefix: str) -> None:
-        name = _name(call.func).rsplit(".", 1)[-1]
+        name = dotted_name(call.func).rsplit(".", 1)[-1]
         if name == "chain":
             groups = [self.evaluate(argument, prefix) for argument in call.args]
             for upstream, downstream in itertools.pairwise(groups):
@@ -587,101 +535,7 @@ class _Scope:
 
 def _task_decorator(function: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.expr | None:
     """The ``@task`` / ``@task.<flavour>(...)`` decorator of a TaskFlow function."""
-    return next((d for d in function.decorator_list if _name(d).split(".", 1)[0] == "task"), None)
+    return next((d for d in function.decorator_list if dotted_name(d).split(".", 1)[0] == "task"), None)
 
 
-# -------------------------------------------------------------- attribution
-def attribute_tasks(
-    result: ExtractionResult, dags: tuple[Dag, ...], job: Job, resolver: DatasetResolver
-) -> ExtractionResult:
-    """Move accesses and flows into their task's job; add declared inlets, outlets and schedules."""
-    jobs: dict[str, Job] = {}
-    spans: list[tuple[int, int, Job]] = []
-    for dag in dags:
-        dag_job = Job(job.namespace, dag.dag_id, job.language, path=result.path)
-        jobs[dag_job.name] = dag_job
-        spans.extend((*span, dag_job) for span in dag.spans)
-        for task in dag.tasks:
-            task_job = Job(
-                job.namespace, f"{dag.dag_id}.{task.task_id}", job.language, path=result.path, parent=dag.dag_id,
-                upstream=tuple(f"{dag.dag_id}.{u}" for u in task.upstream),
-            )  # fmt: skip
-            jobs[task_job.name] = task_job
-            spans.extend((*span, task_job) for span in task.spans)
-    owners = _Owners(spans, job)
-    accesses = [replace(a, job=owner) for a in result.accesses for owner in owners.of(a.location.line, a.job)]
-    flows = [replace(f, job=owner) for f in result.flows for owner in owners.of(f.location.line, f.job)]
-    for dag in dags:
-        _declared(dag, jobs, result.path, resolver, accesses, flows)
-    return replace(
-        result,
-        jobs=[*result.jobs, *jobs.values()],
-        accesses=accesses,
-        flows=flows,
-        linkage=_relinked(result.linkage, owners),
-    )
-
-
-class _Owners:
-    """Job(s) owning a line: the innermost task span, else the DAG, else the file's job."""
-
-    def __init__(self, spans: list[tuple[int, int, Job]], file_job: Job) -> None:
-        self._spans = spans
-        self._file_job = file_job
-        self._cache: dict[int, tuple[Job, ...]] = {}
-
-    def of(self, line: int, current: Job) -> tuple[Job, ...]:
-        if current != self._file_job:
-            return (current,)
-        if line not in self._cache:
-            containing = [(end - start, owner) for start, end, owner in self._spans if start <= line <= end]
-            if containing:
-                narrowest = min(width for width, _ in containing)
-                self._cache[line] = tuple(dict.fromkeys(o for w, o in containing if w == narrowest))
-            else:
-                self._cache[line] = (self._file_job,)
-        return self._cache[line]
-
-
-def _declared(
-    dag: Dag, jobs: Mapping[str, Job], path: str, resolver: DatasetResolver, accesses: list[Access],
-    flows: list[Flow],
-) -> None:  # fmt: skip
-    def access(ref: AssetRef, mode: AccessMode, owner: Job, detector: str) -> Access | None:
-        dataset = resolver.resolve(ref.value)
-        if dataset is None:
-            return None
-        found = Access(dataset, mode, owner, SourceLocation(path, ref.line), detector, Confidence.HIGH, ref.value,
-                       freeze_attributes({"dag": dag.dag_id}))  # fmt: skip
-        accesses.append(found)
-        return found
-
-    for ref in dag.schedule:
-        access(ref, AccessMode.READ, jobs[dag.dag_id], "airflow.schedule")
-    for task in dag.tasks:
-        owner = jobs[f"{dag.dag_id}.{task.task_id}"]
-        inputs = [a for a in (access(r, AccessMode.READ, owner, "airflow.inlet") for r in task.inlets) if a]
-        outputs = [a for a in (access(r, AccessMode.WRITE, owner, "airflow.outlet") for r in task.outlets) if a]
-        grouped: dict[str, list[Access]] = defaultdict(list)
-        for output in outputs:
-            grouped[output.dataset.id].append(output)
-        for output in (group[0] for group in grouped.values()):
-            flows.extend(
-                Flow(i.dataset, output.dataset, owner, output.location, "airflow.lineage", Confidence.MEDIUM)
-                for i in inputs
-                if i.dataset != output.dataset
-            )
-
-
-def _relinked(linkage: ModuleLinkage | None, owners: _Owners) -> ModuleLinkage | None:
-    """Cross-module call sites and local writes inherit the task they run in."""
-    if linkage is None:
-        return None
-    calls = tuple(replace(c, job=owners.of(c.location.line, c.job)[0]) for c in linkage.calls)
-    functions = tuple(replace(f, writes=tuple(_relinked_write(w, owners) for w in f.writes)) for f in linkage.functions)
-    return replace(linkage, calls=calls, functions=functions)
-
-
-def _relinked_write(write: SymbolicWrite, owners: _Owners) -> SymbolicWrite:
-    access = write.access
-    return replace(write, access=replace(access, job=owners.of(access.location.line, access.job)[0]))
+__all__ = ["AssetRef", "Dag", "Task", "attribute_tasks", "parse_dags"]

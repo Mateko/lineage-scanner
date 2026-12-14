@@ -63,10 +63,18 @@
   ids, group ids and assets evaluated from the bindings (f-strings, `+`, `%`, `.format`, subscripts, `.items()`).
 - dag-factory YAML (list and mapping task formats, task groups, dependencies): tasks are jobs; operator arguments
   go through the code rules and `bash_command` through the shell analysis.
+- Dagster: `@asset`, `@multi_asset`, `@graph_asset` (keys, `key_prefix`, groups, upstream assets from parameters,
+  `ins` and `deps`) are task jobs `<group>.<key>` writing `dagster://<key>`; ops of `@job` / `@graph` are tasks
+  ordered by passed results (`.alias()` included).
+- Prefect: `@flow` / `@task` (direct calls, `.submit()`, `.map()`, `.with_options(name=...)`), ordered by passed
+  results and `wait_for`; flow names follow Prefect's default (`_` -> `-`).
+- `analysis/code/orchestration.py`: the workflow model shared by Airflow, Dagster and Prefect (`Dag.framework`,
+  `AssetRef.namespace`, `passed_results`).
 - SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
   `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
 
 ### Changed
+- Detectors of declared workflow assets are named per framework (`airflow.inlet`, `dagster.outlet` ...).
 - Every schema provider that supports a file reads it (previously only the first).
 - Tables of query engines are named canonically everywhere: BigQuery `dataset.table` (project dropped), lower
   case for Glue, BigQuery, Snowflake, Databricks and Redshift.

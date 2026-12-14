@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 25
+    assert result.graph.files_scanned == len(result.files) == 26
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -91,6 +91,7 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("bigquery://research_prod.signals", "bigquery://research_prod.top_signals"),  # terraform view
         ("glue://market.vwap", "glue://market.vwap_daily"),  # step functions athena task
         ("warehouse://oms.fills", "s3://quant-lake/dms/oms/fills"),  # dms replication task
+        ("dagster://curated/daily_prices", "dagster://momentum"),  # dagster asset dependency
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -121,6 +122,14 @@ def test_step_function_states_are_jobs(result: ScanResult) -> None:
     assert flow.job.name == "vwap-refresh.RecomputeVwap"
     downstream = {d.id for d in result.graph.downstream("warehouse://oms.exec_reports")}
     assert "s3://quant-lake/dms/oms/fills" in downstream  # code -> oms.fills -> DMS -> the lake
+
+
+def test_dagster_assets_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["research.momentum"].upstream == ("research.curated/daily_prices",)
+    owners = {a.job.name for a in result.graph.accesses
+              if a.dataset.id == "s3://quant-lake/signals/momentum_dagster.parquet"}  # fmt: skip
+    assert owners == {"research.momentum"}
 
 
 def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:
@@ -162,7 +171,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 25
+    assert json.loads(report.read_text())["stats"]["files"] == 26
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output

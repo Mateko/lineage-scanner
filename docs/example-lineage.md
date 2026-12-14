@@ -6,9 +6,9 @@ Generated with:
 lineage-scan scan tests/fixtures/sample_repo -f mermaid -f markdown --min-confidence 0.6
 ```
 
-The sample repository mixes Python (pandas, Spark, boto3, yfinance), SQL, dbt, Java (JDBC, Kafka), TypeScript,
-Go, Scala, R, a Jupyter notebook, YAML/.env configuration, OpenAPI, Terraform, shell, docker-compose, an
-Airflow DAG, a CloudFormation / SAM template (with a Step Functions state machine and a DMS task), Strimzi
+The sample repository mixes Python (pandas, Spark, boto3, yfinance, Dagster assets), SQL, dbt, Java (JDBC,
+Kafka), TypeScript, Go, Scala, R, a Jupyter notebook, YAML/.env configuration, OpenAPI, Terraform, shell,
+docker-compose, an Airflow DAG, a CloudFormation / SAM template (with a Step Functions state machine and a DMS task), Strimzi
 Kafka Connect resources (Debezium CDC, S3 sink) and a Terraform BigQuery module (a view over a table whose
 schema is declared with `jsonencode`).
 Edges below are flows with confidence >= 0.6; dashed edges are lower-confidence inferences.
@@ -26,106 +26,109 @@ flowchart LR
   classDef unknown fill:#9D9D9D,stroke:#333,color:#fff
   d0[("bigquery://research_prod.signals")]:::table
   d1[("bigquery://research_prod.top_signals")]:::table
-  d2{{"endpoint://internal/api/quotes"}}:::api
-  d3[/"file://data/curated/prices/2024-01-02.parquet"/]:::file
-  d4[/"file://data/curated/prices/#123;day#125;.parquet"/]:::file
-  d5[/"file://data/factors/fama_french.csv"/]:::file
-  d6[/"file://data/raw/eod_latest.csv"/]:::file
-  d7[/"file://data/raw/holidays.json"/]:::file
-  d8[/"file://output/factor_exposures.csv"/]:::file
-  d9[/"file://output/signals_review.csv"/]:::file
-  d10[/"file://snapshots/#123;symbol#125;.json"/]:::file
-  d11>"firehose://md-ticks-to-lake"]:::stream
-  d12[("glue://market.ticks")]:::table
-  d13[("glue://market.vwap")]:::table
-  d14[("glue://market.vwap_daily")]:::table
-  d15{{"https://api.pricevendor.com/v2/eod/2024-01-02"}}:::api
-  d16{{"https://api.pricevendor.com/v2/eod/#123;day#125;"}}:::api
-  d17{{"https://calendar.exchange.io/v1/holidays"}}:::api
-  d18{{"https://md.exchange-feed.io/v1/quotes/#123;symbol#125;"}}:::api
-  d19>"kafka://cdc.oms.fills"]:::stream
-  d20>"kafka://exec.reports.v1"]:::stream
-  d21>"kinesis://md-ticks"]:::stream
-  d22[\"s3://quant-archive/oms/exec.reports.v1"/]:::object_store
-  d23[\"s3://quant-lake/athena-results/vwap_daily.csv"/]:::object_store
-  d24[\"s3://quant-lake/dms/oms/fills"/]:::object_store
-  d25[\"s3://quant-lake/positions"/]:::object_store
-  d26[\"s3://quant-lake/prices/2024-01-02.parquet"/]:::object_store
-  d27[\"s3://quant-lake/prices/#123;day#125;.parquet"/]:::object_store
-  d28[\"s3://quant-lake/reports/daily_pnl/latest.parquet"/]:::object_store
-  d29[\"s3://quant-lake/risk/exposure_usd"/]:::object_store
-  d30[\"s3://quant-lake/signals/momentum.parquet"/]:::object_store
-  d31[\"s3://quant-lake/ticks"/]:::object_store
-  d32[\"s3://quant-lake/trades"/]:::object_store
-  d33[\"s3://quant-reports/vwap/latest.csv"/]:::object_store
-  d34[\"s3://vendor-drop/eod/latest.csv"/]:::object_store
-  d35[\"s3://vendor-drop/trades/2024"/]:::object_store
-  d36[("warehouse://exposures_v")]:::table
-  d37[("warehouse://fct_positions")]:::table
-  d38[("warehouse://mart.daily_pnl")]:::table
-  d39[("warehouse://mart.daily_prices")]:::table
-  d40[("warehouse://mart.daily_returns")]:::table
-  d41[("warehouse://mart.v_desk_pnl")]:::table
-  d42[("warehouse://mart.v_pnl_latest")]:::table
-  d43[("warehouse://oms.exec_reports")]:::table
-  d44[("warehouse://oms.fills")]:::table
-  d45[("warehouse://oms.orders")]:::table
-  d46[("warehouse://raw.eod_prices")]:::table
-  d47[("warehouse://raw.fills")]:::table
-  d48[("warehouse://raw.trades")]:::table
-  d49[("warehouse://ref.desks")]:::table
-  d50[("warehouse://ref.fx_rates")]:::table
-  d51[("warehouse://ref.instruments")]:::table
-  d52[("warehouse://risk.exposures")]:::table
-  d53[("warehouse://risk.var_inputs")]:::table
-  d54[("warehouse://staging.prices")]:::table
-  d55[("warehouse://stg_fills")]:::table
-  d56[("warehouse://ticks.quotes")]:::table
-  d57[("warehouse://ticks.quotes_stage")]:::table
+  d2[("dagster://curated/daily_prices")]:::table
+  d3[("dagster://momentum")]:::table
+  d4{{"endpoint://internal/api/quotes"}}:::api
+  d5[/"file://data/curated/prices/2024-01-02.parquet"/]:::file
+  d6[/"file://data/curated/prices/#123;day#125;.parquet"/]:::file
+  d7[/"file://data/factors/fama_french.csv"/]:::file
+  d8[/"file://data/raw/eod_latest.csv"/]:::file
+  d9[/"file://data/raw/holidays.json"/]:::file
+  d10[/"file://output/factor_exposures.csv"/]:::file
+  d11[/"file://output/signals_review.csv"/]:::file
+  d12[/"file://snapshots/#123;symbol#125;.json"/]:::file
+  d13>"firehose://md-ticks-to-lake"]:::stream
+  d14[("glue://market.ticks")]:::table
+  d15[("glue://market.vwap")]:::table
+  d16[("glue://market.vwap_daily")]:::table
+  d17{{"https://api.pricevendor.com/v2/eod/2024-01-02"}}:::api
+  d18{{"https://api.pricevendor.com/v2/eod/#123;day#125;"}}:::api
+  d19{{"https://calendar.exchange.io/v1/holidays"}}:::api
+  d20{{"https://md.exchange-feed.io/v1/quotes/#123;symbol#125;"}}:::api
+  d21>"kafka://cdc.oms.fills"]:::stream
+  d22>"kafka://exec.reports.v1"]:::stream
+  d23>"kinesis://md-ticks"]:::stream
+  d24[\"s3://quant-archive/oms/exec.reports.v1"/]:::object_store
+  d25[\"s3://quant-lake/athena-results/vwap_daily.csv"/]:::object_store
+  d26[\"s3://quant-lake/dms/oms/fills"/]:::object_store
+  d27[\"s3://quant-lake/positions"/]:::object_store
+  d28[\"s3://quant-lake/prices/2024-01-02.parquet"/]:::object_store
+  d29[\"s3://quant-lake/prices/#123;day#125;.parquet"/]:::object_store
+  d30[\"s3://quant-lake/reports/daily_pnl/latest.parquet"/]:::object_store
+  d31[\"s3://quant-lake/risk/exposure_usd"/]:::object_store
+  d32[\"s3://quant-lake/signals/momentum.parquet"/]:::object_store
+  d33[\"s3://quant-lake/ticks"/]:::object_store
+  d34[\"s3://quant-lake/trades"/]:::object_store
+  d35[\"s3://quant-reports/vwap/latest.csv"/]:::object_store
+  d36[\"s3://vendor-drop/eod/latest.csv"/]:::object_store
+  d37[\"s3://vendor-drop/trades/2024"/]:::object_store
+  d38[("warehouse://exposures_v")]:::table
+  d39[("warehouse://fct_positions")]:::table
+  d40[("warehouse://mart.daily_pnl")]:::table
+  d41[("warehouse://mart.daily_prices")]:::table
+  d42[("warehouse://mart.daily_returns")]:::table
+  d43[("warehouse://mart.v_desk_pnl")]:::table
+  d44[("warehouse://mart.v_pnl_latest")]:::table
+  d45[("warehouse://oms.exec_reports")]:::table
+  d46[("warehouse://oms.fills")]:::table
+  d47[("warehouse://oms.orders")]:::table
+  d48[("warehouse://raw.eod_prices")]:::table
+  d49[("warehouse://raw.fills")]:::table
+  d50[("warehouse://raw.trades")]:::table
+  d51[("warehouse://ref.desks")]:::table
+  d52[("warehouse://ref.fx_rates")]:::table
+  d53[("warehouse://ref.instruments")]:::table
+  d54[("warehouse://risk.exposures")]:::table
+  d55[("warehouse://risk.var_inputs")]:::table
+  d56[("warehouse://staging.prices")]:::table
+  d57[("warehouse://stg_fills")]:::table
+  d58[("warehouse://ticks.quotes")]:::table
+  d59[("warehouse://ticks.quotes_stage")]:::table
   d0 -->|"bigquery.tf"| d1
-  d3 -->|"etl_prices.py"| d26
-  d4 -->|"etl_prices.py"| d27
-  d5 -->|"factor_model.R"| d8
-  d11 -->|"ingest.yaml"| d31
-  d12 -->|"ingest.yaml"| d13
-  d13 -->|"vwap-refresh.RecomputeVwap"| d14
-  d15 -->|"etl_prices.py"| d3
-  d16 -->|"etl_prices.py"| d4
-  d17 -->|"sync_drop.sh"| d7
-  d18 -->|"client.ts"| d2
-  d18 -->|"client.ts"| d10
-  d20 -->|"streaming.yaml"| d22
-  d21 -->|"ingest.yaml"| d11
-  d23 -->|"vwap-refresh.PublishVwap"| d33
-  d25 -->|"Exposure.scala"| d29
-  d30 -->|"signals.ipynb"| d9
-  d31 -->|"ingest.yaml"| d12
-  d32 -->|"spark_risk.py"| d36
-  d32 -->|"spark_risk.py"| d52
-  d34 -->|"sync_drop.sh"| d6
-  d35 -->|"daily_pnl.sql"| d48
-  d36 -->|"spark_risk.py"| d53
-  d38 -->|"eod.export_report"| d28
-  d38 -->|"mart.sql"| d41
-  d38 -->|"daily_pnl.sql"| d42
-  d39 -->|"spark_risk.py"| d36
-  d39 -->|"spark_risk.py"| d52
-  d40 -->|"factor_model.R"| d8
-  d43 -->|"OrderRepository.java"| d44
-  d44 -->|"streaming.yaml"| d19
-  d44 -->|"ingest.yaml"| d24
-  d44 -->|"eod.stage_fills"| d47
-  d44 -->|"stg_fills.sql"| d55
-  d45 -->|"stg_fills.sql"| d55
-  d46 -->|"sync_drop.sh"| d54
-  d48 -->|"daily_pnl.sql"| d38
-  d49 -->|"daily_pnl.sql"| d38
-  d50 -->|"Exposure.scala"| d29
-  d51 -->|"etl_prices.py"| d3
-  d51 -->|"etl_prices.py"| d4
-  d54 -->|"etl_prices.py"| d39
-  d55 -->|"fct_positions.sql"| d37
-  d57 -->|"client.ts"| d56
+  d2 -->|"research.momentum"| d3
+  d5 -->|"etl_prices.py"| d28
+  d6 -->|"etl_prices.py"| d29
+  d7 -->|"factor_model.R"| d10
+  d13 -->|"ingest.yaml"| d33
+  d14 -->|"ingest.yaml"| d15
+  d15 -->|"vwap-refresh.RecomputeVwap"| d16
+  d17 -->|"etl_prices.py"| d5
+  d18 -->|"etl_prices.py"| d6
+  d19 -->|"sync_drop.sh"| d9
+  d20 -->|"client.ts"| d4
+  d20 -->|"client.ts"| d12
+  d22 -->|"streaming.yaml"| d24
+  d23 -->|"ingest.yaml"| d13
+  d25 -->|"vwap-refresh.PublishVwap"| d35
+  d27 -->|"Exposure.scala"| d31
+  d32 -->|"signals.ipynb"| d11
+  d33 -->|"ingest.yaml"| d14
+  d34 -->|"spark_risk.py"| d38
+  d34 -->|"spark_risk.py"| d54
+  d36 -->|"sync_drop.sh"| d8
+  d37 -->|"daily_pnl.sql"| d50
+  d38 -->|"spark_risk.py"| d55
+  d40 -->|"eod.export_report"| d30
+  d40 -->|"mart.sql"| d43
+  d40 -->|"daily_pnl.sql"| d44
+  d41 -->|"spark_risk.py"| d38
+  d41 -->|"spark_risk.py"| d54
+  d42 -->|"factor_model.R"| d10
+  d45 -->|"OrderRepository.java"| d46
+  d46 -->|"streaming.yaml"| d21
+  d46 -->|"ingest.yaml"| d26
+  d46 -->|"eod.stage_fills"| d49
+  d46 -->|"stg_fills.sql"| d57
+  d47 -->|"stg_fills.sql"| d57
+  d48 -->|"sync_drop.sh"| d56
+  d50 -->|"daily_pnl.sql"| d40
+  d51 -->|"daily_pnl.sql"| d40
+  d52 -->|"Exposure.scala"| d31
+  d53 -->|"etl_prices.py"| d5
+  d53 -->|"etl_prices.py"| d6
+  d56 -->|"etl_prices.py"| d41
+  d57 -->|"fct_positions.sql"| d39
+  d59 -->|"client.ts"| d58
 ```
 
 ### Data sources by kind
@@ -134,9 +137,9 @@ flowchart LR
 - **database**: 11
 - **file**: 10
 - **market_data**: 3
-- **object_store**: 19
+- **object_store**: 20
 - **stream**: 7
-- **table**: 31
+- **table**: 33
 
 ### Inventory
 
@@ -183,12 +186,13 @@ flowchart LR
 | `s3://quant-lake/dms/oms/fills` | object_store | write | infra/ingest.yaml:63 | 0.90 |
 | `s3://quant-lake/positions` | object_store | read | risk/Exposure.scala:3 | 0.90 |
 | `s3://quant-lake/prices/2024-01-02.parquet` | object_store | write | pipelines/etl_prices.py:41 | 0.60 |
-| `s3://quant-lake/prices/latest.parquet` | object_store | read | services/positions/main.go:17 | 0.90 |
+| `s3://quant-lake/prices/latest.parquet` | object_store | read | research/assets.py:9 | 0.90 |
 | `s3://quant-lake/prices/{day}.parquet` | object_store | write | pipelines/etl_prices.py:35 | 0.60 |
 | `s3://quant-lake/reports/daily_pnl` | object_store | write, reference | dags/eod_pipeline.py:11 | 0.90 |
 | `s3://quant-lake/reports/daily_pnl/latest.parquet` | object_store | write | dags/eod_pipeline.py:16 | 0.90 |
 | `s3://quant-lake/risk/exposure_usd` | object_store | write | risk/Exposure.scala:6 | 0.90 |
 | `s3://quant-lake/signals/momentum.parquet` | object_store | read | notebooks/signals.ipynb:2 | 0.90 |
+| `s3://quant-lake/signals/momentum_dagster.parquet` | object_store | write | research/assets.py:15 | 0.90 |
 | `s3://quant-lake/ticks` | object_store | read, write | infra/ingest.yaml:10 | 0.90 |
 | `s3://quant-lake/trades` | object_store | read | pipelines/spark_risk.py:5 | 0.90 |
 | `s3://quant-reports/vwap/latest.csv` | object_store | write | infra/ingest.yaml:46 | 0.90 |
@@ -203,6 +207,8 @@ flowchart LR
 | `kinesis://md-ticks` | stream | read, reference | infra/ingest.yaml:5 | 0.90 |
 | `bigquery://research_prod.signals` | table | read, reference | infra/bigquery.tf:9 | 0.90 |
 | `bigquery://research_prod.top_signals` | table | write, reference | infra/bigquery.tf:19 | 0.90 |
+| `dagster://curated/daily_prices` | table | read, write | research/assets.py:8 | 0.90 |
+| `dagster://momentum` | table | write | research/assets.py:13 | 0.90 |
 | `glue://market.ticks` | table | read, write, reference | infra/ingest.yaml:20 | 0.90 |
 | `glue://market.vwap` | table | read, write | infra/ingest.yaml:32 | 0.90 |
 | `glue://market.vwap_daily` | table | write | infra/ingest.yaml:40 | 0.90 |
@@ -238,6 +244,7 @@ flowchart LR
 | Source | Target | Via | Columns | Confidence |
 |---|---|---|---:|---:|
 | `bigquery://research_prod.signals` | `bigquery://research_prod.top_signals` | infra/bigquery.tf:24 | 4 | 0.90 |
+| `dagster://curated/daily_prices` | `dagster://momentum` | research/assets.py:13 | 0 | 0.60 |
 | `file://data/curated/prices/2024-01-02.parquet` | `s3://quant-lake/prices/2024-01-02.parquet` | pipelines/etl_prices.py:41 | 0 | 0.60 |
 | `file://data/curated/prices/{day}.parquet` | `s3://quant-lake/prices/{day}.parquet` | pipelines/etl_prices.py:35 | 0 | 0.60 |
 | `file://data/factors/fama_french.csv` | `file://output/factor_exposures.csv` | research/factor_model.R:8 | 0 | 0.90 |

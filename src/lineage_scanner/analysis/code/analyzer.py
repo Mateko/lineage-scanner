@@ -16,11 +16,11 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Final
 
-from lineage_scanner.analysis.code.airflow import attribute_tasks
 from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
 from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
+from lineage_scanner.analysis.code.orchestration import attribute_tasks
 from lineage_scanner.analysis.code.rules.engine import ResolvedTarget, RuleEngine, RuleMatch
 from lineage_scanner.analysis.code.rules.model import AssignmentRule, ModeStrategy
 from lineage_scanner.analysis.sql.detection import looks_like_sql

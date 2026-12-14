@@ -22,6 +22,7 @@ from pathlib import PurePosixPath
 from typing import Final
 
 from lineage_scanner.analysis.code.airflow import parse_dags
+from lineage_scanner.analysis.code.dagster import parse_definitions
 from lineage_scanner.analysis.code.model import (
     MODULE_SCOPE,
     Argument,
@@ -34,6 +35,8 @@ from lineage_scanner.analysis.code.model import (
     StringLiteral,
 )
 from lineage_scanner.analysis.code.modules import module_name, resolve_relative
+from lineage_scanner.analysis.code.orchestration import Dag
+from lineage_scanner.analysis.code.prefect import parse_flows
 
 _PATH_JOINERS: Final = frozenset(
     {
@@ -132,11 +135,8 @@ class PythonFrontend:
         hints = parameter_hints(model)
         model = self._visit(tree, source, imports, hints, path) if hints else model
         model.imports = imports.aliases
-        if "airflow" in source and isinstance(tree, ast.Module):
-            try:
-                model.dags = parse_dags(tree)
-            except RecursionError:
-                model.diagnostics.append(f"{path}: Airflow DAG structure too deeply nested")
+        if isinstance(tree, ast.Module):
+            model.dags = _workflows(tree, source, path, model.diagnostics)
         return model
 
     @staticmethod
@@ -738,3 +738,18 @@ def _short(node: ast.AST) -> str:
 
 def _placeholder(node: ast.AST) -> str:
     return "{" + _short(node).replace("{", "").replace("}", "") + "}"
+
+
+_WORKFLOW_PARSERS: Final = (("airflow", parse_dags), ("dagster", parse_definitions), ("prefect", parse_flows))
+
+
+def _workflows(tree: ast.Module, source: str, path: str, diagnostics: list[str]) -> tuple[Dag, ...]:
+    """Airflow DAGs, Dagster assets / jobs and Prefect flows the module defines (frameworks it mentions)."""
+    found: list[Dag] = []
+    for framework, parse in _WORKFLOW_PARSERS:
+        if framework in source:
+            try:
+                found.extend(parse(tree))
+            except RecursionError:
+                diagnostics.append(f"{path}: {framework} workflow structure too deeply nested")
+    return tuple(found)

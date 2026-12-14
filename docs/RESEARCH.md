@@ -89,7 +89,8 @@ and transferable between worker processes.
   ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
   BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
   evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). ~~DAG factories~~ (0.2, see
-  section 11). Remaining: Dagster / Prefect, Terraform module instantiation.
+  section 11). ~~Dagster / Prefect~~ (0.2, see section 12).
+  Remaining: Terraform module instantiation, Dagster IO managers, JVM cross-module calls.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -373,4 +374,23 @@ operator class with the YAML keys as keyword arguments, analysed by the same rul
 *Consequences:* config-driven DAG generation with literal inputs gets the same task jobs Airflow creates; a new
 operator rule serves Python and YAML DAGs alike. Values not known statically (files read at import time) leave the
 DAG out rather than inventing ids.
+
+## 12. Dagster and Prefect (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Dagster [assets API](https://docs.dagster.io/api/python-api/assets), [`AssetIn`](https://docs.dagster.io/_modules/dagster/_core/definitions/asset_in), [multi-assets](https://docs.dagster.io/concepts/assets/multi-assets) | An asset's key is `key`, or `key_prefix` + the function name; parameters are explicit dependencies (the asset named like the parameter, or the `AssetIn` it maps to), `deps` implicit ones (asset definitions, specs, keys); `@multi_asset` produces every key of `outs` / `specs`. |
+| [openlineage-dagster](https://pypi.org/project/openlineage-dagster), [dagster-openlineage](https://pypi.org/project/dagster-openlineage/) | The integrations emit runs from Dagster's event log with the repository (older) or a flat `dagster` namespace (newer); neither documents a static job naming to match, so assets are named by group and key as Dagster's UI shows them. |
+| Prefect [concurrent work](https://docs.prefect.io/v3/how-to-guides/workflows/run-work-concurrently), [upstream dependencies](https://docs.prefect.io/guides/specifying-upstream-dependencies) | Task order comes from futures passed as arguments and `wait_for=[...]`, for direct calls, `.submit()` and `.map()`. |
+
+### ADR-29: One workflow model for Airflow, Dagster and Prefect
+*Decision:* the framework-neutral part of the Airflow support - `Dag` / `Task` / `AssetRef`, attribution by
+source span, declared assets - moves to `analysis/code/orchestration.py`, with the framework recorded on the DAG
+(detectors `dagster.outlet` ...) and an optional dataset namespace on asset references. Dagster assets are tasks
+of their group writing `dagster://<key>` and reading their upstream assets; Dagster op jobs and Prefect flows order
+their tasks with one helper, `passed_results`, that follows results through arguments, variables and `wait_for`.
+*Consequences:* a framework is a parser of a few dozen lines; asset dependencies become lineage edges between
+logical datasets, and code inside an asset / op / task joins them through co-occurrence within the job.
 

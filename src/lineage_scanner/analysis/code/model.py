@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Protocol
 
 if TYPE_CHECKING:
-    from lineage_scanner.analysis.code.airflow import Dag
+    from lineage_scanner.analysis.code.orchestration import Dag
 
 MODULE_SCOPE: Final = "<module>"
 
