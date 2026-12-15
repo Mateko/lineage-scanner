@@ -300,7 +300,7 @@ evaluate it per module: a directory's `.tf` files plus auto-loaded `tfvars`, ref
 traced by the cache per symbol, file and directory listing, and evaluated lazily per process. *Consequences:*
 names are evaluated or visibly unresolved (`bigquery://{var.id}`), never guessed; the index costs nothing for
 modules no extractor asks about (Cloud Foundation Fabric, 2,958 files, scans as fast as before while the
-parser handles 60-100k lines/s); module calls are not instantiated yet.
+parser handles 60-100k lines/s); module calls were instantiated later (ADR-30).
 
 ### ADR-23: One table model for infrastructure, two consumers
 *Decision:* `analysis/iac/tables.py` reads a `TableDefinition` (system, name, columns, view SQL and dialect,
@@ -394,3 +394,50 @@ their tasks with one helper, `passed_results`, that follows results through argu
 *Consequences:* a framework is a parser of a few dozen lines; asset dependencies become lineage edges between
 logical datasets, and code inside an asset / op / task joins them through co-occurrence within the job.
 
+## 13. Terraform module calls (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Trivy [`FindRootModules`](https://github.com/aquasecurity/trivy/blob/main/pkg/iac/scanners/terraform/parser/modules.go), [evaluator](https://github.com/aquasecurity/trivy/blob/main/pkg/iac/scanners/terraform/parser/evaluator.go) | Root modules are the directories no other directory calls: a graph of `module` blocks whose literal `source` starts with `.`, roots have no incoming edge. A child module's variables are the call's attribute values, else the default, converted to the declared type; its outputs are set as `module.<name>` in the caller. |
+| Terraform [resource addressing](https://developer.hashicorp.com/terraform/cli/state/resource-addressing) | A module path is `module.foo[0].module.bar["a"]`; a resource address is the module path followed by the resource and its instance key. |
+| Terraform [variable block](https://developer.hashicorp.com/terraform/language/block/variable), [1.3 optional attributes](https://hashicorp.com/blog/terraform-1-3-improves-extensibility-and-maintainability-of-terraform-modules) | `optional(type, default)` fills absent or null object attributes, at any nesting level; `nullable = false` turns a passed `null` into the default; `tfvars` set root module variables only. Local module sources begin with `./` or `../`. |
+
+Measured on the repositories of section 9 (12 workers): terraform-aws-rds went from 1 dataset
+(`database://{var.identifier}`) to 17 named by engine (`postgres://complete-postgresql`), the S3 Tables of
+terraform-aws-s3-bucket from `s3tables://{each.value.namespace}.{coalesce}` to `example_namespace.table1..3`,
+cloudposse/terraform-aws-glue gained its two flows; terraform-google-bigquery is unchanged (its examples use
+registry sources). Cloud Foundation Fabric instantiates 42 module directories 127 times; `gs://{var.name}/`
+became four buckets such as `gs://{var.prefix}-anonymized-data/`. A first version that enumerated each root
+module's whole call tree doubled Fabric's scan time (2.4 s to 4.8 s), every worker evaluating most modules;
+enumerating only the calls on paths to the directory asked about brought it to 2.8-3.1 s, the cost of the 85
+additional module evaluations.
+
+### ADR-30: Module instances, as Terraform evaluates them
+*Context:* a reusable module names its resources from variables (`bucket = "raw-${var.env}"`), so evaluated per
+directory it only yields templates, while the repository says what is deployed: `envs/prod` calls it with
+`env = "prod"`. *Decision:* the Terraform index keeps the call graph of local sources (built from the files that
+mention a `module` block). A directory with callers is a child module whose instances are the call instances
+reaching it from root modules (`for_each` / `count` of every call on the way, a prefix of the address); other
+directories, and those reachable only through cycles, are root modules. Symbols are keyed by instance: a
+variable is the call's argument evaluated in the caller (`tfvars` only for root modules), else the default,
+converted to the type (`optional()` defaults, `nullable`); `module.<name>` is the object of the child's outputs,
+keyed or listed like the call. An argument that is unknown keeps the child's name (`{var.id}`, not the
+caller's `{each.key}`): it is read in the module's code. In a called instance, a `for_each` / `count` known to
+be empty creates nothing - the caller decided. Extractors and the schema provider evaluate a child module's
+files once per instance (the provider is `prepare`d with the scan's files to see the callers); findings carry
+the absolute address and the root module, and their unit is both. The cache traces the instances of the
+directory a file asks about, so a new call elsewhere re-extracts exactly the modules it instantiates; files
+without resources (variables, outputs, calls) never ask. *Consequences:* child modules name concrete
+datasets per environment; a module scanned on its own still shows its templates; registry and git modules
+stay unknown (`{module.vpc.vpc_id}`); a module directory has at most 64 instances.
+
+### ADR-31: Unknown feature flags are taken as enabled
+*Context:* modules guard resources and outputs with flags (`local.enabled ? aws_glue_catalog_database.this[0].name
+: ""`) that come from registry modules or required variables, so the values every other module receives were
+unknown, rendered `{expr}`. *Decision:* a conditional whose condition is unknown evaluates to its branches when
+they agree, to the non-empty one when the other is empty (`""`, `null`, `[]`, `{}`), else to an unknown named
+after the condition's first operand (`{var.prefix}`, not `{expr}`). *Consequences:* consistent with an unknown
+`count`, which already declares one instance: the scanner reports what the configuration can deploy, and a
+placeholder names the variable a reader would look up.

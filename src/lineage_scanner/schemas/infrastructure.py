@@ -7,12 +7,14 @@ become definitions, resolved with the repository's other relations. See
 
 Terraform declarations are evaluated against their module - every ``.tf`` file of the directory and its
 auto-loaded ``.tfvars`` - so ``dataset_id = google_bigquery_dataset.mart.dataset_id`` and
-``schema = file("${path.module}/schemas/trades.json")`` resolve.
+``schema = file("${path.module}/schemas/trades.json")`` resolve. Prepared with the scan's files, the provider
+sees how modules call each other: a child module's tables are declared once per call instance, named by the
+call's arguments (``dataset_id = var.dataset``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -28,6 +30,7 @@ from lineage_scanner.analysis.iac.tables import (
 )
 from lineage_scanner.analysis.iac.terraform import (
     Evaluator,
+    ModuleInstance,
     TerraformIndex,
     TerraformSymbols,
     Value,
@@ -52,11 +55,21 @@ class InfrastructureSchemaProvider(SchemaProvider):
     def __init__(self, analyzer: SqlAnalyzer | None = None) -> None:
         self._analyzer = analyzer or SqlAnalyzer()
         self._modules: dict[tuple[Path, str], TerraformIndex] = {}
+        self._repository: TerraformIndex | None = None
+        self._prepared: frozenset[str] = frozenset()
+        self._pending: Sequence[SourceFile] = ()
 
     def supports(self, file: SourceFile) -> bool:
         if file.language is Language.HCL:  # .tfvars too: they change what the module's tables evaluate to
             return is_terraform_file(file.relative_path)
         return file.language in {Language.YAML, Language.JSON}
+
+    def prepare(self, files: Sequence[SourceFile]) -> None:
+        """Remember the scan's Terraform files: the repository index is built when a table first needs it."""
+        terraform = [f for f in files if f.language is Language.HCL and is_terraform_file(f.relative_path)]
+        paths = frozenset(f.relative_path for f in terraform)
+        if paths != self._prepared:
+            self._prepared, self._pending, self._repository = paths, terraform, None
 
     def collect(self, file: SourceFile, content: str) -> SchemaFacts:
         facts = SchemaFacts()
@@ -90,11 +103,13 @@ class InfrastructureSchemaProvider(SchemaProvider):
     ) -> Iterator[TableDefinition]:
         if file.language is Language.HCL:
             if any(kind in content for kind in TERRAFORM_TABLE_TYPES):
-                evaluator = Evaluator(symbols or self._module(file), directory_of(file.relative_path))
-                for resource in resources(parse(content), evaluator, TERRAFORM_TABLE_TYPES):
-                    table = terraform_table(resource)
-                    if table is not None:
-                        yield table
+                symbols = symbols or self._module(file)
+                body = parse(content)
+                for module in symbols.instances(directory_of(file.relative_path)):
+                    for resource in resources(body, Evaluator(symbols, module), TERRAFORM_TABLE_TYPES):
+                        table = terraform_table(resource)
+                        if table is not None:
+                            yield table
             return
         if not any(hint in content for hint in _DOCUMENT_HINTS):
             return
@@ -109,7 +124,18 @@ class InfrastructureSchemaProvider(SchemaProvider):
                     yield table
 
     def _module(self, file: SourceFile) -> TerraformIndex:
-        """The evaluated Terraform module (directory) of ``file``, read from disk once per directory."""
+        """The repository's Terraform modules when prepared with the scan's files, else the module (directory)
+        of ``file`` alone, read from disk once per directory."""
+        if file.relative_path in self._prepared:
+            if self._repository is None:
+                sources = []
+                for item in self._pending:
+                    try:
+                        sources.append((item.relative_path, item.read_text()))
+                    except OSError:
+                        continue
+                self._repository = TerraformIndex.build(file.root, sources)
+            return self._repository
         root, directory = file.root, directory_of(file.relative_path)
         key = (root, directory)
         if key not in self._modules:
@@ -135,8 +161,11 @@ class _Reads:
         self._symbols = symbols
         self.paths: list[str] = []
 
-    def symbol(self, directory: str, address: str) -> Value:
-        return self._symbols.symbol(directory, address)
+    def instances(self, directory: str) -> tuple[ModuleInstance, ...]:
+        return self._symbols.instances(directory)
+
+    def symbol(self, module: str, address: str) -> Value:
+        return self._symbols.symbol(module, address)
 
     def read(self, path: str) -> str | None:
         content = self._symbols.read(path)

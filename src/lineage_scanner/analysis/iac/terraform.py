@@ -7,10 +7,18 @@ source - every ``for_each`` / ``count`` instance - into plain values. Extractors
 evaluate a file's expressions with an :class:`Evaluator` bound to that index, so references across the files
 of a module resolve.
 
-Whatever stays unknown (a variable without default, an attribute the provider computes, ``module.x.y``) is an
-:class:`Unknown`; inside strings it renders as ``{var.env}``, the placeholder convention of dataset names, so
-``"raw-${var.env}"`` names the dynamic dataset ``raw-{var.env}``. Module calls are not instantiated: a child
-module's variables keep their defaults.
+Modules are instantiated the way Terraform does it. A directory that another one calls with a local
+``module`` block (``source = "../modules/lake"``) is a child module; every other directory is a root module.
+Each call - each ``for_each`` / ``count`` instance of it - is a :class:`ModuleInstance` whose variables are the
+call's arguments, evaluated in the caller (``tfvars`` apply to root modules only), converted to the variable's
+type: ``optional()`` attributes get their defaults, ``nullable = false`` turns ``null`` into the default.
+``module.lake.bucket`` evaluates the child's ``output`` in that instance, so references cross module
+boundaries both ways. Symbols are looked up by instance (:attr:`ModuleInstance.key`; a directory names its
+root instance) and extractors evaluate a child module's files once per instance.
+
+Whatever stays unknown (a variable without default, an attribute the provider computes, the outputs of a
+registry module) is an :class:`Unknown`; inside strings it renders as ``{var.env}``, the placeholder convention
+of dataset names, so ``"raw-${var.env}"`` names the dynamic dataset ``raw-{var.env}``.
 """
 
 from __future__ import annotations
@@ -20,8 +28,9 @@ import hashlib
 import json
 import posixpath
 import re
+from collections import deque
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
@@ -57,8 +66,36 @@ _MAX_INSTANCES: Final = 64
 _MAX_FILE_BYTES: Final = 2 * 1024 * 1024
 _MAX_DEPTH: Final = 64
 _MAX_LISTING: Final = 5000
+_MAX_MODULE_INSTANCES: Final = 64  # instances of one module directory (over all its callers)
+_MAX_TREE: Final = 512  # module instances visited below one root module
+_MAX_NESTING: Final = 8
 _LABEL: Final = re.compile(r"[^\w.\-]+")
 _AUTO_VARS: Final = re.compile(r"(?:^terraform\.tfvars|\.auto\.tfvars)$")
+_MODULE_BLOCK: Final = re.compile(r"""(?m)^[ \t]*module[ \t]+["\w]""")
+_KEY_SEPARATOR: Final = "\x1f"
+_META_ARGUMENTS: Final = frozenset({"source", "version", "providers", "count", "for_each", "depends_on"})
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleInstance:
+    """A module as Terraform instantiates it: a root module, or a child module called by a ``module`` block.
+
+    ``address`` is the module path below the root module in ``root`` (``module.lake["eu"].module.tables``);
+    it is empty for the root module itself.
+    """
+
+    directory: str
+    root: str
+    address: str = ""
+
+    @classmethod
+    def root_of(cls, directory: str) -> ModuleInstance:
+        return cls(directory, directory)
+
+    @property
+    def key(self) -> str:
+        """What symbols of the instance are looked up by: the directory of a root module, else root and address."""
+        return f"{self.root}{_KEY_SEPARATOR}{self.address}" if self.address else self.directory
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,12 +112,15 @@ type Value = str | int | float | bool | list[Value] | dict[str, Value] | Unknown
 
 
 class TerraformSymbols(Protocol):
-    """What evaluation needs from the repository: module symbols, and the files ``file()`` / ``fileset()`` see.
+    """What evaluation needs from the repository: module instances, their symbols, the files ``file()`` reads.
 
-    Paths are relative to the repository root.
+    ``module`` is a :attr:`ModuleInstance.key` (a directory names its root instance); paths are relative to the
+    repository root.
     """
 
-    def symbol(self, directory: str, address: str) -> Value: ...
+    def instances(self, directory: str) -> tuple[ModuleInstance, ...]: ...
+
+    def symbol(self, module: str, address: str) -> Value: ...
 
     def read(self, path: str) -> str | None: ...
 
@@ -123,23 +163,29 @@ class _Namespace:
     symbolic: bool  # resolves through the module's symbols (``var.x``, ``local.x``, ``<type>.<name>``)
 
 
-_SYMBOL_ROOTS: Final = {"var": 1, "local": 1, "data": 2}  # attribute steps after the root forming one symbol
-_UNKNOWN_ROOTS: Final = frozenset({"module", "self", "terraform", "count", "each"})
+_SYMBOL_ROOTS: Final = {"var": 1, "local": 1, "data": 2, "module": 1}  # attribute steps forming one symbol
+_UNKNOWN_ROOTS: Final = frozenset({"self", "terraform", "count", "each"})
 
 
 class Evaluator:
-    """Evaluates expressions of one module (``directory``) with optional local bindings."""
+    """Evaluates expressions of one module instance (a directory: its root instance) with local bindings."""
 
-    __slots__ = ("_bindings", "_depth", "directory", "symbols")
+    __slots__ = ("_bindings", "_depth", "instance", "symbols")
 
-    def __init__(self, symbols: TerraformSymbols, directory: str, bindings: Mapping[str, Value] | None = None) -> None:
+    def __init__(
+        self, symbols: TerraformSymbols, module: ModuleInstance | str, bindings: Mapping[str, Value] | None = None
+    ) -> None:
         self.symbols = symbols
-        self.directory = directory
+        self.instance = module if isinstance(module, ModuleInstance) else ModuleInstance.root_of(module)
         self._bindings: dict[str, Value] = dict(bindings or {})
         self._depth = 0
 
+    @property
+    def directory(self) -> str:
+        return self.instance.directory
+
     def bind(self, **names: Value) -> Evaluator:
-        return Evaluator(self.symbols, self.directory, {**self._bindings, **names})
+        return Evaluator(self.symbols, self.instance, {**self._bindings, **names})
 
     def text(self, expr: Expr | None) -> str:
         return render(self.evaluate(expr)) if expr is not None else ""
@@ -184,7 +230,7 @@ class Evaluator:
                 test = self.evaluate(condition)
                 if isinstance(test, bool):
                     return self.evaluate(then if test else otherwise)
-                return Unknown(_label(expr))
+                return _either(self.evaluate(then), self.evaluate(otherwise), condition)
             case Binary(operator, left, right):
                 return _binary(operator, self.evaluate(left), self.evaluate(right), expr)
             case Unary(operator, operand):
@@ -201,7 +247,8 @@ class Evaluator:
         if name in self._bindings:
             return self._bindings[name]
         if name == "path":
-            return {"module": self.directory or ".", "root": self.directory or ".", "cwd": self.directory or "."}
+            root = self.instance.root or "."
+            return {"module": self.directory or ".", "root": root, "cwd": root}
         if name in _UNKNOWN_ROOTS:
             return Unknown(name)
         return _Namespace(name, symbolic=True)
@@ -213,7 +260,7 @@ class Evaluator:
             steps = _SYMBOL_ROOTS.get(root, 1)
             if path.count(".") < steps:
                 return _Namespace(path, symbolic=True)
-            return self.symbols.symbol(self.directory, path)
+            return self.symbols.symbol(self.instance.key, path)
         if isinstance(target, Mapping):
             return target[name] if name in target else Unknown(_label(expr))
         if isinstance(target, list) and len(target) == 1 and isinstance(target[0], Mapping):  # block lists
@@ -318,7 +365,7 @@ class Evaluator:
             return base64.b64encode(content.encode()).decode()
         if name == "templatefile":
             variables = values[1] if len(values) > 1 and isinstance(values[1], dict) else {}
-            scope = Evaluator(self.symbols, self.directory, variables)
+            scope = Evaluator(self.symbols, self.instance, variables)
             return render(scope.evaluate(parse_template(content)))
         return content
 
@@ -426,8 +473,31 @@ def _binary(operator: str, left: Value, right: Value, expr: Expr) -> Value:
     return Unknown(_label(expr))
 
 
+def _either(then: Value, otherwise: Value, condition: Expr) -> Value:
+    """A conditional whose condition is unknown.
+
+    Feature flags (``local.enabled ? aws_glue_catalog_database.this[0].name : ""``) choose between a value and
+    nothing; like a resource whose ``count`` is unknown, the value is taken to exist. Two different values
+    are unknown, named by the condition.
+    """
+    if then == otherwise:
+        return then
+    if _empty(otherwise) and not _empty(then):
+        return then
+    if _empty(then) and not _empty(otherwise):
+        return otherwise
+    return Unknown(_label(condition))
+
+
+def _empty(value: Value) -> bool:
+    return value is None or value in ("", [], {})
+
+
 def _label(expr: Expr) -> str:
-    """A short name for an expression whose value is unknown (``var.env``, ``lookup()``)."""
+    """A short name for an expression whose value is unknown (``var.env``, ``lookup()``).
+
+    Operators are named by their first operand with a name: ``var.prefix == null`` is ``var.prefix``.
+    """
     match expr:
         case Variable(name):
             return name
@@ -439,6 +509,12 @@ def _label(expr: Expr) -> str:
             return _label(target)
         case Call(name, _, _):
             return f"{name.rsplit('::', 1)[-1]}()"
+        case Binary(_, left, right):
+            return next((label for label in map(_label, (left, right)) if label != "expr"), "expr")
+        case Unary(_, operand):
+            return _label(operand)
+        case Conditional(condition, _, _):
+            return _label(condition)
     return "expr"
 
 
@@ -612,23 +688,61 @@ _RENDERING: Final = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
+class _Variable:
+    default: Expr | None  # ``None``: the variable is required (``default = null`` is a literal)
+    type: Expr | None
+    nullable: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _Call:
+    """A ``module`` block, and the directory its local ``source`` names (``None``: registry, git ...)."""
+
+    block: Block
+    directory: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class _Declarations:
     """What the files of one module declare, unevaluated."""
 
-    variables: dict[str, Expr | None]
-    locals: dict[str, Expr]
-    blocks: dict[str, Block]  # ``aws_s3_bucket.raw`` / ``data.aws_s3_bucket.raw``
+    variables: dict[str, _Variable] = field(default_factory=dict)
+    tfvars: dict[str, Expr] = field(default_factory=dict)  # terraform.tfvars / *.auto.tfvars: root modules only
+    locals: dict[str, Expr] = field(default_factory=dict)
+    blocks: dict[str, Block] = field(default_factory=dict)  # ``aws_s3_bucket.raw`` / ``data.aws_s3_bucket.raw``
+    calls: dict[str, _Call] = field(default_factory=dict)
+    outputs: dict[str, Expr] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _Instantiation:
+    """How a child module instance is called: by which block of which parent, under which instance key."""
+
+    instance: ModuleInstance
+    key: Value  # the call's ``for_each`` key / ``count`` index; ``None`` for a single instance
+    scope: Evaluator  # the parent, ``each`` / ``count`` bound: evaluates the call's arguments
+    block: Block
 
 
 class _ModuleEvaluation:
-    """Evaluates module symbols on demand (memoised; cycles and missing symbols evaluate to unknown)."""
+    """Module instances and their symbols, evaluated on demand (memoised; cycles evaluate to unknown)."""
 
-    def __init__(self, sources: Mapping[str, Sequence[tuple[str, str]]], reader: FileReader) -> None:
+    def __init__(
+        self, sources: Mapping[str, Sequence[tuple[str, str]]], calls: Mapping[str, Sequence[str]], reader: FileReader
+    ) -> None:
         self._sources = sources
         self._reader = reader
+        self._callers: dict[str, set[str]] = {}
+        for caller, children in calls.items():
+            for child in children:
+                if child in sources and child != caller:
+                    self._callers.setdefault(child, set()).add(caller)
         self._declarations: dict[str, _Declarations | None] = {}
         self._values: dict[tuple[str, str], Value] = {}
         self._active: set[tuple[str, str]] = set()
+        self._instances: dict[str, tuple[ModuleInstance, ...]] = {}
+        self._called: dict[tuple[str, str], tuple[_Instantiation, ...]] = {}
+        self._instantiations: dict[str, _Instantiation] = {}
 
     def read(self, path: str) -> str | None:
         return self._reader.read(path)
@@ -636,15 +750,117 @@ class _ModuleEvaluation:
     def files(self, directory: str) -> tuple[str, ...]:
         return self._reader.files(directory)
 
-    def symbol(self, directory: str, address: str) -> Value:
-        key = (directory, address)
+    # ----------------------------------------------------------- instances
+    def instances(self, directory: str) -> tuple[ModuleInstance, ...]:
+        """The instances of the module in ``directory``: one per call instance reaching it from a root module.
+
+        A directory no other module calls is a root module (its one instance). So is a directory reached only
+        through a cycle of calls, which Terraform rejects. Only the calls on paths to ``directory`` are
+        evaluated.
+        """
+        if directory not in self._instances:
+            callers = self._callers_above(directory)
+            towards = callers | {directory}
+            found: list[ModuleInstance] = []
+            for root in sorted(d for d in callers if d not in self._callers):
+                found.extend(i for i in self._walk(ModuleInstance.root_of(root), towards) if i.directory == directory)
+            self._instances[directory] = tuple(found[:_MAX_MODULE_INSTANCES]) or (ModuleInstance.root_of(directory),)
+        return self._instances[directory]
+
+    def _callers_above(self, directory: str) -> set[str]:
+        """The modules whose calls lead to ``directory``, directly or through other modules."""
+        seen: set[str] = set()
+        queue = deque([directory])
+        while queue:
+            for caller in self._callers.get(queue.popleft(), ()):
+                if caller not in seen and caller != directory:
+                    seen.add(caller)
+                    queue.append(caller)
+        return seen
+
+    def _walk(self, root: ModuleInstance, towards: Container[str]) -> list[ModuleInstance]:
+        """The instances below ``root`` (depth first) of the calls whose module is in ``towards``."""
+        found: list[ModuleInstance] = []
+        stack = [root]
+        while stack and len(found) < _MAX_TREE:
+            instance = stack.pop()
+            found.append(instance)
+            declarations = self._module(instance.directory)
+            for name, call in reversed(list(declarations.calls.items()) if declarations is not None else []):
+                if call.directory in towards:
+                    stack.extend(reversed([called.instance for called in self._called_by(instance, name)]))
+        return found
+
+    def _called_by(self, parent: ModuleInstance, name: str) -> tuple[_Instantiation, ...]:
+        """The instances of call ``module.<name>`` of ``parent`` (none for registry or git sources)."""
+        memo = (parent.key, name)
+        if memo in self._called:
+            return self._called[memo]
+        self._called[memo] = ()  # a call whose for_each / count refers to itself sees no instances
+        declarations = self._module(parent.directory)
+        call = declarations.calls.get(name) if declarations is not None else None
+        ancestry = self._ancestry(parent)
+        if call is None or call.directory not in self._sources or call.directory in ancestry:
+            return ()  # a registry / git source, or a cycle
+        if len(ancestry) > _MAX_NESTING:
+            return ()
+        assert call.directory is not None
+        prefix = f"{parent.address}." if parent.address else ""
+        found = tuple(
+            _Instantiation(ModuleInstance(call.directory, parent.root, f"{prefix}module.{name}{_index(key)}"),
+                           key, scope, call.block)
+            for key, scope in instances_of(call.block, Evaluator(self, parent))
+        )  # fmt: skip
+        self._instantiations.update((called.instance.key, called) for called in found)
+        self._called[memo] = found
+        return found
+
+    def _ancestry(self, instance: ModuleInstance) -> list[str]:
+        """The directories of an instance and of the instances that called it, up to its root module."""
+        directories = [instance.directory]
+        called = self._instantiations.get(instance.key) if instance.address else None
+        while called is not None:
+            instance = called.scope.instance
+            directories.append(instance.directory)
+            called = self._instantiations.get(instance.key) if instance.address else None
+        return directories
+
+    def _instantiation(self, key: str) -> _Instantiation | None:
+        """The call of an instance key, found by following its address from the root module (a fresh index)."""
+        if key in self._instantiations:
+            return self._instantiations[key]
+        root, _, address = key.partition(_KEY_SEPARATOR)
+        current = ModuleInstance.root_of(root)
+        while True:
+            declarations = self._module(current.directory)
+            prefix = f"{current.address}." if current.address else ""
+            step = next((
+                called
+                for name in (declarations.calls if declarations is not None else ())
+                if address.startswith(f"{prefix}module.{name}")
+                for called in self._called_by(current, name)
+                if address == called.instance.address or address.startswith(f"{called.instance.address}.")
+            ), None)  # fmt: skip
+            if step is None or step.instance.address == address:
+                return step
+            current = step.instance
+
+    def _instance(self, key: str) -> ModuleInstance | None:
+        if _KEY_SEPARATOR not in key:
+            return ModuleInstance.root_of(key)
+        called = self._instantiation(key)
+        return called.instance if called is not None else None
+
+    # ------------------------------------------------------------- symbols
+    def symbol(self, module: str, address: str) -> Value:
+        key = (module, address)
         if key in self._values:
             return self._values[key]
         if key in self._active:
             return Unknown(address)
         self._active.add(key)
         try:
-            value = self._evaluate(directory, address)
+            value = self._evaluate(module, address)
         finally:
             self._active.discard(key)
         self._values[key] = value
@@ -657,30 +873,152 @@ class _ModuleEvaluation:
             self._declarations[directory] = _declare(files) if files is not None else None
         return self._declarations[directory]
 
-    def _evaluate(self, directory: str, address: str) -> Value:
-        declarations = self._module(directory)
-        if declarations is None:
+    def _evaluate(self, module: str, address: str) -> Value:
+        instance = self._instance(module)
+        declarations = self._module(instance.directory) if instance is not None else None
+        if instance is None or declarations is None:
             return Unknown(address)
-        evaluator = Evaluator(self, directory)
+        evaluator = Evaluator(self, instance)
         kind, _, name = address.partition(".")
         if kind == "var":
-            default = declarations.variables.get(name)
-            return evaluator.evaluate(default) if default is not None else Unknown(address)
-        if kind == "local":
-            expr = declarations.locals.get(name)
+            return self._variable(instance, declarations, name)
+        if kind in {"local", "output"}:
+            expr = (declarations.locals if kind == "local" else declarations.outputs).get(name)
             return evaluator.evaluate(expr) if expr is not None else Unknown(address)
+        if kind == "module":
+            return self._outputs(instance, name)
         block = declarations.blocks.get(address)
         if block is None:
             return Unknown(address)
         instances = list(instances_of(block, evaluator))
-        if not instances:
-            return Unknown(address)
+        if not instances:  # none in this instance of the module
+            return {} if "for_each" in block.body.attributes else []
         attributes = [(key, Node(block.body, scope, address).value_tree()) for key, scope in instances]
         if "for_each" in block.body.attributes:
             return {render(key): value for key, value in attributes}
         if "count" in block.body.attributes:
             return [value for _, value in attributes]
         return attributes[0][1]
+
+    def _variable(self, instance: ModuleInstance, declarations: _Declarations, name: str) -> Value:
+        """The call's argument (``tfvars`` for a root module), else the default - converted to the type."""
+        given: tuple[Value] | None = None
+        called = self._instantiation(instance.key) if instance.address else None
+        if called is not None and name not in _META_ARGUMENTS and name in called.block.body.attributes:
+            argument = called.scope.evaluate(called.block.body.attributes[name].expr)
+            given = (Unknown(f"var.{name}") if isinstance(argument, Unknown) else argument,)  # the module's name
+        elif not instance.address and name in declarations.tfvars:
+            given = (Evaluator(self, instance).evaluate(declarations.tfvars[name]),)
+        variable = declarations.variables.get(name)
+        if variable is None:
+            return given[0] if given is not None else Unknown(f"var.{name}")
+        if given is None or (given[0] is None and not variable.nullable):
+            if variable.default is None:
+                return Unknown(f"var.{name}")
+            given = (Evaluator(self, instance).evaluate(variable.default),)
+        if variable.type is None:
+            return given[0]
+        return conform(given[0], variable.type, Evaluator(self, instance))
+
+    def _outputs(self, parent: ModuleInstance, name: str) -> Value:
+        """``module.<name>``: the outputs of the call's instances, keyed or listed as its ``for_each`` / ``count``."""
+        called = self._called_by(parent, name)
+        if not called:
+            return Unknown(f"module.{name}")
+        objects = [(c.key, self._outputs_of(c.instance)) for c in called]
+        if "for_each" in called[0].block.body.attributes:
+            return {render(key): value for key, value in objects}
+        if "count" in called[0].block.body.attributes:
+            return [value for _, value in objects]
+        return objects[0][1]
+
+    def _outputs_of(self, instance: ModuleInstance) -> Value:
+        declarations = self._module(instance.directory)
+        names = declarations.outputs if declarations is not None else {}
+        return {name: self.symbol(instance.key, f"output.{name}") for name in names}
+
+
+def conform(value: Value, constraint: Expr, evaluator: Evaluator) -> Value:
+    """A value converted to a variable's type constraint, as far as names can depend on it.
+
+    Attributes declared ``optional(type, default)`` that are absent or ``null`` get their default (``null``
+    without one), also in nested objects, maps, lists and sets of objects; primitive types convert.
+    """
+    if value is None or isinstance(value, Unknown):
+        return value
+    match constraint:
+        case Call("object", (ObjectExpr(items),)) if isinstance(value, dict):
+            converted = dict(value)
+            for key, declared in items:
+                name = key.value if isinstance(key, Literal) else key.name if isinstance(key, Variable) else None
+                if not isinstance(name, str):
+                    continue
+                optional = isinstance(declared, Call) and declared.name == "optional" and bool(declared.args)
+                kind = declared.args[0] if optional and isinstance(declared, Call) else declared
+                if optional and converted.get(name) is None:
+                    assert isinstance(declared, Call)
+                    default = evaluator.evaluate(declared.args[1]) if len(declared.args) > 1 else None
+                    converted[name] = conform(default, kind, evaluator)
+                elif name in converted:
+                    converted[name] = conform(converted[name], kind, evaluator)
+            return converted
+        case Call("map", (element,)) if isinstance(value, dict):
+            return {key: conform(item, element, evaluator) for key, item in value.items()}
+        case Call("list" | "set", (element,)) if isinstance(value, list):
+            return [conform(item, element, evaluator) for item in value]
+        case Call("tuple", (TupleExpr(elements),)) if isinstance(value, list):
+            return [conform(item, element, evaluator) for item, element in zip(value, elements, strict=False)] + (
+                value[len(elements) :])  # fmt: skip
+        case Variable("string") if isinstance(value, bool | int | float):
+            return render(value)
+        case Variable("number") if isinstance(value, str):
+            return _number(value)
+        case Variable("bool") if value in ("true", "false"):
+            return value == "true"
+    return value
+
+
+def _number(text: str) -> Value:
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
+
+def module_source(directory: str, block: Block) -> str | None:
+    """The directory a ``module`` block calls, relative to the repository root: local sources only.
+
+    Terraform reads ``./`` and ``../`` paths as local; registry addresses, git, HTTP and absolute paths name
+    code outside the repository.
+    """
+    attribute = block.body.attributes.get("source")
+    if attribute is None or not isinstance(attribute.expr, Literal) or not isinstance(attribute.expr.value, str):
+        return None
+    source = attribute.expr.value.replace("\\", "/")
+    if not source.startswith(("./", "../")):
+        return None
+    path = posixpath.normpath(posixpath.join(directory or ".", source))
+    if path == ".." or path.startswith("../"):
+        return None
+    return "" if path == "." else path
+
+
+def _call_graph(sources: Mapping[str, Sequence[tuple[str, str]]]) -> dict[str, tuple[str, ...]]:
+    """The directories each module calls by local sources (only files that mention a ``module`` are parsed)."""
+    graph: dict[str, tuple[str, ...]] = {}
+    for directory, files in sources.items():
+        called = [
+            source
+            for path, content in files if path.endswith(".tf") and _MODULE_BLOCK.search(content)
+            for block in parse(content).blocks_of("module")
+            if (source := module_source(directory, block)) is not None
+        ]  # fmt: skip
+        if called:
+            graph[directory] = tuple(dict.fromkeys(called))
+    return graph
 
 
 class FileReader:
@@ -729,18 +1067,26 @@ class FileReader:
 
 
 class TerraformIndex:
-    """The Terraform modules of a repository and their symbols (picklable; shipped to worker processes).
+    """The Terraform modules of a repository, how they call each other, and their symbols (picklable; shipped
+    to worker processes).
 
-    The index holds the modules' sources; a module is parsed and evaluated, once per process, when a symbol
-    of it is first asked for - most modules of a large repository never are.
+    The index holds the modules' sources and the call graph of local ``module`` sources; a module is parsed
+    and evaluated, once per process, when a symbol of it is first asked for - most modules of a large
+    repository never are.
     """
 
-    __slots__ = ("_evaluation", "_sources", "root")
+    __slots__ = ("_calls", "_evaluation", "_sources", "root")
 
-    def __init__(self, root: str = "", sources: Mapping[str, Sequence[tuple[str, str]]] | None = None) -> None:
+    def __init__(
+        self,
+        root: str = "",
+        sources: Mapping[str, Sequence[tuple[str, str]]] | None = None,
+        calls: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
         self.root = root
         self._sources: dict[str, tuple[tuple[str, str], ...]] = {d: tuple(f) for d, f in (sources or {}).items()}
-        self._evaluation = _ModuleEvaluation(self._sources, FileReader(root))
+        self._calls = {d: tuple(c) for d, c in (calls if calls is not None else _call_graph(self._sources)).items()}
+        self._evaluation = _ModuleEvaluation(self._sources, self._calls, FileReader(root))
 
     @classmethod
     def build(cls, root: str | Path, files: Iterable[tuple[str, str]]) -> TerraformIndex:
@@ -754,15 +1100,20 @@ class TerraformIndex:
     def __len__(self) -> int:
         return len(self._sources)
 
-    def __getstate__(self) -> tuple[str, dict[str, tuple[tuple[str, str], ...]]]:
-        return self.root, self._sources
+    def __getstate__(self) -> tuple[str, dict[str, tuple[tuple[str, str], ...]], dict[str, tuple[str, ...]]]:
+        return self.root, self._sources, self._calls
 
-    def __setstate__(self, state: tuple[str, dict[str, tuple[tuple[str, str], ...]]]) -> None:
-        self.root, self._sources = state
-        self._evaluation = _ModuleEvaluation(self._sources, FileReader(self.root))
+    def __setstate__(
+        self, state: tuple[str, dict[str, tuple[tuple[str, str], ...]], dict[str, tuple[str, ...]]]
+    ) -> None:
+        self.root, self._sources, self._calls = state
+        self._evaluation = _ModuleEvaluation(self._sources, self._calls, FileReader(self.root))
 
-    def symbol(self, directory: str, address: str) -> Value:
-        return self._evaluation.symbol(directory, address)
+    def instances(self, directory: str) -> tuple[ModuleInstance, ...]:
+        return self._evaluation.instances(directory)
+
+    def symbol(self, module: str, address: str) -> Value:
+        return self._evaluation.symbol(module, address)
 
     def read(self, path: str) -> str | None:
         return self._evaluation.read(path)
@@ -772,28 +1123,33 @@ class TerraformIndex:
 
 
 def _declare(files: Iterable[tuple[str, str]]) -> _Declarations:
-    variables: dict[str, Expr | None] = {}
-    local_values: dict[str, Expr] = {}
-    blocks: dict[str, Block] = {}
-    tfvars: list[Body] = []
+    declarations = _Declarations()
     for path, content in files:
         body = parse(content)
         if not path.endswith(".tf"):
-            tfvars.append(body)
+            declarations.tfvars.update({name: a.expr for name, a in body.attributes.items()})
             continue
         for block in body.blocks:
-            if block.type == "variable" and block.labels:
-                default = block.body.attributes.get("default")
-                variables[block.labels[0]] = default.expr if default else None
+            label = block.labels[0] if block.labels else ""
+            attributes = block.body.attributes
+            if block.type == "variable" and label:
+                default, constraint, nullable = (attributes.get(k) for k in ("default", "type", "nullable"))
+                declarations.variables[label] = _Variable(
+                    default.expr if default else None,
+                    constraint.expr if constraint else None,
+                    nullable is None or nullable.expr != Literal(False),
+                )
             elif block.type == "locals":
-                local_values.update({name: a.expr for name, a in block.body.attributes.items()})
+                declarations.locals.update({name: a.expr for name, a in attributes.items()})
             elif block.type == "resource" and len(block.labels) >= 2:
-                blocks[f"{block.labels[0]}.{block.labels[1]}"] = block
+                declarations.blocks[f"{block.labels[0]}.{block.labels[1]}"] = block
             elif block.type == "data" and len(block.labels) >= 2:
-                blocks[f"data.{block.labels[0]}.{block.labels[1]}"] = block
-    for body in tfvars:  # terraform.tfvars / *.auto.tfvars override defaults
-        variables.update({name: a.expr for name, a in body.attributes.items()})
-    return _Declarations(variables, local_values, blocks)
+                declarations.blocks[f"data.{block.labels[0]}.{block.labels[1]}"] = block
+            elif block.type == "module" and label:
+                declarations.calls[label] = _Call(block, module_source(directory_of(path), block))
+            elif block.type == "output" and label and "value" in attributes:
+                declarations.outputs[label] = attributes["value"].expr
+    return declarations
 
 
 # ------------------------------------------------------------------ resources
@@ -811,11 +1167,14 @@ def directory_of(path: str) -> str:
 
 
 def instances_of(block: Block, evaluator: Evaluator) -> Iterator[tuple[Value, Evaluator]]:
-    """One evaluator per instance of a resource: ``for_each`` binds ``each``, ``count`` binds ``count``.
+    """One evaluator per instance of a resource or module call: ``for_each`` binds ``each``, ``count`` binds
+    ``count``.
 
-    A collection that is unknown or empty - ``for_each = var.tables`` with a ``{}`` default, ``count = 0`` -
-    yields one instance with unknown bindings: the caller of the module decides, and the resource is declared.
+    A collection that is unknown yields one instance with unknown bindings. So does an empty one -
+    ``for_each = var.tables`` with a ``{}`` default, ``count = 0`` - in a module nobody calls: its caller
+    decides, and the resource is declared. In a called instance the caller has decided: there are none.
     """
+    called = bool(evaluator.instance.address)
     for_each = block.body.attributes.get("for_each")
     if for_each is not None:
         collection = evaluator.evaluate(for_each.expr)
@@ -825,6 +1184,8 @@ def instances_of(block: Block, evaluator: Evaluator) -> Iterator[tuple[Value, Ev
         elif isinstance(collection, list):
             items = [(render(item), item) for item in collection]
         if not items:
+            if called and isinstance(collection, dict | list):
+                return
             unknown: dict[str, Value] = {"key": Unknown("each.key"), "value": Unknown("each.value")}
             yield Unknown("each.key"), evaluator.bind(each=unknown)
             return
@@ -838,9 +1199,18 @@ def instances_of(block: Block, evaluator: Evaluator) -> Iterator[tuple[Value, Ev
             for index in range(min(number, _MAX_INSTANCES)):
                 yield index, evaluator.bind(count={"index": index})
             return
+        if called and isinstance(number, int):
+            return
         yield Unknown("count.index"), evaluator.bind(count={"index": Unknown("count.index")})
         return
     yield None, evaluator
+
+
+def _index(key: Value) -> str:
+    """An instance key as addresses write it: ``["eu"]``, ``[0]``; nothing for a block without instances."""
+    if key is None:
+        return ""
+    return f"[{json.dumps(key) if isinstance(key, str) else render(key)}]"
 
 
 class Node:
@@ -935,11 +1305,15 @@ class Resource:
     node: Node
 
     @property
+    def module(self) -> ModuleInstance:
+        return self.node.evaluator.instance
+
+    @property
     def address(self) -> str:
+        """The absolute address: module path, resource, instance key (``module.lake.aws_s3_bucket.raw["eu"]``)."""
         base = f"{self.type}.{self.name}" if self.mode == "resource" else f"data.{self.type}.{self.name}"
-        if self.key is None:
-            return base
-        return f"{base}[{json.dumps(self.key) if isinstance(self.key, str) else render(self.key)}]"
+        module = self.module.address
+        return f"{module}.{base}{_index(self.key)}" if module else f"{base}{_index(self.key)}"
 
     @property
     def line(self) -> int:

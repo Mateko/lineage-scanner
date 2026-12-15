@@ -7,7 +7,8 @@ files, files read by ``file()``). Hashing those facts into every cache key would
 one table or module changes. Instead the facts are wrapped in recording proxies; each query and a digest of its
 answer form the file's :class:`Trace`. A cached result is reused when re-asking the same queries of today's
 facts gives the same answers - *verifying traces*, the scheme of Shake and Ninja ("Build Systems a la Carte"),
-with early cutoff at the granularity of a single relation, import or Terraform symbol.
+with early cutoff at the granularity of a single relation, import or Terraform symbol. The instances of a
+Terraform module are a fact too: a new call of a child module elsewhere adds an instance to evaluate.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from collections.abc import Iterable
 from typing import Final
 
 from lineage_scanner.analysis.code.modules import ModuleResolver
-from lineage_scanner.analysis.iac.terraform import TerraformSymbols, Value
+from lineage_scanner.analysis.iac.terraform import ModuleInstance, TerraformSymbols, Value
 from lineage_scanner.analysis.iac.terraform import digest as value_digest
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaLookup
 from lineage_scanner.facts import RepositoryFacts, RepositoryFiles
@@ -25,6 +26,7 @@ from lineage_scanner.facts import RepositoryFacts, RepositoryFiles
 SCHEMA: Final = "schema"
 MODULE: Final = "module"
 TERRAFORM: Final = "terraform"
+INSTANCES: Final = "terraform-instances"
 FILE: Final = "file"
 LISTING: Final = "listing"
 
@@ -101,7 +103,7 @@ class TracedFiles:
 
 
 class TracedTerraform:
-    """:class:`TerraformSymbols` that record every symbol, file and directory listing they answer."""
+    """:class:`TerraformSymbols` that record every module instance, symbol, file and listing they answer."""
 
     __slots__ = ("_recorder", "_symbols")
 
@@ -109,9 +111,14 @@ class TracedTerraform:
         self._symbols = symbols
         self._recorder = recorder
 
-    def symbol(self, directory: str, address: str) -> Value:
-        value = self._symbols.symbol(directory, address)
-        self._recorder.record(TERRAFORM, f"{directory}\x00{address}", value_digest(value))
+    def instances(self, directory: str) -> tuple[ModuleInstance, ...]:
+        found = self._symbols.instances(directory)
+        self._recorder.record(INSTANCES, directory, _instances_digest(found))
+        return found
+
+    def symbol(self, module: str, address: str) -> Value:
+        value = self._symbols.symbol(module, address)
+        self._recorder.record(TERRAFORM, f"{module}\x00{address}", value_digest(value))
         return value
 
     def read(self, path: str) -> str | None:
@@ -156,14 +163,20 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
         callee, _, importer = query.partition("\x00")
         return facts.modules.resolve_callee(callee, importer or None) or ""
     if fact == TERRAFORM and facts.terraform is not None:
-        directory, _, address = query.partition("\x00")
-        return value_digest(facts.terraform.symbol(directory, address))
+        module, _, address = query.partition("\x00")
+        return value_digest(facts.terraform.symbol(module, address))
+    if fact == INSTANCES and facts.terraform is not None:
+        return _instances_digest(facts.terraform.instances(query))
     files = facts.files or facts.terraform
     if fact == FILE and files is not None:
         return _text_digest(files.read(query))
     if fact == LISTING and files is not None:
         return _text_digest("\n".join(files.files(query)))
     return None
+
+
+def _instances_digest(instances: Iterable[ModuleInstance]) -> str:
+    return _text_digest("\n".join(instance.key for instance in instances))
 
 
 def _text_digest(content: str | None) -> str:

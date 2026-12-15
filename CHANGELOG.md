@@ -72,8 +72,19 @@
   `AssetRef.namespace`, `passed_results`).
 - SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
   `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
+- Terraform module calls with local sources are instantiated: a called directory is evaluated once per call
+  instance (`for_each` / `count`, nested calls) with the call's arguments converted to the variable types
+  (`optional()` attribute defaults, `nullable = false`), `module.<name>.<output>` evaluates the child's outputs,
+  `path.root` names the root module. Findings carry `module.<name>...` addresses and `terraform_root_module`;
+  `TerraformSymbols.instances`, `ModuleInstance`; the cache traces a module's instances.
+- `SchemaProvider.prepare(files)`: an optional hook called with every file the provider supports before
+  `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
 
 ### Changed
+- Terraform: a conditional whose condition is unknown takes its non-empty branch when the other is empty
+  (`local.enabled ? x : ""`), and unknowns from operators are named by their operand (`{var.prefix}` instead of
+  `{expr}`). In a called module, a `for_each` / `count` known to be empty creates no instance.
+- `TerraformSymbols.symbol` takes a module instance key (a directory still names its root instance).
 - Detectors of declared workflow assets are named per framework (`airflow.inlet`, `dagster.outlet` ...).
 - Every schema provider that supports a file reads it (previously only the first).
 - Tables of query engines are named canonically everywhere: BigQuery `dataset.table` (project dropped), lower

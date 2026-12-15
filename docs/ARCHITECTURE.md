@@ -80,7 +80,7 @@ flowchart TB
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
-| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform` | Record the repository facts each file consults without the analyzers knowing |
+| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform` | Record the repository facts each file consults (relations, imports, Terraform symbols and module instances) without the analyzers knowing |
 | Parameter object | `facts.RepositoryFacts` | The facts computed before extraction travel together (composition root, worker pool, cache verification) |
 | Interpreter (language) | `analysis/iac/hcl.py` + `terraform.Evaluator` | A tolerant recursive-descent parser builds an AST; evaluation is a separate, total function (unknown values never raise) |
 | Repository | `cache.store.CacheStore` | Persistence behind a small interface; failures degrade to "no cache" |
@@ -221,8 +221,11 @@ extraction concern:
   interpolations may nest quotes) and a recursive-descent parser with precedence climbing. It never raises:
   an unreadable expression becomes `Raw`, a malformed line is skipped up to a bracket-matched line end.
 * `terraform.py` - evaluation. A module is a directory; `TerraformIndex` holds the sources of every module and
-  evaluates a module's symbols (variables with auto-loaded `tfvars`, locals, every instance of every resource)
-  the first time one is asked for, once per process. `Evaluator` resolves references through the index,
+  the call graph of local `module` sources, and evaluates symbols per `ModuleInstance` - a root module, or one
+  instance of a call (`module.lake["eu"]` below `envs/prod`) whose variables are the call's arguments,
+  converted to their types (`optional()` defaults) - the first time one is asked for, once per process.
+  `instances(directory)` evaluates only the calls on paths from root modules to that directory; an instance
+  key from a trace is resolved by following its address. `Evaluator` resolves references through the index,
   binds `each` / `count` / for-expression and splat variables, and implements the common built-in functions;
   file functions read through the index, confined to the repository. Unknown values are `Unknown(label)` and
   render as `{label}`, the dataset placeholder convention, so a name like `raw-{var.env}` stays visible.
@@ -265,7 +268,9 @@ flowchart LR
    `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
    seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned), `InfrastructureSchemaProvider`
    (tables and views declared in Terraform, CloudFormation and Kubernetes manifests) and explicit schema files.
-   Each relation carries a `SchemaOrigin`; the most trustworthy one wins (catalog > declared > inferred >
+   Every provider is first `prepare`d with all the files it supports, for formats whose files depend on each
+   other: the infrastructure provider builds the repository's Terraform index, so a child module's tables are
+   declared once per call instance, named by the call's arguments. Each relation carries a `SchemaOrigin`; the most trustworthy one wins (catalog > declared > inferred >
    documented), independent of file order.
 2. **Resolve.** Definitions are processed in dependency order (`graphlib`), each one's output columns computed
    with the catalog built so far, so `SELECT *` expands through chains of views and models. A few extra passes

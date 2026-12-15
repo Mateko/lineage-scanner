@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +25,12 @@ class SchemaProvider(ABC):
 
     @abstractmethod
     def supports(self, file: SourceFile) -> bool: ...
+
+    def prepare(self, files: Sequence[SourceFile]) -> None:  # noqa: B027 - optional hook, no-op by default
+        """Called before :meth:`inputs` and :meth:`collect` with every scanned file the provider supports.
+
+        For providers whose files depend on each other (Terraform modules calling modules).
+        """
 
     @abstractmethod
     def collect(self, file: SourceFile, content: str) -> SchemaFacts: ...

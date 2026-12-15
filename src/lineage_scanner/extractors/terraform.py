@@ -10,8 +10,10 @@ Every managed data store becomes a reference. Resources that carry SQL or move d
 * BigQuery jobs (query / load / extract / copy) and scheduled queries (data transfer configs);
 * Athena named queries, Snowflake tasks and pipes, Redshift Data statements.
 
-Findings of one resource instance share a unit (its address), so co-occurrence inference never pairs two
-resources.
+A child module - a directory other modules call with a local ``source`` - is evaluated once per call
+instance, with the call's arguments: ``module.lake.aws_s3_bucket.raw`` of ``envs/prod`` and of ``envs/dev``
+name the buckets each deploys. Findings of one resource instance share a unit (its root module and address),
+so co-occurrence inference never pairs two resources.
 """
 
 from __future__ import annotations
@@ -115,10 +117,15 @@ class TerraformExtractor(Extractor):
     def extract(self, file: SourceFile, content: str) -> ExtractionResult:
         result = self.new_result(file)
         findings = Findings(self, file, content, result)
-        evaluator = Evaluator(self._symbols(file, content), directory_of(file.relative_path))
-        for resource in resources(parse(content), evaluator, _TYPES):
-            with findings.unit(resource.address):
-                _Resource(resource, findings).record()
+        body = parse(content)
+        if not any(block.type in {"resource", "data"} for block in body.blocks):
+            return result  # variables, outputs, module calls: what they mean is evaluated where it is used
+        symbols = self._symbols(file, content)
+        for module in symbols.instances(directory_of(file.relative_path)):
+            for resource in resources(body, Evaluator(symbols, module), _TYPES):
+                unit = f"{module.root or '.'}:{resource.address}" if module.address else resource.address
+                with findings.unit(unit):
+                    _Resource(resource, findings).record()
         return result.deduplicated()
 
     def _symbols(self, file: SourceFile, content: str) -> TerraformSymbols:
@@ -137,7 +144,9 @@ class _Resource:
         self.findings = findings
         self.resolver = findings.context.resolver
         self.detector = f"terraform.{resource.type}"
-        self.attributes = {"terraform_address": resource.address, "block": resource.mode}
+        self.attributes: dict[str, str | None] = {"terraform_address": resource.address, "block": resource.mode}
+        if resource.module.address:  # a child module: the root module whose call instantiated it
+            self.attributes["terraform_root_module"] = resource.module.root or "."
 
     def record(self) -> None:
         mapping = _RESOURCES.get(self.resource.type)

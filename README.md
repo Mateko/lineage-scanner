@@ -153,7 +153,7 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
 | Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
-| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants. AWS DMS endpoints and replication tasks / configs (CloudFormation and Terraform): selection and transformation rules, S3 / Kinesis / Kafka / DynamoDB / Redshift / OpenSearch / DocumentDB targets |
+| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`; local module calls instantiated with their arguments, `optional()` defaults and outputs): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants. AWS DMS endpoints and replication tasks / configs (CloudFormation and Terraform): selection and transformation rules, S3 / Kinesis / Kafka / DynamoDB / Redshift / OpenSearch / DocumentDB targets |
 | Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery tables (schema, views, external data) and jobs (SQL, load, extract, copy), Glue `CatalogTable`s, Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
 | Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
 | Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators; DAG factories (loops and factory functions are unrolled) and [dag-factory](https://github.com/astronomer/dag-factory) YAML. Dagster: `@asset` / `@multi_asset` (keys, groups, upstream via parameters, `ins` and `deps`; assets are datasets `dagster://<key>`) and op `@job` / `@graph`. Prefect: `@flow` / `@task` (ordering from passed results and `wait_for`). AWS Step Functions (`*.asl.json` / `.asl.yaml`, CloudFormation, SAM `DefinitionUri` + `DefinitionSubstitutions`, Terraform): task states become jobs `<state machine>.<state>` with upstream states; Athena / Redshift Data SQL, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map `ItemReader` / `ResultWriter` |
@@ -351,6 +351,25 @@ Athena named queries, Snowflake tasks and pipes and Redshift Data statements con
 engine is known is parsed in its dialect first. BigQuery tables are `dataset.table` everywhere - code that
 queries `` `my-project.mart_prod.trades_enriched` `` through a BigQuery client meets the Terraform view.
 
+Module calls are instantiated as Terraform does it. A directory another module calls with a local source is a
+child module, evaluated once per call - per `for_each` / `count` instance of it - with the call's arguments
+converted to the variable types (`optional()` attributes get their defaults); `module.<name>.<output>`
+evaluates the child's output in that instance. A reusable module therefore names what each environment
+deploys rather than a template:
+
+```hcl
+# envs/prod/main.tf                                   # modules/lake/main.tf
+module "lake" {                                       # resource "aws_s3_bucket" "raw" {
+  source = "../../modules/lake"                       #   bucket = "raw-${var.env}"   -> s3://raw-prod
+  env    = "prod"                                     # }                               (and s3://raw-dev
+}                                                     #                                  from envs/dev)
+```
+
+Findings in a child module carry the module address (`terraform_address`:
+`module.lake.aws_s3_bucket.raw`) and the root module that called it (`terraform_root_module`: `envs/prod`).
+A module nobody calls - a reusable module scanned on its own - is evaluated with its defaults, so its names
+keep their placeholders (`s3://raw-{var.env}`).
+
 ### Incremental scans
 
 With `--cache` (or `cache: true`) every file's result is stored in a SQLite database - by default in the
@@ -485,9 +504,12 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
-- Terraform: module calls are not instantiated - a child module's variables keep their defaults, a resource
-  whose `for_each` is empty by default is reported once with `{each.key}`; provider-computed attributes
-  (`.arn`, `.id`) stay unknown; `.tf.json` files are read as plain JSON configuration.
+- Terraform: only local module sources (`./`, `../`) are instantiated - registry, git and HTTP modules are code
+  outside the repository, so their outputs stay unknown (`{module.vpc.vpc_id}`); a module directory has at
+  most 64 instances. In a module nobody calls, a resource whose `for_each` is empty by default is reported
+  once with `{each.key}`. A condition that stays unknown is taken to be true when its other branch is empty
+  (`local.enabled ? x : ""`), like a `count` that stays unknown. Provider-computed attributes (`.arn`, `.id`)
+  stay unknown; `.tf.json` files are read as plain JSON configuration.
 - CloudFormation: `Fn::If` takes its first branch, nested stacks, macros other than SAM and Step Functions state
   machines are not followed; IAM grants are recorded as references, never as reads or writes. Kafka Connect
   include lists and routing written as regular expressions cannot be expanded to concrete tables or topics.

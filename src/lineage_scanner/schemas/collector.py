@@ -45,7 +45,8 @@ class _Pending:
 class SchemaCollector:
     """Explicit schema files + repository providers -> resolved catalog.
 
-    Every provider that supports a file reads it (a YAML file may hold dbt properties or a CloudFormation table).
+    Every provider that supports a file reads it (a YAML file may hold dbt properties or a CloudFormation table);
+    each provider is first prepared with all the files it supports.
 
     Derived relations (``CREATE VIEW v AS SELECT * FROM t``, dbt models) are resolved in dependency order so
     stars expand through whole chains of views/models; names that only match after qualification get a few
@@ -67,12 +68,10 @@ class SchemaCollector:
         """What :meth:`collect` reads: the scanned files some provider wants, and files outside the scan."""
         relevant: list[SourceFile] = []
         external: list[Path] = []
-        for file in files:
-            providers = [p for p in self._providers if p.supports(file)]
-            if providers:
-                relevant.append(file)
-                for provider in providers:
-                    external.extend(provider.inputs(file))
+        for file, providers in self._assign(files):
+            relevant.append(file)
+            for provider in providers:
+                external.extend(provider.inputs(file))
         return relevant, external
 
     def collect(self, files: Iterable[SourceFile] = (), schema_files: Iterable[Path] = ()) -> SchemaCollection:
@@ -84,10 +83,7 @@ class SchemaCollector:
             except (OSError, SchemaFormatError, yaml.YAMLError, UnicodeError) as error:
                 diagnostics.append(_diagnostic(str(path), f"cannot read schema file: {error}", Severity.ERROR))
         pending: list[_Pending] = []
-        for file in files:
-            providers = [p for p in self._providers if p.supports(file)]
-            if not providers:
-                continue
+        for file, providers in self._assign(files):
             try:
                 content = file.read_text()
             except OSError as error:
@@ -104,6 +100,17 @@ class SchemaCollector:
                 pending.extend(_Pending(file.relative_path, d) for d in facts.definitions)
         _resolve(builder, pending)
         return SchemaCollection(builder.build(), tuple(diagnostics))
+
+    def _assign(self, files: Iterable[SourceFile]) -> list[tuple[SourceFile, list[SchemaProvider]]]:
+        """The files some provider supports, with those providers - each prepared with all of its files."""
+        assigned = [(file, [p for p in self._providers if p.supports(file)]) for file in files]
+        assigned = [(file, providers) for file, providers in assigned if providers]
+        for provider in self._providers:
+            try:
+                provider.prepare([file for file, providers in assigned if provider in providers])
+            except Exception:  # noqa: BLE001 - a broken plugin must not stop schema collection
+                _log.warning("schema provider %s failed to prepare", provider.name, exc_info=True)
+        return assigned
 
 
 def _resolve(builder: SchemaCatalogBuilder, pending: list[_Pending]) -> None:
