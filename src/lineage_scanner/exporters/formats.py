@@ -8,6 +8,7 @@ import json
 import re
 from typing import Final
 
+from lineage_scanner import HOMEPAGE
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import Confidence, Dataset, DatasetKind
 from lineage_scanner.exporters.base import KIND_COLORS, ExportContext, Exporter, inventory
@@ -67,7 +68,7 @@ class MarkdownExporter(Exporter):
         lines = [
             f"# Data lineage report - {context.project or context.root}",
             "",
-            f"Generated {context.generated_at} by lineage-scanner {context.version}.",
+            f"Generated {context.generated_at} by [lineage-scanner]({HOMEPAGE}) {context.version}.",
             "",
             "| Files | Jobs | Datasets | Accesses | Flows | Column mappings |",
             "|---:|---:|---:|---:|---:|---:|",

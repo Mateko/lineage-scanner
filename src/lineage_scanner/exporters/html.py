@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict
 from typing import Any, Final
 
+from lineage_scanner import HOMEPAGE
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.exporters.base import KIND_COLORS, ExportContext, Exporter, inventory
 
@@ -48,6 +49,7 @@ class HtmlExporter(Exporter):
                 "root": context.root,
                 "generated": context.generated_at,
                 "version": context.version,
+                "homepage": HOMEPAGE,
             },
             "stats": asdict(graph.stats()),
             "datasets": [
@@ -176,7 +178,9 @@ _TEMPLATE: Final = """<!doctype html>
     if (cls) e.className = cls; return e; };
   const byId = Object.fromEntries(DATA.datasets.map(d => [d.id, d]));
   $("#title").textContent = "Data lineage - " + (DATA.meta.project || DATA.meta.root);
-  $("#meta").textContent = `Generated ${DATA.meta.generated} by lineage-scanner ${DATA.meta.version} - ${DATA.meta.root}`;
+  const home = el("a", "lineage-scanner");
+  home.href = DATA.meta.homepage;
+  $("#meta").append(`Generated ${DATA.meta.generated} by `, home, ` ${DATA.meta.version} - ${DATA.meta.root}`);
   const s = DATA.stats;
   [["Files", s.files], ["Datasets", s.datasets], ["Accesses", s.accesses], ["Flows", s.flows],
    ["Column mappings", s.column_mappings], ["Diagnostics", s.diagnostics]].forEach(([label, value]) => {

@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 __version__ = "0.1.0"
+HOMEPAGE = "https://entitix.tech"
+"""Where lineage-scanner comes from: OpenLineage ``producer`` URIs, reports and the HTTP user agent refer to it."""
 
 if TYPE_CHECKING:
     from lineage_scanner.config import ScanConfig

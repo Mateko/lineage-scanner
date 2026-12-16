@@ -1,6 +1,7 @@
 # lineage-scanner
 
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
+Developed by [entitix.tech](https://entitix.tech).
 
 `lineage-scanner` reads a repository - Python, SQL/dbt, notebooks, JVM, JS/TS, Go, .NET, Rust, Ruby, PHP, R,
 Julia, MATLAB, shell, YAML/JSON/TOML/XML configs, OpenAPI/AsyncAPI specs and Terraform - and answers two
@@ -71,7 +72,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 - **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
-  Marquez, DataHub, OpenMetadata, Atlan or Dataplex), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
+  Marquez, DataHub, OpenMetadata, Atlan or Dataplex; the producer is
+  `https://entitix.tech/lineage-scanner/<version>`), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
 - **Fast, and incremental.** Parallel extraction across processes (~900 files/2s on a laptop); with `--cache`,
   re-scans only extract files whose content - or whose consulted table schemas and imports - changed
   (about 8x faster warm scans).

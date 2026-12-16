@@ -28,6 +28,11 @@ dependencies = [
     "typer>=0.29.3",
 ]
 
+[project.urls]
+Homepage = "https://entitix.tech"
+Repository = "https://github.com/Mateko/lineage-scanner"
+Changelog = "https://github.com/Mateko/lineage-scanner/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 treesitter = [
     "tree-sitter>=0.27.0",

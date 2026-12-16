@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
-from lineage_scanner import __version__
+from lineage_scanner import HOMEPAGE, __version__
 from lineage_scanner.analysis.code.frontends.treesitter import treesitter_available
 from lineage_scanner.config import ConfigError, ScanConfig
 from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, PROGRAMMING_LANGUAGES, Language
@@ -37,7 +37,7 @@ DEFAULT_FORMATS = ["json", "html"]
 
 def _version(value: bool) -> None:
     if value:
-        stdout.print(f"lineage-scanner {__version__}")
+        stdout.print(f"lineage-scanner {__version__} - {HOMEPAGE}")
         raise typer.Exit
 
 

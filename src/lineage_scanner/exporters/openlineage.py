@@ -17,12 +17,12 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
 
-from lineage_scanner import __version__
+from lineage_scanner import HOMEPAGE, __version__
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import DATASET_LEVEL, Dataset, Flow, Job
 from lineage_scanner.exporters.base import ExportContext, Exporter
 
-PRODUCER: Final = f"urn:lineage-scanner:{__version__}"
+PRODUCER: Final = f"{HOMEPAGE}/lineage-scanner/{__version__}"
 _SPEC: Final = "https://openlineage.io/spec"
 RUN_EVENT_SCHEMA: Final = f"{_SPEC}/2-0-2/OpenLineage.json#/$defs/RunEvent"
 _COLUMN_LINEAGE: Final = f"{_SPEC}/facets/1-2-0/ColumnLineageDatasetFacet.json#/$defs/ColumnLineageDatasetFacet"
@@ -203,7 +203,7 @@ def emit_events(
     endpoint = url if url.rstrip("/").endswith("/lineage") else url.rstrip("/") + "/api/v1/lineage"
     if not endpoint.startswith(("http://", "https://")):
         raise OpenLineageTransportError(f"Unsupported URL scheme: {endpoint}")
-    headers = {"Content-Type": "application/json", "User-Agent": f"lineage-scanner/{__version__}"}
+    headers = {"Content-Type": "application/json", "User-Agent": f"lineage-scanner/{__version__} (+{HOMEPAGE})"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     sent = 0
