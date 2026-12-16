@@ -105,8 +105,15 @@ class LineageGraph:
 
     def filtered(self, min_confidence: float) -> LineageGraph:
         """A copy keeping only accesses/flows at or above ``min_confidence``."""
-        accesses = [a for a in self.accesses if a.confidence >= min_confidence]
-        flows = [f for f in self.flows if f.confidence >= min_confidence]
+        return self.restricted(
+            (a for a in self.accesses if a.confidence >= min_confidence),
+            (f for f in self.flows if f.confidence >= min_confidence),
+        )
+
+    def restricted(self, accesses: Iterable[Access], flows: Iterable[Flow]) -> LineageGraph:
+        """A copy with only ``accesses`` and ``flows`` (some of this graph's), and the datasets they name."""
+        accesses = list(accesses)
+        flows = list(flows)
         used = {a.dataset.id for a in accesses} | {d.id for f in flows for d in (f.source, f.target)}
         return LineageGraph(
             datasets={k: v for k, v in self.datasets.items() if k in used},

@@ -34,6 +34,7 @@ from lineage_scanner.schemas.formats import (
     mapping_relations,
 )
 from lineage_scanner.schemas.infrastructure import InfrastructureSchemaProvider
+from lineage_scanner.schemas.orm import OrmSchemaProvider
 
 _CREATE: Final = re.compile(r"\bcreate\b", re.IGNORECASE)
 _PROPERTIES_HINT: Final = re.compile(r"^\s*(?:models|sources|seeds|snapshots)\s*:", re.MULTILINE)
@@ -42,7 +43,8 @@ _MAX_SEEDS: Final = 5000
 
 __all__ = [
     "BUILTIN_SCHEMA_PROVIDERS", "DbtProjectProvider", "DbtPropertiesProvider", "InfrastructureSchemaProvider",
-    "SchemaFacts", "SchemaProvider", "SchemaProviderFactory", "SqlSchemaProvider", "read_schema_file",
+    "OrmSchemaProvider", "SchemaFacts", "SchemaProvider", "SchemaProviderFactory", "SqlSchemaProvider",
+    "read_schema_file",
 ]  # fmt: skip
 
 
@@ -207,4 +209,5 @@ BUILTIN_SCHEMA_PROVIDERS: tuple[SchemaProviderFactory, ...] = (
     SqlSchemaProvider,
     DbtPropertiesProvider,
     InfrastructureSchemaProvider,
+    OrmSchemaProvider,
 )

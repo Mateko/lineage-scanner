@@ -8,7 +8,7 @@ from pathlib import Path, PurePath
 import pytest
 
 from lineage_scanner.config import ConfigError, ScanConfig
-from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery
+from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, is_test_path
 from lineage_scanner.discovery.languages import Language, detect_language
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import (
@@ -69,6 +69,19 @@ def test_discovery_respects_gitignore_excludes_and_binaries(tmp_path: Path) -> N
     assert [f.relative_path for f in only_sql] == ["pkg/real.sql"]
     everything = {f.relative_path for f in FileDiscovery(DiscoveryOptions(respect_gitignore=False)).discover(tmp_path)}
     assert "secret_dir/a.py" in everything
+
+
+@pytest.mark.parametrize(
+    ("path", "test"),
+    [
+        ("backend/tests/api/test_users.py", True), ("frontend/e2e/helpers.ts", True), ("src/a.spec.tsx", True),
+        ("src/__tests__/a.ts", True), ("pkg/store_test.go", True), ("src/test/java/x/FooTest.java", True),
+        ("conftest.py", True), ("spec/models/user_spec.rb", True), ("api/spec/openapi.yaml", False),
+        ("app/latest.py", False), ("contest/results.py", False), ("etl/attest.py", False),
+    ],
+)  # fmt: skip
+def test_test_code_is_known_by_the_conventions_of_its_frameworks(path: str, test: bool) -> None:
+    assert is_test_path(path) is test
 
 
 def test_config_loading(tmp_path: Path) -> None:

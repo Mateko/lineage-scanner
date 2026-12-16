@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 from lineage_scanner.analysis.sql.analyzer import RelationDefinition, SqlAnalyzer
 from lineage_scanner.analysis.sql.catalog import RelationSchema
@@ -22,6 +24,12 @@ class SchemaProvider(ABC):
     """Port: learns relation schemas from one kind of file."""
 
     name: str = "schema"
+    hint: ClassVar[re.Pattern[str] | None] = None
+    """What a supported file holds for the provider to read it (``None``: any supported file is read).
+
+    For providers of files of a language (Python models): the other files of that language are no input of
+    the schemas, so editing them keeps the schemas of an incremental scan.
+    """
 
     @abstractmethod
     def supports(self, file: SourceFile) -> bool: ...

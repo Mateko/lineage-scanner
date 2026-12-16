@@ -9,6 +9,7 @@ accesses (or analysed as SQL) with a lower confidence.
 from __future__ import annotations
 
 import posixpath
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -51,6 +52,8 @@ _IGNORED_FILES: Final = frozenset(
         "secrets.json", "keys.json", "client_secret.json", "service_account.json",
     }
 )  # fmt: skip
+_TOOL_FILES: Final = re.compile(r"^(?:requirements|constraints)[\w.*-]*\.txt$|^[jt]sconfig[\w.*-]*\.json$")
+"""Dependency lists and compiler settings in their variants (``requirements-dev.txt``, ``tsconfig.app.json``)."""
 
 
 class LiteralKind(StrEnum):
@@ -107,12 +110,20 @@ class LiteralClassifier:
     def _is_data_path(text: str) -> bool:
         if "\n" in text or len(text) > 260 or text.count(" ") > 1 or not has_data_extension(text):
             return False
+        if " " in text and not any(separator in text.split(" ", 1)[0] for separator in "/\\"):
+            return False  # prose or a header around a path: "e.g. /data/x.csv", "attachment; filename=x.json"
         base = posixpath.basename(text.replace("\\", "/")).lower()
-        if base in _IGNORED_FILES or (text.startswith(("*.", ".")) and "/" not in text):
+        if is_tool_file(text) or (text.startswith(("*.", ".")) and "/" not in text):
             return False
         if "/" not in text and "\\" not in text and base.startswith("."):
             return False
         return "node_modules" not in text and not text.startswith(("text/", "application/", "image/"))
+
+
+def is_tool_file(path: str) -> bool:
+    """A file of the tools of a code base (a manifest, a lock file, compiler settings), no data it handles."""
+    base = posixpath.basename(path.replace("\\", "/")).lower()
+    return base in _IGNORED_FILES or bool(_TOOL_FILES.match(base))
 
 
 def _ignored_url(text: str) -> bool:

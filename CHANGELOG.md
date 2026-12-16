@@ -12,16 +12,31 @@
 - `lineage.json` lists the fields of datasets under `schemas` (report schema 1.2); OpenLineage `schema` facets
   carry field types and descriptions, on inputs too; the Entitix import file gives entities their declared
   columns with types, nullability, primary keys and descriptions, API endpoints and topics their attributes.
+- SQLAlchemy models are a source of table schemas: declarative models (`Column`, `mapped_column` with `Mapped[...]`,
+  Flask-SQLAlchemy's `db.Column`, mixins of the same module) and `Table(...)` objects give their tables' columns,
+  typed as the database names them (`VARCHAR(255)`, `TIMESTAMP WITH TIME ZONE`), with nullability, primary keys,
+  comments and foreign keys. Read with `ast`, nothing is imported; modules without models are no input of the
+  schema catalog, so editing them keeps it cached.
 
 ### Changed
 - The Entitix import file names entities as their systems name them, as Entitix's own data models do: topics and
-  queues by name, files by path, endpoints by API and path without the query string (`positions.quant.internal ·
-  /api/orders`, `<repository> API · /orders` for relative URLs), market data by vendor and instrument; tables keep
-  their SQL name, objects and databases their URI. Calls of one endpoint with other query strings are one entity;
-  datasets of two systems with one name are named with their system (`orders · warehouse`). The URI stays in the
-  description. Processes are `<job> · <repository>`, a one-step process's step is named after its file, and jobs
-  that only name data stores (configuration files, CI workflows) are no longer processes. A scan exported by 0.2.0
-  imports under the old names, so its entities stay next to the new ones.
+  queues by name, files by path, market data by vendor and instrument; tables keep their SQL name, objects their
+  URI. An API is one entity, named by its host (`positions.quant.internal`, `<repository> API` for relative URLs),
+  whose columns are its endpoints (`/orders/{id}`), typed by the HTTP methods the code calls them with and
+  described with the fields of their payloads. Datasets of two systems with one name are named with their system
+  (`orders · warehouse`). The URI stays in the description. Processes are `<job> · <repository>`, a one-step
+  process's step is named after its file, and jobs that only name data stores (configuration files, CI workflows)
+  are no longer processes. A scan exported by 0.2.0 imports under the old names, so its entities stay next to the
+  new ones.
+- The Entitix import file documents what the code base does with data: the evidence of its tests is left out, and
+  a dataset is an entity when the code reads, writes or calls it, or a schema declares it, and some evidence is
+  sure of it (a URL or a connection string the code only mentions, a string that only looks like a path, a name
+  that is only a placeholder and the files of a web site are left out). A database is the data source of its
+  tables, not an entity; `*` has the type `ALL`.
+- Strings are no longer taken for paths when prose or a header surrounds the path (`e.g. /data/x.csv`,
+  `attachment; filename=x.json`), nor are the tool files a configuration names (`../tsconfig.json`,
+  `requirements*.txt`) taken for data; SQL over the catalog of a database (`information_schema`, `pg_catalog`,
+  `pg_*`, `sqlite_master`) reads no table.
 
 ### Fixed
 - A scan no longer reads the reports of the last one: the output directory is skipped when it is inside the

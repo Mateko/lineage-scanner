@@ -6,17 +6,17 @@ only what is new. The scan becomes:
 
 * a system and a data model named after the scanned project (``systems``, ``projects``);
 * an entity per dataset (``entities``), typed by its kind and named as its system names it, as Entitix's own
-  data models do: a table by its SQL name, a file by its path, a topic or a queue by its name, an endpoint by its
-  API and path (``positions.quant.internal · /api/orders``; relative URLs of the code base are its own API:
-  ``<project> API · /orders``), market data by its vendor and instrument, an object or a database by its URI.
-  Calls of one endpoint with other query strings are one entity; where datasets of two systems would have one
-  name, the system follows it (``orders · warehouse``). The URI is in the description. A data store per
-  namespace (``data_sources``);
-* its columns (``columns``): the fields a schema declares - the columns of a table (DDL, dbt, warehouse catalog,
-  infrastructure), the attributes of an API endpoint or a message (OpenAPI, AsyncAPI) - in their order, with
-  their types, nullability, primary keys and descriptions, then the other columns its column lineage names.
-  Entitix draws lineage between columns, so a dataset whose flows or uses are known only as a whole gets the
-  column :data:`WHOLE`;
+  data models do: a table by its SQL name, a file by its path, a topic or a queue by its name, market data by its
+  vendor and instrument, an object or a database by its URI. An API is one entity, named by its host
+  (``positions.quant.internal``; the relative URLs of the code base are its own API, ``<project> API``). Where
+  datasets of two systems would have one name, the system follows it (``orders · warehouse``). The URI is in the
+  description. A data store per namespace (``data_sources``);
+* its columns (``columns``): the endpoints of an API (``/orders/{id}``, typed by their HTTP methods, the fields
+  of their payloads in the description); the fields a schema declares for any other dataset - the columns of a
+  table (DDL, dbt, ORM models, warehouse catalog, infrastructure), the fields of a message (AsyncAPI) - in their
+  order, with their types, nullability, primary keys and descriptions, then the other columns its column lineage
+  names. Entitix draws lineage between columns, so a dataset whose flows or uses are known only as a whole gets
+  the column :data:`WHOLE`;
 * a process per job that moves data (``processes``), named ``<job> · <project>`` (Entitix finds the process of a
   mapping by its name in the whole organization, so the processes of two code bases stay apart): the tasks of a
   workflow (an Airflow DAG, a Dagster or Prefect workflow, a Step Functions state machine) are its steps in
@@ -31,12 +31,15 @@ Entitix keeps one mapping of a step, a column and a usage, and skips the others 
 lost, a read without a target is left out where the step also maps the column to a target, and a column a step
 maps to several target columns is mapped, for each of them, by a step of its own named ``<step> → <target>``.
 
-Dynamic datasets (named only at runtime) and references (grants, links) are left out.
+Entitix documents what the code base does: the evidence of its tests (pytest, Jest, Playwright and the like) is
+left out, and so are datasets no evidence is sure of (a string that only looks like a path), dynamic datasets
+(named only at runtime) and references (grants, links).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
@@ -46,10 +49,12 @@ from pathlib import PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+from lineage_scanner.discovery.files import is_test_path
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import (
     Access,
     AccessMode,
+    Confidence,
     Dataset,
     DatasetKind,
     DatasetSchema,
@@ -61,8 +66,12 @@ from lineage_scanner.exporters.base import ExportContext, Exporter, inventory
 
 WHOLE: Final = "*"
 """The column that stands for a whole dataset."""
+WHOLE_TYPE: Final = "ALL"
+"""Data type of :data:`WHOLE`: all the columns of the dataset."""
 UNKNOWN_TYPE: Final = "UNKNOWN"
 """Data type of a column no schema types (Entitix requires one)."""
+SURE: Final = Confidence.MEDIUM
+"""The confidence of the evidence an entity needs."""
 _MAX_NAME: Final = 255  # Entitix names are VARCHAR(255)
 _MAX_DATA_TYPE: Final = 100  # and data types VARCHAR(100)
 _ENTITY_TYPES: Final = {
@@ -83,6 +92,13 @@ _SOURCE_TYPES: Final = {
     DatasetKind.STREAM: "KAFKA_CLUSTER",
     DatasetKind.QUEUE: "MQ_BROKER",
 }
+_PLACEHOLDERS: Final = re.compile(r"\$?\{[^{}]*\}")
+_WEB_FILES: Final = (
+    ".html", ".htm", ".css", ".scss", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".map", ".png", ".jpg",
+    ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif", ".woff", ".woff2", ".ttf", ".eot", ".webmanifest",
+)  # fmt: skip
+_WEB_NAMES: Final = frozenset({"robots.txt", "sitemap.xml", "llms.txt", "humans.txt", "ads.txt", "security.txt"})
+"""Files of a web site: its pages, scripts, styles, images and fonts, and what it tells crawlers."""
 _USAGES: Final = {(True, False): "READ", (False, True): "WRITE", (True, True): "UPDATE"}
 
 type Row = dict[str, Any]
@@ -125,7 +141,13 @@ class _Mapping:
 
     @property
     def target_label(self) -> str:
-        return self.target if self.target_column == WHOLE else f"{self.target}.{self.target_column}"
+        if self.target_column == WHOLE:
+            return self.target
+        return (
+            f"{self.target} {self.target_column}"
+            if self.target_column.startswith("/")
+            else (f"{self.target}.{self.target_column}")
+        )  # an endpoint of an API, or a column
 
     def row(self) -> Row:
         return {
@@ -139,7 +161,9 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
     """The rows Entitix imports, by data type (in the order Entitix resolves them)."""
     project = _name(context.project or "lineage-scanner")
     described = f"found by lineage-scanner {context.version}"
-    datasets = sorted((d for d in graph.datasets.values() if not d.is_dynamic), key=lambda d: d.id)
+    graph = _documented(graph)
+    documented = sorted((d for d in graph.datasets.values() if not d.is_dynamic), key=lambda d: d.id)
+    datasets = [d for d in documented if d.kind is not DatasetKind.DATABASE]  # a database: the source of its tables
     names = _entity_names(datasets, project)
     steps = _steps(graph.jobs.values())
     mappings = _one_target_per_use(_mappings(graph, names, steps))
@@ -155,14 +179,17 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
     entities: list[Row] = []
     column_rows: list[Row] = []
     rows = {row.dataset.id: row for row in inventory(graph)}
+    methods = _methods(graph.accesses)
     for entity_id, (name, group) in enumerate(sorted(members.items()), start=1):
         found = rows.get(group[0].id)
         where = f" at {found.first_location}" if found is not None and found.first_location else ""
         entities.append({
             "id": entity_id, "name": name, "entity_type": _entity_type(group[0]),
-            "description": f"{', '.join(d.id for d in group)}, {described}{where}", "project_id": 1,
-            "project_ids": [1],
+            "description": f"{_what(group)}, {described}{where}", "project_id": 1, "project_ids": [1],
         })  # fmt: skip
+        if group[0].kind is DatasetKind.API:
+            column_rows.extend(_endpoints(entity_id, name, group, methods, graph.schemas, described))
+            continue
         schemas = [graph.schemas[d.id] for d in group if d.id in graph.schemas]
         schema = reduce(DatasetSchema.merged, schemas) if schemas else None
         column_rows.extend(_columns(entity_id, name, schema, used[name], described))
@@ -175,8 +202,95 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
         "columns": [{"id": index, **row} for index, row in enumerate(column_rows, start=1)],
         "processes": _processes(steps, mappings, described),
         "mappings": [mapping.row() for mapping in mappings],
-        "data_sources": _data_sources(datasets, described),
+        "data_sources": _data_sources(documented, described),
     }
+
+
+def _documented(graph: LineageGraph) -> LineageGraph:
+    """What Entitix documents: the evidence outside the tests, of the data some of it is sure of.
+
+    Data is what the code base uses (reads, writes, calls) or a schema declares - not what it only mentions (a
+    URL, a path in a script) -, named as more than a placeholder (not ``{table}``), and no file of a web site (a
+    page, a script, a style, an image, a font).
+    """
+    production = graph.restricted(
+        (a for a in graph.accesses if not is_test_path(a.location.path)),
+        (f for f in graph.flows if not is_test_path(f.location.path)),
+    )
+    used = {a.dataset.id for a in production.accesses if a.mode is not AccessMode.REFERENCE}
+    used.update(d.id for f in production.flows for d in (f.source, f.target))
+    sure = {
+        key
+        for key, dataset in production.filtered(SURE).datasets.items()
+        if _is_data(dataset) and (key in used or key in production.schemas)
+    }
+    return production.restricted(
+        (a for a in production.accesses if a.dataset.id in sure),
+        (f for f in production.flows if f.source.id in sure and f.target.id in sure),
+    )
+
+
+def _is_data(dataset: Dataset) -> bool:
+    if _PLACEHOLDERS.search(dataset.name) and not _PLACEHOLDERS.sub("", dataset.name).strip("./_-:"):
+        return False  # named only by a placeholder: {table}
+    if dataset.kind not in (DatasetKind.FILE, DatasetKind.OBJECT_STORE):
+        return True
+    path = dataset.name.lower().rstrip("/")
+    return not path.endswith(_WEB_FILES) and PurePosixPath(path).name not in _WEB_NAMES
+
+
+def _what(group: list[Dataset]) -> str:
+    """The datasets of an entity: their URI, or the API and how many endpoints of it the code base uses."""
+    first = group[0]
+    if first.kind is not DatasetKind.API:
+        return ", ".join(d.id for d in group)
+    endpoints = len({_endpoint(d) for d in group})
+    where = "called by relative URLs" if first.namespace == "endpoint" else f"at {first.namespace}"
+    return f"The API {where}, {endpoints} endpoint{'s' if endpoints > 1 else ''}"
+
+
+def _methods(accesses: Iterable[Access]) -> dict[str, set[str]]:
+    """The HTTP methods each endpoint is called with, by dataset."""
+    methods: dict[str, set[str]] = defaultdict(set)
+    for access in accesses:
+        method = access.attributes.get("http_method", "").upper()
+        if method and access.dataset.kind is DatasetKind.API:
+            methods[access.dataset.id].add(method)
+    return methods
+
+
+def _endpoints(
+    entity: int,
+    name: str,
+    group: list[Dataset],
+    methods: Mapping[str, set[str]],
+    schemas: Mapping[str, DatasetSchema],
+    described: str,
+) -> Iterator[Row]:
+    """The endpoints of an API entity: by path, typed by the HTTP methods they are called with."""
+    members: dict[str, set[str]] = defaultdict(set)  # by endpoint: its datasets
+    for dataset in group:
+        members[_endpoint(dataset)].add(dataset.id)
+    for endpoint, ids in sorted(members.items()):
+        called = sorted({m for key in ids for m in methods.get(key, ())}, key=_method_order)
+        fields = [f for key in sorted(ids) if key in schemas for f in schemas[key].fields]
+        payload = ", ".join(f"{f.name} {f.data_type}".strip() for f in fields)
+        description = f"{', '.join(sorted(ids))}, {described}" + (f"; fields: {payload}" if payload else "")
+        yield {
+            "entity_id": entity, "schema": "", "table_name": name, "name": _name(endpoint),
+            "data_type": (", ".join(called) or "HTTP")[:_MAX_DATA_TYPE], "is_primary_key": False,
+            "is_nullable": True, "is_unique": False, "description": description,
+        }  # fmt: skip
+
+
+def _endpoint(dataset: Dataset) -> str:
+    """The path of an endpoint, without query string or fragment: the column of its API."""
+    return "/" + dataset.name.strip().split("#", 1)[0].split("?", 1)[0].lstrip("/")
+
+
+def _method_order(method: str) -> tuple[int, str]:
+    order = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+    return (order.index(method) if method in order else len(order), method)
 
 
 def _columns(entity: int, name: str, schema: DatasetSchema | None, used: set[str], described: str) -> Iterator[Row]:
@@ -191,9 +305,10 @@ def _columns(entity: int, name: str, schema: DatasetSchema | None, used: set[str
             description = field.description or f"Declared in {schema.source}, {described}"
         else:
             description = f"{described} in column lineage"
+        data_type = WHOLE_TYPE if column == WHOLE else field.data_type[:_MAX_DATA_TYPE] or UNKNOWN_TYPE
         yield {
             "entity_id": entity, "schema": "", "table_name": name, "name": column,
-            "data_type": field.data_type[:_MAX_DATA_TYPE] or UNKNOWN_TYPE, "is_primary_key": field.primary_key,
+            "data_type": data_type, "is_primary_key": field.primary_key,
             "is_nullable": field.nullable is not False, "is_unique": False, "description": description,
         }  # fmt: skip
 
@@ -201,16 +316,15 @@ def _columns(entity: int, name: str, schema: DatasetSchema | None, used: set[str
 def _entity_names(datasets: Iterable[Dataset], project: str) -> dict[str, str]:
     """The entity of every dataset, by name: see the module docstring.
 
-    Datasets of one name and one namespace are one entity (an endpoint called with other query strings); where
-    datasets of several namespaces have one name, each is named with its system, and where that is not enough,
-    by its URI.
+    Datasets of one name and one system are one entity (the endpoints of an API); where datasets of several
+    systems have one name, each is named with its system, and where that is not enough, by its URI.
     """
     by_label: dict[str, list[Dataset]] = defaultdict(list)
     for dataset in datasets:
         by_label[_label(dataset, project)].append(dataset)
     names: dict[str, str] = {}
     for label, group in by_label.items():
-        if len({d.namespace for d in group}) == 1:
+        if len({_system(d.namespace) for d in group}) == 1:
             names.update((d.id, _name(label)) for d in group)
             continue
         qualified = {d.id: f"{label} · {_system(d.namespace)}" for d in group}
@@ -220,13 +334,11 @@ def _entity_names(datasets: Iterable[Dataset], project: str) -> dict[str, str]:
 
 
 def _label(dataset: Dataset, project: str) -> str:
-    """What a dataset is called in its system, or its URI where nothing shorter names it."""
+    """What a dataset is called in its system (an endpoint: its API), or its URI where nothing shorter names it."""
     name = dataset.name.strip()
     kind = dataset.kind
     if kind is DatasetKind.API:
-        path = "/" + name.split("#", 1)[0].split("?", 1)[0].lstrip("/")
-        api = f"{project} API" if dataset.namespace == "endpoint" else _system(dataset.namespace)
-        return f"{api} · {path}"
+        return f"{project} API" if dataset.namespace == "endpoint" else _system(dataset.namespace)
     if kind is DatasetKind.MARKET_DATA and name:
         return f"{_system(dataset.namespace)} · {name}"
     named = kind in (DatasetKind.TABLE, DatasetKind.STREAM, DatasetKind.QUEUE) or (
@@ -294,22 +406,33 @@ def _mappings(graph: LineageGraph, names: Mapping[str, str], steps: Mapping[str,
             usage = _access_usage(access, sources, targets)
             if usage:
                 step = steps[access.job.id]
-                found.add(_Mapping(step.process, step.name, usage, names[access.dataset.id], WHOLE))
+                found.add(_Mapping(step.process, step.name, usage, names[access.dataset.id], _whole(access.dataset)))
     return found
 
 
 def _flow_mappings(flow: Flow, names: Mapping[str, str], step: _Step) -> Iterator[_Mapping]:
+    """The columns a flow maps; an endpoint stands for the fields of its payload."""
     source, target = names[flow.source.id], names[flow.target.id]
     by_column = False
     for column in flow.columns:
+        read = _column_of(flow.source, column.source_column)
         if column.is_dataset_level:  # a filter / join / grouping input: read, no target column
-            yield _Mapping(step.process, step.name, "READ", source, _name(column.source_column))
+            yield _Mapping(step.process, step.name, "READ", source, read)
         else:
             by_column = True
-            yield _Mapping(step.process, step.name, "READ", source, _name(column.source_column), target,
-                           _name(column.target_column))  # fmt: skip
+            written = _column_of(flow.target, column.target_column)
+            yield _Mapping(step.process, step.name, "READ", source, read, target, written)
     if not by_column:
-        yield _Mapping(step.process, step.name, "READ", source, WHOLE, target, WHOLE)
+        yield _Mapping(step.process, step.name, "READ", source, _whole(flow.source), target, _whole(flow.target))
+
+
+def _column_of(dataset: Dataset, column: str) -> str:
+    return _name(_endpoint(dataset) if dataset.kind is DatasetKind.API else column)
+
+
+def _whole(dataset: Dataset) -> str:
+    """The column of a use of the whole dataset: :data:`WHOLE`, or the endpoint of an API."""
+    return _column_of(dataset, WHOLE)
 
 
 def _access_usage(access: Access, sources: set[tuple[str, str]], targets: set[tuple[str, str]]) -> str:

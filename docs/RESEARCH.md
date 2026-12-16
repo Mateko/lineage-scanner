@@ -95,6 +95,9 @@ and transferable between worker processes.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 * ~~Column types, nullability, keys and descriptions; API and message payload fields.~~ (see section 16)
 * ~~Readable entity and process names in Entitix.~~ (see section 17)
+* ~~Columns of SQLAlchemy models; an API as one entity of its endpoints; only the data the code base uses in
+  Entitix.~~ (see section 18)
+* The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; Django and SQLModel models.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -670,3 +673,72 @@ one scans `.`; the next scan read the reports as configuration files and found e
 excludes its output directory when it is inside the scanned path. *Consequences:* scans of a repository are
 repeatable wherever their reports go; reports kept under another name and outside the current output directory are
 still read, as any other file.
+
+## 18. A data model in Entitix: APIs with their endpoints, tables with their columns
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Entitix demo data models | A REST API is an entity per operation (`Accounts API · GET /accounts`), whose columns are the fields of its payload (`iban string`, `availableBalance number`); gRPC and SOAP services alike (`FraudScoring/ScorePayment`, `CustomerService.GetCustomerDetails`). |
+| Entitix OpenAPI harvest (`read_openapi`) | An entity per schema of `components.schemas` (`UserResponse`, `Token`), its properties the columns - not an entity per path. |
+| Entitix database harvest (`introspect`) | Columns typed as SQLAlchemy's inspector names them in the database: `VARCHAR(255)`, `INTEGER`, `TIMESTAMP`, `TEXT`, `BOOLEAN`, `JSON`. |
+| Entitix import (`import_wizard`) | A step-column mapping needs a source column (`StepColumnMapping.column_id`), so a use of a whole dataset needs a column that stands for it. |
+| SQLAlchemy 2.0, declarative mapping (docs.sqlalchemy.org/20/orm/declarative_tables.html, /orm/declarative_mixins.html, /core/type_basics.html) | A model's table is `__tablename__` (`schema` in `__table_args__`); its columns are `Column` / `mapped_column` attributes, also those of mixins, and bare `Mapped[X]` annotations; a column is nullable unless it is a primary key or says `nullable=False`, and a `mapped_column` without `nullable` takes it from `Optional` in its annotation; without a type, a `mapped_column` takes it from the annotation through the default `type_annotation_map` (`int` `Integer`, `str` `String`, `datetime` `DateTime`, `Decimal` `Numeric`, `uuid.UUID` `Uuid` ...). Generic types compile to `INTEGER`, `VARCHAR(n)`, `TIMESTAMP`, `NUMERIC(p, s)`, `BLOB`. |
+| Scan of the Entitix repository, section 17 | Its 579 REST API entities were the 559 relative URLs of its web client, a query string or a leading `/` apart, each with the one column `*`; none of its 91 tables had a column, though its 69 SQLAlchemy models declare 692; the rest were strings that are no data: `attachment; filename=project_{id}_export.json` (a header), `e.g. /data/exports/users.csv` (a placeholder text), `../tsconfig.json` and `backend/requirements*.txt` (tool files a configuration names), `information_schema.tables` and `pg_type` (the catalog of the database), `{table_name}`, the icons and pages a landing-page build writes, the fixtures of the tests, the URLs (`schema.omg.org`, `googletagmanager.com`) and connection strings the code only mentions. |
+
+The person the import file is made for chose, between an entity per operation (the demo data), an entity per
+resource, an entity per payload schema (the harvest) and an entity per API: **an entity per API whose columns are its
+endpoints**. A code base calls hundreds of endpoints of its own API, mostly without a specification, and an entity
+of its own for each is no data model; the endpoints of one API, its columns, are what a data model of the client
+holds, and a column per endpoint keeps the lineage of each call.
+
+Measured on the scan of the Entitix repository: 90 entities instead of 753, with 942 columns instead of 615; 69 of
+its 73 tables have their columns, types, nullability, keys and foreign keys from the models (the other 4 are named
+only by SQL in demo content); its API is one entity of 220 endpoints, each typed by its methods (`GET, PUT, DELETE`);
+42 processes with 339 mappings (the tests' are gone); 17 entities have only `*` instead of 599; 7 data sources
+instead of 32. On the sample repository: 78 entities instead of 98, 6 APIs with their endpoints, the same 93
+mappings and 80 column flows. Both import into Entitix with every row created, nothing skipped and nothing created
+a second time; impact analysis follows the same paths (`ref.desks -> mart.v_desk_pnl.desk`, `oms.fills ->
+fct_positions.position`). A scan of the Entitix repository takes as long as before; editing a module that declares
+no table keeps the cached schema catalog.
+
+### ADR-42: SQLAlchemy models are a source of table schemas
+*Context:* web applications declare their tables in ORM models, not in DDL; the scanner found their tables
+(`__tablename__`) but no column. *Decision:* `OrmSchemaProvider` reads Python modules with `ast` (nothing is
+imported): models with a `__tablename__` and their `Column` / `mapped_column` attributes and bare `Mapped[...]`
+annotations, the columns of mixins of the same module, and `Table("name", metadata, Column(...))`. Names are
+resolved through the module's imports (`Column as SAColumn`, `sa.Column`, `db.Column`), so a model named `Column`
+is no column. Types are written as the database names them (`String(255)` is `VARCHAR(255)`,
+`DateTime(timezone=True)` `TIMESTAMP WITH TIME ZONE`, an annotation's type through SQLAlchemy's default map),
+nullability follows SQLAlchemy's rules, a foreign key is named in the description. A provider may set a `hint`, so
+the collector gives it only the files whose content matches: the other Python files are no input of the catalog.
+*Consequences:* the tables of an application have their columns in every report and in Entitix, typed like
+Entitix's database harvest types them; Django, SQLModel and Peewee models, mixins of other modules, `declared_attr`
+and single-table inheritance are not read; migrations (Alembic) are not replayed - the models are the schema.
+
+### ADR-43: Entitix documents what the code base does with data
+*Context:* the import file held every dataset of the scan, so Entitix listed what the tests use, strings that only
+look like data and data stores the code only mentions, each with the one column `*` of type `UNKNOWN`. *Decision:*
+the import file keeps the evidence outside the tests (directories `test`, `tests`, `testing`, `__tests__`, `e2e`,
+`cypress`; `test_*.py`, `*_test.py`, `*_test.go`, `conftest.py`, `*.test.ts`, `*.spec.ts`, `*Test.java`, `*_spec.rb`),
+and of it the datasets some evidence at `MEDIUM` confidence names and the code reads, writes or calls, or a schema
+declares. A name that is only a placeholder, the files of a web site and the catalogs of a database are no data;
+the literal classifier no longer takes prose or a header around a path for a path, nor a configuration's path to a
+tool file (`tsconfig*.json`, `requirements*.txt`) for data; the SQL analyzer leaves out catalog tables
+(`information_schema`, `pg_catalog`, `pg_*`, `sqlite_master`). A database is the data source of its tables, not an
+entity. `*` has the type `ALL`. *Consequences:* the data model is the data the code base uses, as sure as the scan
+is of it; the reports keep everything, with confidence; a data store a configuration only names is no longer in
+Entitix (it is in the HTML report's inventory) - supersedes the inventory part of ADR-35 for Entitix.
+
+### ADR-44: An API is an entity, its endpoints are its columns
+*Context:* ADR-39 made every endpoint an entity (`<api> · <path>`); a web client calling 220 endpoints of its own
+API gave 579 entities, each with the one column `*`. *Decision:* an API, its host (or `<project> API` for relative
+URLs), is one entity; its columns are its endpoints, by path without query string or fragment, typed by the HTTP
+methods the code calls them with (`HTTP` where no call says), with the URIs of their calls and the fields their
+specification gives in the description. Every mapping of a call or a flow of an endpoint is a mapping of its column;
+the HTTP and HTTPS URLs of one host are one API. Supersedes the endpoint naming of ADR-39. *Consequences:* the
+API of a code base reads as one data model, impact analysis still names the endpoint a file calls, and a GET and a
+PUT of one endpoint by one step are its read and its write; the payload fields of an endpoint are no columns of
+their own (their lineage is the endpoint's), unlike the demo data and the harvest, which document an operation or a
+schema with its fields.

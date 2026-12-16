@@ -118,6 +118,18 @@ def test_literals_and_dynamic_sources(analyze_code: AnalyzeCode) -> None:
     assert any(d.startswith("dynamic://") for d in found)
 
 
+def test_prose_and_headers_around_a_path_are_no_path(analyze_code: AnalyzeCode) -> None:
+    result = analyze_code(
+        'HEADER = "attachment; filename=export.json"\n'
+        'HINT = "e.g. /data/exports/users.csv"\n'
+        'FEED = "/mnt/vendor drop/feed.csv"\n'
+        'DEPS = "requirements-dev.txt"\n'
+    )
+    found = ids(result)
+    assert not any("export.json" in d or "users.csv" in d or "requirements" in d for d in found)
+    assert any(d.endswith("vendor drop/feed.csv") for d in found), "a path may hold a space"
+
+
 def test_secrets_never_reach_results(analyze_code: AnalyzeCode) -> None:
     result = analyze_code('engine = create_engine("postgresql://admin:Hunter22@db:5432/prod")')
     rendered = repr(result)

@@ -46,6 +46,8 @@ def test_transformation_classification() -> None:
         ("SELECT a INTO new_t FROM old_t", "SELECT_INTO", {"old_t"}, {"new_t"}),
         ("TRUNCATE TABLE stage.x", "TRUNCATE", set(), {"stage.x"}),
         ("SELECT * FROM dual", "SELECT", set(), set()),
+        ("SELECT t.table_name FROM information_schema.tables t JOIN pg_type p ON p.oid = t.x", "SELECT", set(), set()),
+        ("SELECT * FROM pg_catalog.pg_class c, sqlite_master m, raw.pg_type r", "SELECT", {"raw.pg_type"}, set()),
     ],
 )  # fmt: skip
 def test_statement_types(sql: str, kind: str, sources: set[str], targets: set[str]) -> None:

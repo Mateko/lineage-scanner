@@ -62,8 +62,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   model: DIRECT (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) and INDIRECT (`FILTER`, `JOIN`, `GROUP_BY`,
   `SORT`, `WINDOW`, `CONDITIONAL`). dbt `ref()`/`source()`/`config()` and Jinja are understood.
 - **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
-  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, or files you pass with
-  `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
+  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, SQLAlchemy models, or files
+  you pass with `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
 - **Columns and API attributes.** Column types, nullability, primary keys and descriptions are kept from every
   schema source and completed across them (DDL types, dbt descriptions and `not_null` tests, warehouse comments);
   OpenAPI / Swagger endpoints and AsyncAPI channels get the fields of their request, response and message
@@ -273,6 +273,11 @@ descriptions end up on the same column.
 | Glue, Athena views, S3 Tables | `Type` | `Required` (S3 Tables) | | `Comment` |
 | BigQuery | `type` (`REPEATED` is `ARRAY<type>`) | `mode: REQUIRED` | | `description` |
 | Snowflake, Databricks (Terraform) | `type` | `nullable = false` | | `comment` |
+| SQLAlchemy models, `Table(...)` | as the database names it (`VARCHAR(255)`, `TIMESTAMP`), from `Mapped[...]` for a bare `mapped_column()` | `nullable=False`, a primary key, `Mapped[X]` without `Optional` | `primary_key=True` | `comment`, `doc`, the foreign key |
+
+SQLAlchemy models are read without importing them: a class with a `__tablename__` (declarative, `mapped_column`
+with `Mapped[...]` annotations, Flask-SQLAlchemy's `db.Column`), with the columns of the mixins it inherits from
+in the same module, and `Table("name", metadata, Column(...))`, with `schema` from `__table_args__` or the call.
 
 API endpoints and channels get the fields of their payloads: OpenAPI 3 request bodies and successful responses (the
 JSON content first), Swagger 2 body parameters and response schemas, AsyncAPI 2 and 3 message payloads in JSON
@@ -535,14 +540,15 @@ own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own i
 
 - a data model named after the repository, with an entity per dataset, named as its system names it, the way
   Entitix's own data models are named: tables by their SQL name (`mart.daily_pnl`), files by their path, topics and
-  queues by their name (`orders.accepted.v1`), endpoints by their API and path (`positions.quant.internal ·
-  /api/orders`; the relative URLs a code base calls are its own API: `<repository> API · /orders`), market data by
-  vendor and instrument (`yfinance · SPY`), objects and databases by their URI (`s3://lake/prices/latest.parquet`).
-  Calls of one endpoint with other query strings are one entity; where two systems have a dataset of one name, the
+  queues by their name (`orders.accepted.v1`), market data by vendor and instrument (`yfinance · SPY`), objects by
+  their URI (`s3://lake/prices/latest.parquet`). An API is one entity, named by its host
+  (`positions.quant.internal`; the relative URLs a code base calls are its own API, `<repository> API`), whose
+  columns are its endpoints (`/orders/{id}`), typed by the HTTP methods the code calls them with (`GET, PUT,
+  DELETE`), the fields of their payloads in their description. Where two systems have a dataset of one name, the
   system follows it (`orders · warehouse`). The full URI is in the entity's description;
 - its columns: the [columns and API attributes](#columns-and-api-attributes) a schema declares, in their order, with
-  their types, nullability, primary keys and descriptions, then the other columns lineage names (`*` stands for a
-  whole dataset);
+  their types, nullability, primary keys and descriptions, then the other columns lineage names (`*`, of type
+  `ALL`, stands for a whole dataset);
 - a data store per database, bucket, broker or API host;
 - a process per job that moves data, `<job> · <repository>` (`dbt/models/marts/fct_positions.sql · platform`), so
   the processes of several repositories imported into one organization stay apart; the tasks of a workflow (Airflow
@@ -556,6 +562,17 @@ own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own i
 lineage-scan scan path/to/repo -o lineage-report       # writes lineage-report/lineage.entitix.json
 lineage-scan scan path/to/repo -f entitix -o out/      # only the Entitix import file
 ```
+
+The file documents what the code base does with data, as sure as the scan is of it:
+
+- the tests are left out (what `tests/`, `e2e/`, `test_*.py`, `*.spec.ts` and the like read and write is no data
+  flow of the code base);
+- a dataset is an entity when the code reads, writes or calls it, or a schema declares it (a model's table, a
+  specified endpoint); a URL, a path or a connection string the code only mentions is in the reports, not in
+  Entitix, and so is a dataset known only from a string that looks like a path;
+- a name that is only a placeholder (`{table}`), the files of a web site (pages, scripts, styles, images, fonts)
+  and the catalogs of a database (`information_schema`, `pg_catalog`) are no data;
+- a database is the data source of its tables, not an entity.
 
 Entitix keeps what it already holds, so importing the file of a later scan adds only what is new (a column
 already imported keeps its type and description). A scan skips the reports of the last one: its output directory,
@@ -643,6 +660,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
+- ORM models: SQLAlchemy only (Django, SQLModel and Peewee models name their tables but declare no columns to the
+  scanner); a mixin's columns are inherited from the same module only, `declared_attr` columns and single-table
+  inheritance are not followed, and the queries of an ORM (`session.query(User)`) are no reads of its tables.
 - Columns of views and models inferred from their queries have names, not types: types are not propagated through
   SQL. Payload fields are the top-level ones (a nested object is one field, typed by its schema's name);
   `$ref`s into other files are not followed.

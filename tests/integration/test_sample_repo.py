@@ -185,9 +185,11 @@ def test_tables_and_api_endpoints_have_their_declared_columns(result: ScanResult
         "symbol", "side", "quantity", "limit_price", "order_id", "accepted_at",
     ], "what the endpoint is sent, then what it returns"  # fmt: skip
     document = entitix_document(result.graph, ExportContext(project="sample_repo"))
-    typed = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
-    assert typed["positions.quant.internal · /api/orders", "accepted_at"] == "timestamp"
-    assert typed["mart.daily_pnl", "pnl"] == "DECIMAL(18, 2)"
+    columns = {(c["table_name"], c["name"]): c for c in document["columns"]}
+    orders = columns["positions.quant.internal", "/api/orders"]
+    assert orders["data_type"] == "POST", "an endpoint is a column of its API, typed by its methods"
+    assert orders["description"].endswith("order_id uuid, accepted_at timestamp"), "with its fields"
+    assert columns["mart.daily_pnl", "pnl"]["data_type"] == "DECIMAL(18, 2)"
     assert import_document(document).errors == []
 
 

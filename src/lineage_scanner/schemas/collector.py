@@ -103,7 +103,7 @@ class SchemaCollector:
 
     def _assign(self, files: Iterable[SourceFile]) -> list[tuple[SourceFile, list[SchemaProvider]]]:
         """The files some provider supports, with those providers - each prepared with all of its files."""
-        assigned = [(file, [p for p in self._providers if p.supports(file)]) for file in files]
+        assigned = [(file, _hinted(file, [p for p in self._providers if p.supports(file)])) for file in files]
         assigned = [(file, providers) for file, providers in assigned if providers]
         for provider in self._providers:
             try:
@@ -111,6 +111,17 @@ class SchemaCollector:
             except Exception:  # noqa: BLE001 - a broken plugin must not stop schema collection
                 _log.warning("schema provider %s failed to prepare", provider.name, exc_info=True)
         return assigned
+
+
+def _hinted(file: SourceFile, providers: list[SchemaProvider]) -> list[SchemaProvider]:
+    """The providers that read ``file``: those without a hint, and those whose hint its content matches."""
+    if all(provider.hint is None for provider in providers):
+        return providers
+    try:
+        content = file.read_text()
+    except OSError:
+        return [provider for provider in providers if provider.hint is None]
+    return [p for p in providers if p.hint is None or p.hint.search(content)]
 
 
 def _resolve(builder: SchemaCatalogBuilder, pending: list[_Pending]) -> None:

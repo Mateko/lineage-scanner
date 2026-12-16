@@ -21,7 +21,7 @@ from lineage_scanner.domain.models import (
     TransformationType,
 )
 from lineage_scanner.exporters import ExportContext, get_exporter
-from lineage_scanner.exporters.entitix import WHOLE, entitix_document
+from lineage_scanner.exporters.entitix import WHOLE, WHOLE_TYPE, entitix_document
 from tests.entitix_import import import_document
 
 CONTEXT = ExportContext(project="proj", version="9.9.9")
@@ -46,8 +46,8 @@ def _flow(source: Dataset, target: Dataset, job: Job, *columns: ColumnMapping) -
     return Flow(source, target, job, SourceLocation(job.source_path, 1), "test", 0.9, columns)
 
 
-def _access(dataset: Dataset, mode: AccessMode, job: Job) -> Access:
-    return Access(dataset, mode, job, SourceLocation(job.source_path, 2), "test", 0.9)
+def _access(dataset: Dataset, mode: AccessMode, job: Job, confidence: float = 0.9, **attributes: str) -> Access:
+    return Access(dataset, mode, job, SourceLocation(job.source_path, 2), "test", confidence, attributes=attributes)
 
 
 def _graph(*results: ExtractionResult) -> LineageGraph:
@@ -160,13 +160,14 @@ def test_entities_columns_and_data_sources() -> None:
     document = entitix_document(_scan(), CONTEXT)
     entities = {e["name"]: e["entity_type"] for e in document["entities"]}
     assert entities == {
-        "raw.trades": "TABLE", "ref.desks": "TABLE", "mart.pnl": "TABLE",
-        REPORT.id: "FILE", LATEST.id: "FILE", GRANTED.id: "FILE",
+        "raw.trades": "TABLE", "ref.desks": "TABLE", "mart.pnl": "TABLE", REPORT.id: "FILE", LATEST.id: "FILE",
         "pnl.v1": "KAFKA_TOPIC", "projects/p/topics/pnl": "MESSAGE_QUEUE",
-    }  # fmt: skip
-    columns = {(c["table_name"], c["name"]) for c in document["columns"]}
-    assert {("mart.pnl", "pnl"), ("mart.pnl", "*"), ("raw.trades", "status")} <= columns
-    assert all(c["data_type"] == "UNKNOWN" and c["entity_id"] for c in document["columns"])
+    }, "the store the script only names is no entity, nor the dataset named at runtime"  # fmt: skip
+    columns = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
+    assert {("mart.pnl", "pnl"), ("mart.pnl", "*"), ("raw.trades", "status")} <= set(columns)
+    assert {t for (_, name), t in columns.items() if name == WHOLE} == {WHOLE_TYPE}
+    assert {t for (_, name), t in columns.items() if name != WHOLE} == {"UNKNOWN"}
+    assert all(c["entity_id"] for c in document["columns"])
     assert {(s["name"], s["source_type"], s["host"]) for s in document["data_sources"]} == {
         ("warehouse", "DATABASE", None), ("s3://lake", "FILE_SYSTEM", "lake"),
         ("kafka", "KAFKA_CLUSTER", None), ("pubsub", "MQ_BROKER", None),
@@ -178,8 +179,10 @@ def test_entities_columns_and_data_sources() -> None:
 
 def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_columns() -> None:
     api = Dataset("https://svc.io", "/v1/pnl", DatasetKind.API)
-    graph = _scan()
-    graph = replace(graph, datasets={**graph.datasets, api.id: api}).with_schemas([
+    spec = Job("proj", "api/openapi.yaml", "yaml")
+    graph = _graph(ExtractionResult(spec.name, "yaml", [spec], [_access(api, AccessMode.REFERENCE, spec)]))
+    graph = replace(_scan(), datasets={**_scan().datasets, api.id: api}, accesses=[*_scan().accesses, *graph.accesses])
+    graph = graph.with_schemas([
         DatasetSchema(PNL, (SchemaField("trade_date", "DATE", False, True), SchemaField("desk", "VARCHAR(64)", False),
                             SchemaField("note", "X" * 300, description="Free text")), "sql/ddl.sql"),
         DatasetSchema(api, (SchemaField("pnl", "decimal", True, description="P&L of the desk"),), "api/openapi.yaml"),
@@ -200,12 +203,12 @@ def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_colum
     assert desk["description"] == "Declared in sql/ddl.sql, found by lineage-scanner 9.9.9"
     assert (len(note["data_type"]), note["description"]) == (100, "Free text"), "Entitix holds 100 characters"
     assert (pnl["data_type"], pnl["is_nullable"]) == ("UNKNOWN", True), "a column only lineage names"
-    (endpoint,) = [c for c in document["columns"] if c["table_name"] == "svc.io · /v1/pnl"]
+    (endpoint,) = [c for c in document["columns"] if c["table_name"] == "svc.io"]
     assert endpoint | {"id": 0} == {
-        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": "svc.io · /v1/pnl", "name": "pnl",
-        "data_type": "decimal", "is_primary_key": False, "is_nullable": True, "is_unique": False,
-        "description": "P&L of the desk",
-    }  # fmt: skip
+        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": "svc.io", "name": "/v1/pnl",
+        "data_type": "HTTP", "is_primary_key": False, "is_nullable": True, "is_unique": False,
+        "description": "https://svc.io/v1/pnl, found by lineage-scanner 9.9.9; fields: pnl decimal",
+    }, "an endpoint a schema declares, and nobody calls: its fields are in its description"  # fmt: skip
     entity = next(e for e in document["entities"] if e["id"] == endpoint["entity_id"])
     assert entity["entity_type"] == "REST_API"
     imported = import_document(document)
@@ -221,12 +224,8 @@ def test_entities_are_named_as_their_systems_name_them() -> None:
         Dataset("hdfs://nn", "/lake/ticks", DatasetKind.FILE): "hdfs://nn/lake/ticks",
         Dataset("kafka://broker:9092", "fills.v1", DatasetKind.STREAM): "fills.v1",
         Dataset("sqs", "orders-dlq", DatasetKind.QUEUE): "orders-dlq",
-        Dataset("https://api.vendor.com", "/v2/eod/{day}", DatasetKind.API): "api.vendor.com · /v2/eod/{day}",
-        Dataset("http://127.0.0.1:8021", "/", DatasetKind.API): "127.0.0.1:8021 · /",
-        Dataset("endpoint", "orders/{id}", DatasetKind.API): "proj API · /orders/{id}",
         Dataset("yfinance", "SPY", DatasetKind.MARKET_DATA): "yfinance · SPY",
         Dataset("s3://lake", "prices/latest.parquet", DatasetKind.OBJECT_STORE): "s3://lake/prices/latest.parquet",
-        Dataset("postgres", "db:5432/oms", DatasetKind.DATABASE): "postgres://db:5432/oms",
         Dataset("kafka://fills.v1", "/", DatasetKind.STREAM): "kafka://fills.v1/",
     }
     job = Job("proj", "load.py", "python")
@@ -238,17 +237,34 @@ def test_entities_are_named_as_their_systems_name_them() -> None:
     assert import_document(document).errors == []
 
 
-def test_calls_of_one_endpoint_with_other_query_strings_are_one_entity() -> None:
+def test_an_api_is_an_entity_whose_columns_are_its_endpoints() -> None:
     job = Job("proj", "ui/api.ts", "typescript")
-    calls = [Dataset("endpoint", path, DatasetKind.API) for path in ("activity", "activity?limit={n}", "activity#top")]
-    graph = _graph(ExtractionResult(job.name, "typescript", [job], [_access(d, AccessMode.READ, job) for d in calls]))
-    document = entitix_document(graph, CONTEXT)
-    (entity,) = document["entities"]
-    assert entity["name"] == "proj API · /activity"
-    assert entity["description"].startswith(
-        "endpoint://activity, endpoint://activity#top, endpoint://activity?limit={n}"
-    )
-    assert import_document(document).uses == {("ui/api.ts · proj", "api.ts", "READ", "proj API · /activity.*")}
+    calls = [
+        _access(Dataset("endpoint", "auth/login", DatasetKind.API), AccessMode.WRITE, job, http_method="POST"),
+        _access(Dataset("endpoint", "/auth/me", DatasetKind.API), AccessMode.READ, job, http_method="GET"),
+        _access(Dataset("endpoint", "users/{id}", DatasetKind.API), AccessMode.READ, job, http_method="get"),
+        _access(Dataset("endpoint", "users/{id}?full=1", DatasetKind.API), AccessMode.WRITE, job, http_method="PUT"),
+        _access(Dataset("endpoint", "users/{id}#top", DatasetKind.API), AccessMode.WRITE, job, http_method="DELETE"),
+        _access(Dataset("https://api.vendor.com", "/v2/eod/{day}", DatasetKind.API), AccessMode.READ, job),
+        _access(Dataset("http://api.vendor.com", "/v2/fx", DatasetKind.API), AccessMode.READ, job),
+    ]
+    document = entitix_document(_graph(ExtractionResult(job.name, "typescript", [job], calls)), CONTEXT)
+    entities = {e["name"]: e for e in document["entities"]}
+    assert set(entities) == {"proj API", "api.vendor.com"}, "the relative URLs are the code base's own API"
+    assert entities["proj API"]["description"].startswith("The API called by relative URLs, 3 endpoints")
+    endpoints = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
+    assert endpoints == {
+        ("proj API", "/auth/login"): "POST", ("proj API", "/auth/me"): "GET",
+        ("proj API", "/users/{id}"): "GET, PUT, DELETE",
+        ("api.vendor.com", "/v2/eod/{day}"): "HTTP", ("api.vendor.com", "/v2/fx"): "HTTP",
+    }, "an endpoint called with other query strings is one column; http and https of a host are one API"  # fmt: skip
+    imported = import_document(document)
+    assert imported.errors == [] and not imported.skipped
+    assert {(usage, column) for *_, usage, column in imported.uses} == {
+        ("WRITE", "proj API./auth/login"), ("READ", "proj API./auth/me"),
+        ("READ", "proj API./users/{id}"), ("WRITE", "proj API./users/{id}"),
+        ("READ", "api.vendor.com./v2/eod/{day}"), ("READ", "api.vendor.com./v2/fx"),
+    }  # fmt: skip
 
 
 def test_datasets_of_two_systems_with_one_name_are_named_with_their_system() -> None:
@@ -273,9 +289,49 @@ def test_datasets_of_two_systems_with_one_name_are_named_with_their_system() -> 
 def test_only_jobs_that_use_data_are_processes() -> None:
     config = Job("proj", "config/settings.yaml", "yaml")
     reference = ExtractionResult(config.name, "yaml", [config], [_access(GRANTED, AccessMode.REFERENCE, config)])
-    document = entitix_document(_graph(reference), CONTEXT)
+    assert entitix_document(_graph(reference), CONTEXT)["entities"] == [], "a store it only names is no entity"
+    model = Job("proj", "app/models.py", "python")
+    declared = ExtractionResult(model.name, "python", [model], [_access(PNL, AccessMode.REFERENCE, model)])
+    graph = _graph(reference, declared).with_schemas([DatasetSchema(PNL, (SchemaField("pnl", "NUMERIC"),), "m.py")])
+    document = entitix_document(graph, CONTEXT)
     assert document["processes"] == [] and document["mappings"] == []
-    assert [e["name"] for e in document["entities"]] == [GRANTED.id], "the data store it names is still an entity"
+    assert [e["name"] for e in document["entities"]] == ["mart.pnl"], "a table its model declares is an entity"
+
+
+def test_what_tests_do_and_what_no_evidence_is_sure_of_are_left_out() -> None:
+    job = Job("proj", "etl/load.py", "python")
+    test = Job("proj", "tests/test_load.py", "python")
+    named = {
+        Dataset("file", "fixtures/x.csv", DatasetKind.FILE): test,
+        Dataset("file", "attachment.csv", DatasetKind.FILE): job,  # only a string that looks like a path
+        Dataset("warehouse", "{table}", DatasetKind.TABLE): job,
+        Dataset("file", "site/index.html", DatasetKind.FILE): job,
+        Dataset("s3://cdn", "img/logo.png", DatasetKind.OBJECT_STORE): job,
+        Dataset("file", "dist/robots.txt", DatasetKind.FILE): job,
+    }
+    accesses = [_access(TRADES, AccessMode.READ, job), _access(TRADES, AccessMode.WRITE, test)]
+    accesses += [
+        _access(dataset, AccessMode.READ, by, 0.35 if dataset.name == "attachment.csv" else 0.9)
+        for dataset, by in named.items()
+    ]
+    flows = [_flow(TRADES, PNL, test)]
+    graph = _graph(ExtractionResult(job.name, "python", [job, test], accesses, flows))
+    document = entitix_document(graph, CONTEXT)
+    assert [e["name"] for e in document["entities"]] == ["raw.trades"]
+    assert [p["name"] for p in document["processes"]] == ["etl/load.py · proj"]
+    assert {m["usage_type"] for m in document["mappings"]} == {"READ"}
+
+
+def test_a_database_is_the_data_source_of_its_tables_not_an_entity() -> None:
+    database = Dataset("postgres://db:5432", "oms", DatasetKind.DATABASE)
+    job = Job("proj", "load.py", "python")
+    accesses = [_access(database, AccessMode.READ, job), _access(TRADES, AccessMode.READ, job)]
+    document = entitix_document(_graph(ExtractionResult(job.name, "python", [job], accesses)), CONTEXT)
+    assert [e["name"] for e in document["entities"]] == ["raw.trades"]
+    assert {(s["name"], s["source_type"], s["host"]) for s in document["data_sources"]} == {
+        ("postgres://db:5432", "DATABASE", "db"), ("warehouse", "DATABASE", None),
+    }  # fmt: skip
+    assert import_document(document).errors == []
 
 
 def test_long_names_are_cut_to_what_entitix_holds() -> None:

@@ -36,6 +36,8 @@ DEFAULT_FALLBACK_DIALECTS: Final[tuple[str | None, ...]] = (
     None, "postgres", "snowflake", "bigquery", "tsql", "spark", "mysql", "oracle", "duckdb",
 )  # fmt: skip
 _PSEUDO_TABLES: Final = frozenset({"dual", "sysdummy1", "information_schema"})
+_CATALOG_SCHEMAS: Final = frozenset({"information_schema", "pg_catalog", "performance_schema", "sys", "mysql"})
+_CATALOG_TABLES: Final = re.compile(r"^(?:pg_\w+|sqlite_(?:master|schema|sequence|temp_master)|dual)$")
 _IDENT: Final = r"(?:[\w$#@{}]+|\"[^\"]+\"|`[^`]+`|\[[^\]]+\])"
 _QUALIFIED: Final = rf"{_IDENT}(?:\s*\.\s*{_IDENT}){{0,3}}"
 _FALLBACK_SOURCE: Final = re.compile(rf"\b(?:from|join|using)\s+(?P<name>{_QUALIFIED})", re.IGNORECASE)
@@ -286,7 +288,7 @@ class SqlAnalyzer:
                 external_sources.extend(_literal_strings(table.this))
                 continue
             name = table_name(table)
-            if name and not (not table.db and name in cte_names) and name not in _PSEUDO_TABLES:
+            if name and not (not table.db and name in cte_names) and not is_system_table(name):
                 sources.append(name)
         targets = [name for node in shape.target_nodes if (name := table_name(node))]
         columns, output_columns = self._column_lineage_of(shape, targets, dialect)
@@ -552,9 +554,18 @@ def _names(matches: Iterator[re.Match[str]], ctes: set[str]) -> list[str]:
     for match in matches:
         raw = re.sub(r"\s*\.\s*", ".", match.group("name"))
         name = normalize_table_name(raw)
-        if name and name not in ctes and name not in _KEYWORDS and name not in _PSEUDO_TABLES:
+        if name and name not in ctes and name not in _KEYWORDS and not is_system_table(name):
             names.append(name)
     return list(dict.fromkeys(names))
+
+
+def is_system_table(name: str) -> bool:
+    """A table of the database itself: its catalog (``information_schema.tables``, ``pg_type``) or a dummy."""
+    parts = name.lower().split(".")
+    table, schema = parts[-1], parts[-2] if len(parts) > 1 else ""
+    if name.lower() in _PSEUDO_TABLES or schema in _CATALOG_SCHEMAS:
+        return True
+    return not schema and bool(_CATALOG_TABLES.match(table))
 
 
 def _naive_split(sql: str) -> list[tuple[str, int]]:

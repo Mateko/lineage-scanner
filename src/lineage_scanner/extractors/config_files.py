@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Final
 
 import yaml
 
-from lineage_scanner.analysis.code.literals import LiteralKind
+from lineage_scanner.analysis.code.literals import LiteralKind, is_tool_file
 from lineage_scanner.analysis.iac.documents import TolerantLoader
 from lineage_scanner.analysis.sql.detection import looks_like_sql
 from lineage_scanner.analysis.sql.mapper import SqlContext
@@ -188,7 +188,13 @@ class ConfigFileExtractor(Extractor):
             )
             return
         finding = self.context.classifier.classify(value)
-        if finding is None and has_data_extension(value) and "/" in value and " " not in value:
+        if (
+            finding is None
+            and has_data_extension(value)
+            and "/" in value
+            and " " not in value
+            and not is_tool_file(value)
+        ):
             dataset = self.context.resolver.file(value)
             confidence = Confidence.MEDIUM
         elif finding is not None and finding.kind is LiteralKind.SQL:

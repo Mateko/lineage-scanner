@@ -37,6 +37,7 @@ from typing import Final, Protocol
 from lineage_scanner.analysis.code.dagster import FRAMEWORK, NAMESPACE, AssetOutput, asset_outputs
 from lineage_scanner.analysis.code.modules import ModuleIndex, common_prefix, import_aliases, is_package, module_name
 from lineage_scanner.analysis.code.orchestration import AssetRef, Dag, dotted_name, keyword, placeholder, string
+from lineage_scanner.discovery.files import is_test_path
 from lineage_scanner.domain.models import Dataset, DatasetKind
 from lineage_scanner.domain.naming import DatasetResolver
 
@@ -45,8 +46,6 @@ _MAX_OPTIONS: Final = 16
 _BINDS: Final = ("Definitions", "with_resources")
 _DEFINES: Final = ("asset", "Asset")
 _FIELD: Final = re.compile(r"\{([\w.]+)\}")
-_TEST_NAME: Final = re.compile(r"^(?:test_.*|.*_test|conftest)\.py$")
-_TEST_DIRS: Final = frozenset({"test", "tests", "testing"})
 _RESOLVER: Final = DatasetResolver()
 
 type Reader = Callable[[str], str | None]
@@ -334,8 +333,7 @@ class _Module:
 
     @property
     def is_test(self) -> bool:
-        pure = PurePosixPath(self.path)
-        return bool(_TEST_NAME.match(pure.name)) or any(part in _TEST_DIRS for part in pure.parts[:-1])
+        return is_test_path(self.path)
 
 
 class _Evaluator:

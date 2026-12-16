@@ -62,6 +62,14 @@ def test_yaml_config_values(extract_file: ExtractFile) -> None:
     assert not any("example.org" in d for d in found)
 
 
+def test_config_paths_to_the_tools_of_the_code_base_are_no_data(extract_file: ExtractFile) -> None:
+    result = extract_file(
+        "frontend/tsconfig.app.json",
+        json.dumps({"extends": "../tsconfig.json", "deps": "backend/requirements*.txt", "seed": "data/seed/users.csv"}),
+    )
+    assert ids(result) == {"file://data/seed/users.csv"}
+
+
 def test_env_properties_and_xml(extract_file: ExtractFile) -> None:
     env = extract_file("deploy/.env", "export DATABASE_URL=postgres://u:pw@pg:5432/app\nDEBUG=true\n")
     assert ids(env) == {"postgres://pg:5432/app"}

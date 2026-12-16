@@ -34,7 +34,7 @@ flowchart TB
     X1[Code / SQL / Notebook / Config / ApiSpec / Terraform / Shell extractors]
     X2[python-ast / tree-sitter / lexical frontends]
     X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown /<br/>Entitix import file]
-    X4[SQL DDL / dbt properties / dbt project artifacts + seeds /<br/>tables declared as infrastructure]
+    X4[SQL DDL / dbt properties / dbt project artifacts + seeds /<br/>tables declared as infrastructure / ORM models]
     X5[(SQLite cache store)]
   end
   CLI --> SC
@@ -285,7 +285,11 @@ flowchart LR
 1. **Collect.** `SqlSchemaProvider` (DDL column lists; CTAS/views/dbt models as *definitions*),
    `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
    seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned), `InfrastructureSchemaProvider`
-   (tables and views declared in Terraform, CloudFormation and Kubernetes manifests) and explicit schema files.
+   (tables and views declared in Terraform, CloudFormation and Kubernetes manifests), `OrmSchemaProvider`
+   (SQLAlchemy models and `Table` objects, read with `ast`: ADR-42) and explicit schema files. A provider of the
+   files of a language sets a `hint`, a pattern of what a file holds for it (`Column(` / `Table(`): the collector
+   gives it only the files that match, so the other Python files are no input of the catalog and editing them
+   keeps the cached catalog.
    Every provider is first `prepare`d with all the files it supports, for formats whose files depend on each
    other: the infrastructure provider builds the repository's Terraform index, so a child module's tables are
    declared once per call instance, named by the call's arguments. Each relation carries a `SchemaOrigin`; the most trustworthy one wins (catalog > declared > inferred >
@@ -387,7 +391,8 @@ flowchart LR
   answers today, which gives early cutoff per relation, import and symbol: a new column in `raw.trades`
   re-extracts the readers of `raw.trades` only, a new module re-extracts the files whose imports it changes, a
   changed `terraform.tfvars` re-extracts the `.tf` files that use the variables it sets.
-* **Durable facts.** The schema catalog is keyed by the digests of the scanned files a schema provider claims,
+* **Durable facts.** The schema catalog is keyed by the digests of the scanned files a schema provider claims
+  (a file a provider's `hint` does not match is not claimed),
   the explicit schema files, and size + mtime of the files providers read outside the scan (`SchemaProvider.inputs`:
   dbt artifacts, seeds). The four most recent catalogs are kept, so switching branches back and forth stays
   cheap. The `DagsterIndex` is a durable fact too, keyed by the digests of all Python files (any of them may
@@ -406,10 +411,16 @@ data models. `_steps` groups jobs into processes (a workflow's tasks in dependen
 and the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
 one mapping per step, column and usage - a column feeding several targets gets a step per target - before the
 columns are derived from them. `tests/entitix_import.py` models Entitix's import rules so the tests can check that
-nothing is skipped or rejected. `_entity_names` names entities (ADR-39): `_label` gives what a dataset is called
-in its system, datasets of one label and one namespace become one entity, and labels shared by several namespaces
-get `_system` as a qualifier. `_processes` keeps the processes some mapping uses (ADR-40). `_columns` writes the declared fields of an entity first, in their order and with
-their details (data types cut to Entitix's 100 characters), then the other columns of its mappings, then `*`.
+nothing is skipped or rejected. `_documented` first narrows the graph to what Entitix documents (ADR-43): the
+evidence outside the tests (`discovery.files.is_test_path`) of the datasets some evidence at `SURE` confidence names
+and the code uses or a schema declares, through `LineageGraph.restricted`. `_entity_names` names entities (ADR-39):
+`_label` gives what a dataset is called in its system - an API endpoint, its API (ADR-44) -, datasets of one label
+and one system become one entity, and labels shared by several systems get `_system` as a qualifier. `_processes`
+keeps the processes some mapping uses (ADR-40). `_columns` writes the declared fields of an entity first, in their
+order and with their details (data types cut to Entitix's 100 characters), then the other columns of its
+mappings, then `*` (type `ALL`); `_endpoints` writes the columns of an API, its endpoints (`_endpoint`: the path
+without query string), typed by the HTTP methods of their calls, and `_column_of` maps what flows and accesses do
+with an endpoint's dataset to its endpoint.
 
 ## API and message payloads
 

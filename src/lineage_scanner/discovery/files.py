@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,19 @@ DEFAULT_EXCLUDES: Final = (
 )  # fmt: skip
 
 _BINARY_PROBE_BYTES: Final = 8192
+
+
+_TEST_DIRS: Final = frozenset({"test", "tests", "testing", "__tests__", "e2e", "cypress"})
+_TEST_FILES: Final = re.compile(
+    r"^(?:test_\w*\.py|\w+_test\.(?:py|go)|conftest\.py|\w+_spec\.rb|[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?"
+    r"|\w+Tests?\.(?:java|kt|scala|cs))$"
+)
+
+
+def is_test_path(path: str) -> bool:
+    """A file of the tests of a code base, by the conventions of pytest, Go, Jest, Vitest, Playwright, JUnit."""
+    pure = PurePosixPath(path.replace("\\", "/"))
+    return bool(_TEST_FILES.match(pure.name)) or any(part.lower() in _TEST_DIRS for part in pure.parts[:-1])
 
 
 @dataclass(frozen=True, slots=True)
