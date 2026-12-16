@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Final
 
 from lineage_scanner.analysis.sql.analyzer import SqlAnalysis, SqlAnalyzer, SqlStatementLineage
+from lineage_scanner.domain.cloud import name_parts
 from lineage_scanner.domain.models import (
     Access,
     AccessMode,
@@ -22,6 +25,27 @@ from lineage_scanner.domain.models import (
 )
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
+
+_PLAIN_IDENTIFIER: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_BACKTICK_DIALECTS: Final = frozenset({"bigquery", "databricks", "spark", "spark2", "hive", "mysql"})
+_SYSTEM_DIALECTS: Final = {
+    "bigquery": "bigquery", "snowflake": "snowflake", "redshift": "redshift", "databricks": "databricks",
+    "glue": "athena", "athena": "athena", "trino": "trino", "clickhouse": "clickhouse", "teradata": "teradata",
+}  # fmt: skip
+
+
+def quote_name(name: str, dialect: str | None = None) -> str:
+    """A dotted relation name as SQL of ``dialect``: parts that are not plain identifiers are quoted."""
+    quote = "`" if dialect in _BACKTICK_DIALECTS else '"'
+    return ".".join(
+        part if _PLAIN_IDENTIFIER.fullmatch(part) else f"{quote}{part.replace(quote, '')}{quote}"
+        for part in name_parts(name)
+    )
+
+
+def _dialect(context: SqlContext) -> str | None:
+    """The context's dialect, else the one of the engine its tables live in."""
+    return context.dialect or (_SYSTEM_DIALECTS.get(context.system) if context.system else None)
 
 
 @dataclass(slots=True)
@@ -48,6 +72,8 @@ class SqlContext:
     system: str | None = None
     attributes: Mapping[str, str] = field(default_factory=dict)
     relative_lines: bool = True
+    dialect: str | None = None
+    """The engine's dialect when known (tried before the configured one and the fallbacks)."""
 
 
 class SqlLineageMapper:
@@ -56,13 +82,37 @@ class SqlLineageMapper:
     def __init__(self, analyzer: SqlAnalyzer, resolver: DatasetResolver) -> None:
         self._analyzer = analyzer
         self._resolver = resolver
+        self._dialects: dict[str, SqlAnalyzer] = {}
 
     @property
     def analyzer(self) -> SqlAnalyzer:
         return self._analyzer
 
     def map_sql(self, sql: str, context: SqlContext) -> SqlFindings:
-        return self.map_analysis(self._analyzer.analyze(sql), context)
+        return self.map_analysis(self._for(_dialect(context)).analyze(sql), context)
+
+    def map_derived(self, name: str, query: str, context: SqlContext) -> SqlFindings:
+        """``query`` defines (or fills) the relation ``name``: a view, a scheduled query's destination.
+
+        A plain query is mapped as ``CREATE VIEW <name> AS <query>`` - table and column lineage into ``name``;
+        anything else (a script, DML) is mapped as written. The prefix shares the query's first line, so
+        statement lines still map onto the file.
+        """
+        analyzer = self._for(_dialect(context))
+        body = query.strip().rstrip(";").rstrip()
+        leading = query[: len(query) - len(query.lstrip())].count("\n")
+        context = replace(context, line=context.line + leading) if context.relative_lines and leading else context
+        if body and analyzer.is_query_only(body):
+            return self.map_analysis(analyzer.analyze(f"CREATE VIEW {quote_name(name, _dialect(context))} AS {body}"),
+                                     context)  # fmt: skip
+        return self.map_analysis(analyzer.analyze(query), context)
+
+    def _for(self, dialect: str | None) -> SqlAnalyzer:
+        if dialect is None:
+            return self._analyzer
+        if dialect not in self._dialects:
+            self._dialects[dialect] = self._analyzer.preferring(dialect)
+        return self._dialects[dialect]
 
     def map_analysis(self, analysis: SqlAnalysis, context: SqlContext) -> SqlFindings:
         findings = SqlFindings()

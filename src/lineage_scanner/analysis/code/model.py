@@ -13,7 +13,10 @@ taint-based flow inference relies on.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from lineage_scanner.analysis.code.orchestration import Dag
 
 MODULE_SCOPE: Final = "<module>"
 
@@ -54,6 +57,8 @@ class CallSite:
     inputs: frozenset[int] = frozenset()
     text: str = ""
     via_attribute: bool = False
+    qualified: bool = False
+    """``callee`` was resolved through an import or a tracked instance (it names a module-level symbol)."""
 
     def argument(self, position: int | None = None, keyword: str | None = None) -> Argument | None:
         """Find an argument by keyword first, then by position."""
@@ -127,6 +132,10 @@ class CodeModel:
     functions: list[FunctionDef] = field(default_factory=list)
     literals: list[StringLiteral] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
+    imports: dict[str, str] = field(default_factory=dict)
+    """Local alias -> fully qualified imported name (``load`` -> ``etl.io.load``)."""
+    dags: tuple[Dag, ...] = ()
+    """Airflow DAGs defined by the module (Python frontend)."""
 
     def events(self) -> list[Event]:
         merged: list[Event] = [*self.calls, *self.assignments, *self.returns]

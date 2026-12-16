@@ -1,6 +1,7 @@
 # Research and design decisions
 
 Research carried out before implementation (December 2026), the options considered and the decisions taken.
+Section 5 covers the research for 0.2 (schema-aware and indirect column lineage).
 
 ## 1. Landscape
 
@@ -69,16 +70,437 @@ and transferable between worker processes.
 
 * 200+ unit and integration tests, including a detection matrix (24 ecosystems), a polyglot sample repository
   (Python, Spark, SQL, dbt, Java, TypeScript, Go, Scala, R, notebook, YAML, `.env`, OpenAPI, Terraform, shell,
-  docker-compose) with expected cross-language lineage, a secret-leak check across every output format and
-  sequential/parallel equivalence.
+  docker-compose, Airflow, CloudFormation / SAM, Strimzi Kafka Connect, a Terraform BigQuery module) with
+  expected cross-language lineage, a secret-leak check across every output format and sequential/parallel
+  equivalence.
+* The HCL parser read 132k lines of public Terraform (Cloud Foundation Fabric, terraform-google-bigquery,
+  cloudposse terraform-aws-glue, terraform-aws-modules s3-bucket and rds) without an unreadable attribute.
 * Stress tests on real projects (sqlglot, networkx, mypy - up to ~900 files in ~2s) used to tune precision:
   language scoping, shape-dependent filters without dynamic targets, library-prefixed dataframe readers and
   bounded co-occurrence inference.
 
 ## 4. Roadmap
 
-* Schema-aware column lineage (`SELECT *` expansion) from dbt `catalog.json`, information_schema dumps or DDL.
-* `INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.
-* Cross-module call graphs for Python and JVM.
-* CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies.
-* Incremental scans with a content-hash cache.
+* ~~Schema-aware column lineage (`SELECT *` expansion) from dbt `catalog.json`, information_schema dumps or DDL.~~
+  (0.2, see section 5)
+* ~~`INDIRECT` column lineage (filters, joins, group-bys) in the OpenLineage facet.~~ (0.2, see section 5)
+* ~~Cross-module call graphs for Python~~ (0.2, see section 6); JVM languages remain.
+* ~~CloudFormation / Kubernetes CRDs / Airflow DAG task dependencies~~ (0.2, see section 8), plus Kafka Connect.
+  ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
+  BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
+  evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). ~~DAG factories~~ (0.2, see
+  section 11). ~~Dagster / Prefect~~ (0.2, see section 12). ~~Terraform module instantiation~~ (0.2, see section
+  13). ~~Dagster IO managers~~ (0.2, see section 14).
+  Remaining: JVM cross-module calls.
+* ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
+
+## 5. Schema-aware and indirect column lineage (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [OpenLineage column lineage facet](https://openlineage.io/docs/spec/facets/dataset-facets/column_lineage_facet/) and its [1-2-0 JSON schema](https://openlineage.io/spec/facets/1-2-0/ColumnLineageDatasetFacet.json) (still the latest version) | `transformations[]` items are `{type, subtype, description, masking}`; `type` is `DIRECT` (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) or `INDIRECT` (`JOIN`, `GROUP_BY`, `FILTER`, `SORT`, `WINDOW`, `CONDITIONAL`). The optional top-level `dataset` list holds lineage "that affects the whole dataset"; the docs call the per-field alternative "almost a cartesian product" and recommend `dataset`. `transformationType`/`transformationDescription` are deprecated. |
+| [dbt catalog.json](https://docs.getdbt.com/reference/artifacts/catalog-json) (schema v1) | `nodes` and `sources` keyed by `unique_id`; `metadata` (`database`, `schema`, `name`) plus `columns` with `name`, `type`, `index`. The docs describe `columns` as a list while real artifacts key it by column name - both are accepted. |
+| [dbt manifest.json](https://docs.getdbt.com/reference/artifacts/manifest-json) (v12 for dbt 1.8-1.11 / 2.0) | Documented columns from properties files; relation keys (`alias`, `relation_name`, `identifier`, `source_name`) are not listed in the docs and are read defensively. |
+| [dbt model/source properties](https://docs.getdbt.com/reference/source-properties) | `models[].columns[].name`, `sources[].tables[]` with `identifier`; column lists are documentation and frequently partial. |
+
+### Verified hands-on (sqlglot 30.40)
+
+* `MappingSchema` requires uniform nesting (`SchemaError: Table prices must match the schema's nesting level`)
+  - real repositories mix `t`, `db.t` and `catalog.db.t`. Padding every entry to depth three with a placeholder
+  and passing it as `qualify(db=..., catalog=...)` works and keeps the query's own spelling.
+* `lineage()` accepts a pre-built `scope`, so one `qualify` + `build_scope` can serve direct lineage, indirect
+  lineage and output-column inference.
+* `lineage()` includes `CASE` conditions and window keys as ordinary downstream columns (`pos <- side` came
+  out as `AGGREGATION`) and never looks at `WHERE`/`JOIN`/`GROUP BY` - INDIRECT lineage must be computed.
+* It qualifies only the occurrence it followed (`CASE WHEN t.qty > 0 THEN qty END`), and `qualify` leaves
+  root-scope columns unqualified when a single source is selected: occurrence matching must accept
+  unqualified names.
+* `qualify` raises instead of guessing: correlated subqueries over unknown tables (`Cannot resolve 'v' due
+  to missing source schemas`), `HAVING q` where `q` is both an alias and a column, and columns a *known* schema
+  lacks (`Unknown column`). Previously such statements silently lost all column lineage.
+* `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue` (and `Rank`) subclass `AggFunc`.
+* `JOIN ... USING` is rewritten to `ON` by `qualify`; `MERGE` exposes `whens[].{condition, then}` with
+  `Update`/`Insert` branches; `UPDATE` exposes `expressions`, `from_`, `where`.
+
+### ADR-8: A schema catalog built in a pre-pass
+*Context:* `SELECT *` and unqualified columns in joins cannot be resolved without schemas, and dbt projects
+are chains of `select *` models. *Decision:* Before extraction, `SchemaProvider`s collect relations (with a
+trust ranking: warehouse catalog > declared > inferred > documented) and definitions (CTAS, views, dbt
+models) whose output columns are inferred in dependency order. The immutable `SchemaCatalog` is shipped to
+every worker. dbt artifacts are located through `dbt_project.yml` because `target/` is not scanned.
+*Consequences:* One extra parse of SQL files and one `qualify` per derived relation (about 1 s for a 600-model
+project); embedded SQL in application code does not contribute schemas.
+
+### ADR-9: OpenLineage semantics for indirect lineage
+*Decision:* Classify by syntactic position. Per output column: a source column is `CONDITIONAL`/`WINDOW` only
+if *every* occurrence is a condition or window key (a value occurrence keeps it `DIRECT`). Dataset-wide
+(`FILTER`, `JOIN`, `GROUP_BY`, `SORT`) dependencies are stored once per flow with an empty target column and
+exported in the facet's `dataset` list, not repeated for every field. `COALESCE` arguments flow into the
+value and stay `DIRECT` even though the spec mentions it under `CONDITIONAL`; navigation window functions are
+`TRANSFORMATION`, not `AGGREGATION`.
+
+### ADR-10: Degrade, never drop
+sqlglot's refusal to guess is correct for an optimizer but wrong for lineage discovery. Qualification is
+retried with increasingly lenient assumptions (innermost-scope resolution, no alias expansion, no schema),
+and a column qualified with a table alias is taken as proof that the column exists.
+
+## 6. Cross-module data-flow for Python (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [PyCG: Practical Call Graph Generation in Python](https://arxiv.org/abs/2103.00587) (ICSE 2021) | Static, context-insensitive call graphs that follow modules, classes, closures and higher-order functions; the authors report ~99.2% precision and ~69.9% recall. Precision over recall is the right trade-off for lineage too: a wrong edge invents a pipeline, a missing one only weakens it. |
+| [JARVIS](https://arxiv.org/abs/2305.05949) (2023) | Successor work reporting better precision, recall and speed than PyCG by being flow-sensitive and application-centred - analyse the project, not its dependencies. |
+| [Pysa](https://engineering.fb.com/security/pysa/) and its [documentation](https://pyre-check.org/docs/pysa-basics/) | Taint analysis at Meta scale is summary-based: iterative rounds compute, per function, which return values carry source data and which parameters reach sinks; callers reuse the summaries instead of re-analysing callees. |
+| [Compositional taint analysis for enforcing security policies at scale](https://cdn.amazon.science/fd/bf/599c58144464b061bda3ce078ae3/compositional-taint-analysis-for-enforcing-security-policies-at-scale.pdf) (Amazon) | Compositional (per-function summary) analysis is what makes taint tracking scale to large code bases and incremental runs. |
+| [PyFlow](https://arxiv.org/abs/2608.07026) (2026) | Inter-procedural (IFDS-style) analysis framework for Python that caches function summaries - again: summaries are the unit of reuse. |
+
+### ADR-11: Symbolic summaries per module, linked after extraction
+*Context:* quant code bases concentrate I/O in shared helpers (`lake.save(df, path)`, `db.load(table)`), so
+per-file analysis reports `dynamic://` datasets where the real names are one import away. A whole-program
+analysis would break per-file parallelism and the planned content-hash cache. *Decision:* Keep files
+independent. Each Python module exports a `ModuleLinkage`: function summaries whose unknowns stay symbolic
+(`ParamRef`, `CallRef` for calls into other project modules, `AccessRef` for parameterised reads), calls into
+project code with their argument taint and string values, and parameterised accesses (`TemplateAccess`: the
+dataset name is a parameter or a template over parameters, including SQL statements). After extraction the
+`CrossModuleLinker` computes effective summaries callees-first over the strongly connected components of the
+project call graph (bounded worklist fixpoint inside recursive components) and instantiates them at call
+sites; what becomes concrete is emitted there, what still depends on the caller's parameters is lifted into
+the caller's summary. Calls inside one module are linked the same way, so `run("2024-01-02")` also
+materialises `f"{DATA_DIR}/curated/prices/{day}.parquet"` in its own file. *Consequences:* +5-10% scan time on 200-file packages (only summaries that can matter
+are exported: a result derived solely from parameters adds nothing, since call results already carry their
+arguments' taint); a 1500-module call chain links in about 40 ms. Per-file results now depend on the module
+index, whose `fingerprint` must be part of a future cache key.
+
+### ADR-12: Resolve imports against the repository, refuse to guess
+*Decision:* A `ModuleIndex` maps every Python file to its dotted name and all its suffixes (repositories rarely
+declare their import root: `src/` layouts, monorepos, scripts importing siblings). Imports resolve exactly,
+then to a unique suffix, then to the candidate closest to the importer; equally close candidates resolve to
+nothing. Relative imports are resolved in the frontend; re-exports (`pkg/__init__.py`) are followed through
+each module's import table. Only calls whose callee is an imported name or a tracked instance are linked, so
+a local variable that shadows a module name cannot create an edge.
+
+### ADR-13: Attribute linked findings to the call site
+*Decision:* An access or flow that becomes concrete at a call site belongs to the caller's job and location
+(the code that names the dataset), keeps the detector of the original access and records `via` (the function
+holding the access) and `linked: true`. Flows found by composition use the detector `dataflow.linked`
+and are capped at medium confidence (0.6). When a call site passes a value unknown statically, the templated
+dataset from the callee (`warehouse://{table}`) stands in, but bare `dynamic://` placeholders never do.
+
+## 7. Incremental scans (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Build Systems a la Carte](https://www.microsoft.com/en-us/research/uploads/prod/2018/03/build-systems-a-la-carte.pdf) (ICFP 2018), its [JFP extension](https://www.microsoft.com/en-us/research/uploads/prod/2020/04/build-systems-jfp.pdf) and the [`build` library](https://hackage.haskell.org/package/build-1.1/docs/Build-Trace.html) | Build systems differ in how they decide that a result is up to date. *Verifying traces* (Shake, Ninja) store the hashes of the inputs a result was computed from and compare them with today's; *constructive traces* (Bazel, Cloud Shake) can also restore results from a shared store. Early cutoff stops invalidation at a recomputed value that did not change. |
+| [rust-analyzer: Durable Incrementality](https://rust-analyzer.github.io/blog/2023/07/24/durable-incrementality.html) and [Salsa](https://docs.rs/salsa/=0.28.1/) | Salsa's red-green algorithm re-validates memoised queries against the revisions of their dependencies and *backdates* results that recompute to the same value. *Durability* marks rarely changing inputs (the standard library there, table schemas here) so that edits to volatile inputs skip their validation. |
+| [Ruff's cache](https://docs.rs/ruff_cache/latest/) | A linter's per-file cache key combines tool version, file path and settings; mtime is metadata. Tools inspired by it ([rumdl](https://docs.rs/crate/rumdl/0.1.77/source/src/cache.rs)) key on content hash + configuration hash + rules hash + version. |
+
+### ADR-14: Per-file results with verifying dependency traces
+*Context:* extraction is a pure function of a file and two repository-wide facts (schema catalog, module
+index). Folding the facts' fingerprints into every key would invalidate the whole repository whenever one
+table or module changes. *Decision:* key each result by content and scan context, and attach a verifying
+trace of the facts consulted, recorded through proxies (`TracedCatalog`, `TracedModules`) at the only two
+places analysis reads them (`SchemaLookup.lookup`, `ModuleResolver.resolve_callee`). Before reuse the trace's
+queries are re-asked of today's facts. *Consequences:* precise invalidation (a DDL change on a 750-file
+repository re-extracted 31 files - the DDL and the 30 models built on that table - and produced a graph
+identical to a fresh scan); every new dependency of extraction on repository-wide state must go through a
+traced interface - analysis must not memoise across files, or traces would be incomplete.
+
+### ADR-15: The schema catalog is a durable, whole-repository fact
+*Decision:* the pre-pass result is cached as one value keyed by what the schema providers read (scanned files
+they claim, explicit schema files, and size + mtime of external inputs that providers declare through
+`SchemaProvider.inputs`). The four most recent versions are kept (LRU). *Consequences:* code-only edits skip the
+pre-pass entirely; any SQL / dbt change recomputes it (about 1 s for 600 models) - the per-file traces then
+limit re-extraction to the files whose lookups changed.
+
+### ADR-16: SQLite store, safe codec, the cache never fails a scan
+*Decision:* one SQLite database per repository in the per-user cache directory (`--cache-dir` for CI caches),
+a layout version in `PRAGMA user_version`, payloads as compressed tagged JSON through a codec that only
+instantiates whitelisted value objects. Unpickling would execute code from a directory CI restores or users
+share. Corrupt or locked databases degrade to a scan without the cache. Linking and graph building always
+run in full (milliseconds), which keeps cached results free of cross-file content.
+
+## 8. Infrastructure manifests, Kafka Connect and Airflow tasks (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Airflow OpenLineage provider: [macros](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.21.0/macros.html), [utils](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.10.0/_modules/airflow/providers/openlineage/utils/utils.html), [developer guide](https://airflow.apache.org/docs/apache-airflow-providers-openlineage/2.1.0/guides/developer.html), [manual inlets / outlets](https://openlineage.io/docs/integrations/airflow/manual) | A task's OpenLineage job is named `<dag_id>.<task_id>` (task-group prefix included), the DAG run is its parent job; `inlets` / `outlets` (assets, `File`, `Table`) are reported when an operator has no extractor. |
+| Airflow [assets](https://airflow.apache.org/docs/apache-airflow/3.1.2/authoring-and-scheduling/assets.html), [asset scheduling](https://airflow.apache.org/docs/apache-airflow/3.0.0/authoring-and-scheduling/asset-scheduling.html), Astronomer on [`@asset`](https://www.astronomer.io/docs/learn/airflow-3/airflow-asset-decorator) and [datasets](https://www.astronomer.io/docs/learn/airflow-3/airflow-datasets) | `Dataset` became `Asset` in Airflow 3 (`uri`, `name`); `schedule=[...]` accepts lists and `|` / `&` expressions; `@asset` defines a DAG with one task that updates the asset. |
+| OpenLineage [job hierarchy](https://openlineage.io/docs/spec/job-hierarchy), [ParentRunFacet 1-1-0](https://openlineage.io/spec/facets/1-1-0/ParentRunFacet.json), [JobDependenciesRunFacet 1-0-1](https://openlineage.io/spec/facets/1-0-1/JobDependenciesRunFacet.json) | `run.facets.parent` holds `run.runId` and `job.{namespace,name}` of the parent; `jobDependencies` lists `upstream` / `downstream` jobs with `dependency_type` and `sequence_trigger_rule` (`FINISH_TO_START`). |
+| Kafka Connect lineage in [DataHub](https://docs.datahub.com/docs/generated/ingestion/sources/kafka-connect) ([lineage notes](https://docs.datahub.com/docs/metadata-ingestion/kafka_connect_lineage)) and [OpenMetadata](https://docs.open-metadata.org/latest/connectors/pipeline/kafkaconnect) | Catalogs derive connector lineage from configuration alone: source table -> topic via the connector's naming strategy, topic -> sink table / bucket / index; transforms other than the routing SMTs make lineage uncertain. |
+| Debezium [PostgreSQL](https://docs.confluent.io/kafka-connectors/debezium-postgres-source/current/postgres_source_connector_config.html) and [SQL Server](https://docs.confluent.io/kafka-connectors/debezium-sqlserver-source/current/sqlserver_source_connector_config.html) connectors, [DBZ-7460](https://issues.redhat.com/browse/DBZ-7460) | Topics are `<topic.prefix>.<schema>.<table>`; SQL Server adds the database (`<prefix>.<db>.<schema>.<table>`). Include lists are regular expressions - only literal entries name tables. |
+| Strimzi [`KafkaConnector` spec](https://docs.redhat.com/en/documentation/red_hat_streams_for_apache_kafka/2.7/html/streams_for_apache_kafka_api_reference/type-kafkaconnectorspec-reference), [topic names](https://docs.redhat.com/zh-cn/documentation/red_hat_streams_for_apache_kafka/2.7/html/deploying_and_managing_streams_for_apache_kafka_on_openshift/con-operator-topic-names-str), [Cloudera operator](https://docs.cloudera.com/csm-operator/1.7/kafka-connect-operations/topics/csm-op-connect-configuring-connectors.html) | `spec.class` + `spec.config` is a connector configuration; `KafkaTopic.spec.topicName` overrides `metadata.name`. |
+| CloudFormation [`Ref`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/intrinsic-function-reference-ref.html), [SNS topic](https://docs.amazonaws.cn/en_us/AWSCloudFormation/latest/TemplateReference/aws-resource-sns-topic.html), [SQS subscription](https://repost.aws/knowledge-center/sqs-sns-subscribe-cloudformation), Firehose [delivery stream](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-kinesisfirehose-deliverystream.html) and [extended S3 destination](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-kinesisfirehose-deliverystream-extendeds3destinationconfiguration.html) | `Ref` returns a resource's physical name (or URL / ARN, depending on the type); unnamed resources get generated names, so the logical id is the only stable identity. Firehose prefixes may contain `!{...}` expressions - the static part names the S3 location. |
+| Config Connector [resource ids](https://docs.cloud.google.com/config-connector/docs/how-to/managing-resources-with-resource-ids) and [references](https://docs.cloud.google.com/config-connector/docs/how-to/creating-resource-references); Crossplane [managed resources](https://docs.crossplane.io/v2.0/get-started/get-started-with-managed-resources) and [Upbound S3 `Bucket`](https://marketplace.upbound.io/providers/upbound/provider-aws/v1.3.0/resources/s3.aws.upbound.io/Bucket/v1beta1); [ACK](https://docs.aws.amazon.com/eks/latest/userguide/ack.html) ([adoption](https://aws-controllers-k8s.github.io/docs/guides/adoption)) | The cloud name is `spec.resourceID` (Config Connector), the `crossplane.io/external-name` annotation (Crossplane) or `spec.name` (ACK), each defaulting to `metadata.name`; references are `spec.<x>Ref.{name, external}`. |
+
+### ADR-17: Document interpreters return what they did not consume
+*Context:* configuration documents were analysed generically (URIs, `table:` keys), which misses structure
+(a Firehose delivery stream *moves* data) and produced noise (`!GetAtt` tags failed to load). *Decision:* a
+Strategy list of interpreters inside `ConfigFileExtractor`; the first that matches a document records its
+findings and returns `Part`s - the remainder, optionally scoped to a unit - for the generic analysis.
+Resource types, operators and connector classes are rows of dispatch tables. *Consequences:* unknown
+resources degrade to the previous behaviour instead of disappearing; a new resource type is usually one row.
+
+### ADR-18: One naming function for cloud datasets
+*Decision:* `domain/cloud.py` maps `(system, name, kind)` and ARNs / SQS URLs to dataset ids; Terraform,
+CloudFormation, Kubernetes and the URI resolver all use it. Relational tables moved by connectors use the SQL
+namespace (`warehouse`) so CDC and sink lineage meet SQL lineage. *Consequences:* the same queue declared in
+Terraform, referenced by ARN in a Lambda environment variable and consumed in Python is one node.
+
+### ADR-19: Co-occurrence inference per unit
+*Decision:* accesses carry `attributes["unit"]` (logical id, connector, Kubernetes object); the graph builder
+pairs unexplained writes only with reads of the same `(job, unit)`. *Consequences:* without units, a small
+template paired unrelated resources (7 inferred flows, 1 real, on a sample infrastructure set) and a large one
+exceeded the inference size guard and lost even its real flow; with units both infer exactly the real Lambda
+copy. The size guard now applies per unit. Code files have no unit and behave as before.
+
+### ADR-20: Airflow tasks are jobs, attributed by source span
+*Decision:* follow the provider's naming (`<dag_id>.<task_id>`) and give `Job` three non-identity fields:
+`path`, `parent`, `upstream`. Findings are moved to the innermost task span containing their line (operator
+call, `python_callable`, `@task` body); code outside any task stays with the file. The OpenLineage exporter
+emits `parent` and `jobDependencies` facets, the `DAG` / `TASK` job types of the Airflow integration and an
+event for every DAG, even one without inputs or outputs of its own; run ids stay `uuid5(namespace::name)`, so a
+task's parent run id equals its DAG's run id. *Consequences:* static lineage matches the jobs Airflow reports at runtime; a helper
+shared by two tasks is attributed to the file, not guessed. Dependencies through `>>` evaluate like Python
+(the expression's value is its right operand); task groups expand to their first / last tasks.
+
+### ADR-21: IAM grants are references, not data movement
+*Decision:* IAM policies, SAM policy templates and Lambda permissions produce `reference` accesses with the
+granted permission and principal as attributes (medium confidence), never reads or writes. *Consequences:*
+the inventory shows which function may touch which table, while flows stay limited to observed movement.
+
+## 9. Tables and views declared as infrastructure (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [HCL native syntax specification](https://github.com/hashicorp/hcl/blob/main/hclsyntax/spec.md) | Identifiers may contain `-`; newlines end attributes but separate tuple / object elements and are ignored inside parentheses and brackets; operator precedence `* / %` > `+ -` > comparisons > `== !=` > `&&` > `\|\|` > `?:`; a template that is a single interpolation evaluates to the raw value; `$${` / `%%{` escapes; `<<-` heredocs strip the common indentation. |
+| [python-hcl2](https://pypi.org/project/python-hcl2/) (8.1.1) | Maintained Lark-based parser, but it returns expressions as `"${...}"` strings, so `jsonencode([...])` schemas, references and heredoc SQL would need a second parser - a small tolerant parser and evaluator of our own was the simpler dependency-free option. |
+| CloudFormation [`AWS::Glue::Table` TableInput](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-glue-table-tableinput.html), Glue API [`TableInput`](https://docs.aws.amazon.com/glue/latest/webapi/API_TableInput.html) | Columns live in `StorageDescriptor.Columns`, partition columns in `PartitionKeys`; views carry `TableType: VIRTUAL_VIEW` with `ViewOriginalText` / `ViewExpandedText`. |
+| Athena views in Glue ([classmethod](https://dev.classmethod.jp/articles/athena-view-query), [gist](https://gist.github.com/ecmonsen/e1e3e6906def081a5fbf43ad3a653171), [Glue ViewRepresentation](https://docs.aws.amazon.com/glue/latest/webapi/API_ViewRepresentation.html)) | Athena stores a view as `/* Presto View: <base64 JSON> */`; the JSON holds `originalSql` and the view's `columns` - both a schema and lineage. |
+| [`AWS::S3Tables::Table` IcebergSchema](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-s3tables-table-icebergschema.html) | `IcebergMetadata.IcebergSchema.SchemaFieldList` lists `Name` / `Type` / `Required`. |
+| Terraform `google_bigquery_table` ([provider docs](https://third-party-mirror.googlesource.com/terraform-provider-google-beta/+/7018e2f3f116fdacfd66c03551fbf0c3db62170a/v5.18.0/website/docs/r/bigquery_table.html.markdown)), [BigQuery tables resource](https://docs.cloud.google.com/bigquery/docs/reference/v2/tables) | The schema is a JSON string (inline, `jsonencode`, `file()`); `view` and `materialized_view` blocks hold SQL (`use_legacy_sql` defaults to true for views); `external_data_configuration.source_uris` names the backing files. |
+| Config Connector [`BigQueryTable`](https://docs.cloud.google.com/config-connector/docs/reference/resource-docs/bigquery/bigquerytable) | `spec.schema` (JSON string), `spec.view.query`, `spec.datasetRef.external` (`projects/p/datasets/d`) and `spec.resourceID`. |
+| Terraform [`google_bigquery_data_transfer_config`](https://third-party-mirror.googlesource.com/terraform-provider-google-beta/+/b9c4dd45f637f009e6ebbee053c562b25e63e4f7/v6.2.0/website/docs/r/bigquery_data_transfer_config.html.markdown), [scheduled query sample](https://docs.cloud.google.com/bigquery/docs/samples/bigquerydatatransfer-create-scheduled-query) | A scheduled query is `data_source_id = "scheduled_query"` with `params.query` and `params.destination_table_name_template` (`{run_date}` placeholders) in `destination_dataset_id`. |
+
+### ADR-22: A tolerant HCL parser and a total evaluator, per Terraform module
+*Context:* the Terraform extractor matched `key = "value"` lines with regular expressions, so references
+(`dataset_id = google_bigquery_dataset.mart.dataset_id`), heredocs, `jsonencode` and nested blocks were lost -
+names silently fell back to the resource label. *Decision:* parse HCL into a syntax tree (never raising) and
+evaluate it per module: a directory's `.tf` files plus auto-loaded `tfvars`, references across files,
+`for_each` / `count`, `dynamic` blocks and ~60 built-in functions; unknowns are values that render as
+`{label}`. The module index is a third repository fact next to the schema catalog and the module index,
+traced by the cache per symbol, file and directory listing, and evaluated lazily per process. *Consequences:*
+names are evaluated or visibly unresolved (`bigquery://{var.id}`), never guessed; the index costs nothing for
+modules no extractor asks about (Cloud Foundation Fabric, 2,958 files, scans as fast as before while the
+parser handles 60-100k lines/s); module calls were instantiated later (ADR-30).
+
+### ADR-23: One table model for infrastructure, two consumers
+*Decision:* `analysis/iac/tables.py` reads a `TableDefinition` (system, name, columns, view SQL and dialect,
+external locations) from each supported declaration; `InfrastructureSchemaProvider` turns it into catalog
+entries (columns as *declared*, views as definitions resolved with the rest of the catalog), the extractors into
+lineage (the view's query writes the view, locations flow into the table). Every schema provider that supports
+a file now reads it, since one YAML file may hold dbt properties and a CloudFormation table. *Consequences:* a
+format is described once; `SELECT *` over a BigQuery view declared in Terraform expands through the
+`jsonencode` schema of the table below it.
+
+### ADR-24: Derived relations are mapped as `CREATE VIEW`
+*Decision:* SQL that defines a relation - a view, a materialized view, a dynamic table, a job's or scheduled
+query's destination - is mapped as `CREATE VIEW <name> AS <query>` when it is a plain query, as written
+otherwise; SQL carries its engine's dialect (`SqlContext.dialect`, defaulting from the system). *Consequences:*
+infrastructure SQL gets the same table and column lineage as SQL files, with line numbers pointing into the
+heredoc; legacy BigQuery references are rewritten before parsing.
+
+### ADR-25: Canonical names for tables of query engines
+*Decision:* `domain.cloud.engine_table` is the one place that spells a table of Glue, BigQuery, Snowflake,
+Databricks or Redshift: lower case, and BigQuery as `dataset.table` (the project - a variable, the default
+project, `project:` in legacy SQL - is dropped, as ADR-18 already did for Terraform). `DatasetResolver.table`
+and `cloud_dataset` both use it. *Consequences:* Python that queries `` `my-project.mart.trades` `` through a
+BigQuery client, the Terraform view that reads it and the Config Connector table that declares it are one
+node; two projects with equally named datasets would merge (accepted: rare inside one repository).
+
+## 10. Step Functions and DMS (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Optimized integrations](https://docs.aws.amazon.com/step-functions/latest/dg/integrate-optimized.html): [Athena](https://docs.aws.amazon.com/step-functions/latest/dg/connect-athena.html), [Glue](https://docs.aws.amazon.com/step-functions/latest/dg/connect-glue.html), [DynamoDB](https://docs.aws.amazon.com/step-functions/latest/dg/connect-ddb.html); [AWS SDK integrations](https://docs.aws.amazon.com/step-functions/latest/dg/supported-services-awssdk.html) | A task's `Resource` is `arn:aws:states:::<service>:<action>[.sync \| .waitForTaskToken]` or `arn:aws:states:::aws-sdk:<service>:<action>`; arguments keep the API's PascalCase names (`QueryString`, `TableName`, `Bucket`, `Key`). |
+| [ItemReader](https://docs.aws.amazon.com/step-functions/latest/dg/input-output-itemreader.html), [ResultWriter](https://docs.aws.amazon.com/step-functions/latest/dg/input-output-resultwriter.html), [Distributed Map over S3 prefixes](https://aws.amazon.com/blogs/compute/processing-amazon-s3-objects-at-scale-with-aws-step-functions-distributed-map-s3-prefix) | A Distributed Map reads items through `s3:getObject` / `s3:listObjectsV2` (`Bucket`, `Key` / `Prefix`) and exports results with `s3:putObject` (`Bucket`, `Prefix`). |
+| [JSONata in Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/transforming-data.html) | `QueryLanguage: JSONata` replaces `Parameters` with `Arguments`; expressions are whole strings `{% ... %}`; JSONPath marks run-time values with a `.$` key suffix. |
+| CloudFormation [`AWS::StepFunctions::StateMachine`](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-stepfunctions-statemachine.html), SAM [`AWS::Serverless::StateMachine`](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-resource-statemachine.html) | `Definition` (object), `DefinitionString` or `DefinitionS3Location` / SAM `DefinitionUri` (a local file at package time); `DefinitionSubstitutions` fills `${Name}` placeholders. |
+| DMS [table mappings](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Tasks.CustomizingTasks.TableMapping.SelectionTransformation.html), [transformation rules](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Tasks.CustomizingTasks.TableMapping.SelectionTransformation.Transformations.html) | `selection` rules include / exclude `object-locator`s (`%` wildcards); `transformation` rules rename schemas and tables; for one object the lowest `rule-id` applies. |
+| DMS [S3 target](https://docs.aws.amazon.com/dms/latest/userguide/CHAP_Target.S3.html), [S3Settings](https://docs.aws.amazon.com/dms/latest/APIReference/API_S3Settings.html) | Full-load and CDC files of a table land in `<bucket>/<BucketFolder>/<schema>/<table>/`. |
+
+### ADR-26: State machines are DAGs of task jobs
+*Decision:* model a state machine like an Airflow DAG (ADR-20): a parent job per machine, a job per `Task` state
+(and per Distributed `Map` doing S3 I/O itself) named `<state machine>.<state>`, upstream = the nearest task
+states before it, found by walking transitions backwards through non-task states and into / out of `Parallel`
+branches and `Map` iterators. Findings are attributed through `Findings.job`; integrations are a table keyed by
+`(service, action)`. A definition with `${...}` placeholders is consumed silently and analysed where it is
+deployed, with its substitutions. *Consequences:* the OpenLineage export carries `parent` and `jobDependencies`
+for Step Functions too; a SAM application's ASL file is reported once, with real resource names; Lambda tasks
+contribute ordering but no datasets.
+
+### ADR-27: DMS replications as table-level flows, named like the target writes them
+*Decision:* one endpoint model for CloudFormation and Terraform (keys normalised); literal selections become
+flows from the source table (SQL namespace, as for CDC connectors - ADR-18) to the target's location after
+transformation rules; wildcard selections become one medium-confidence flow between the endpoints' containers.
+*Consequences:* CDC into a lake joins the SQL lineage of the tables replicated; a same-name relational migration
+is a copy onto itself under this identity model and produces no flow (the endpoints remain as references).
+
+## 11. Airflow DAG factories (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Airflow [DAGs](https://airflow.apache.org/docs/apache-airflow/2.10.2/core-concepts/dags.html) (dynamic DAGs) | A DAG file may create any number of DAGs, in loops or factory functions; Airflow registers every DAG object reachable from the module's globals (`globals()[dag_id] = dag`). |
+| [dag-factory](https://github.com/astronomer/dag-factory): [configuring workflows](https://astronomer.github.io/dag-factory/dev/configuration/configuring_workflows), Astronomer's [guide](https://www.astronomer.io/docs/learn/dag-factory) | Each top-level YAML key is a DAG id (`default` holds shared settings); tasks are a list with `task_id` (1.x, recommended) or a mapping keyed by task id (0.x); `operator` is an import path and every other key an operator argument; `dependencies` and `task_group_name` define the graph. |
+
+### ADR-28: Unroll DAG factories with a small evaluator, analyse YAML tasks as calls
+*Decision:* the Airflow parser evaluates names bound by `for` loops and factory parameters (plus module
+constants) with a small, total evaluator - literals, f-strings, `+`, `%`, `.format`, subscripts, `.items()` - and
+collects DAG definitions recursively (depth 3, 64 iterations); unrolled DAGs share source spans, so a finding in a
+shared callable belongs to every task that runs it. dag-factory tasks become a synthetic `CallSite` of their
+operator class with the YAML keys as keyword arguments, analysed by the same rule engine as Python code.
+*Consequences:* config-driven DAG generation with literal inputs gets the same task jobs Airflow creates; a new
+operator rule serves Python and YAML DAGs alike. Values not known statically (files read at import time) leave the
+DAG out rather than inventing ids.
+
+## 12. Dagster and Prefect (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Dagster [assets API](https://docs.dagster.io/api/python-api/assets), [`AssetIn`](https://docs.dagster.io/_modules/dagster/_core/definitions/asset_in), [multi-assets](https://docs.dagster.io/concepts/assets/multi-assets) | An asset's key is `key`, or `key_prefix` + the function name; parameters are explicit dependencies (the asset named like the parameter, or the `AssetIn` it maps to), `deps` implicit ones (asset definitions, specs, keys); `@multi_asset` produces every key of `outs` / `specs`. |
+| [openlineage-dagster](https://pypi.org/project/openlineage-dagster), [dagster-openlineage](https://pypi.org/project/dagster-openlineage/) | The integrations emit runs from Dagster's event log with the repository (older) or a flat `dagster` namespace (newer); neither documents a static job naming to match, so assets are named by group and key as Dagster's UI shows them. |
+| Prefect [concurrent work](https://docs.prefect.io/v3/how-to-guides/workflows/run-work-concurrently), [upstream dependencies](https://docs.prefect.io/guides/specifying-upstream-dependencies) | Task order comes from futures passed as arguments and `wait_for=[...]`, for direct calls, `.submit()` and `.map()`. |
+
+### ADR-29: One workflow model for Airflow, Dagster and Prefect
+*Decision:* the framework-neutral part of the Airflow support - `Dag` / `Task` / `AssetRef`, attribution by
+source span, declared assets - moves to `analysis/code/orchestration.py`, with the framework recorded on the DAG
+(detectors `dagster.outlet` ...) and an optional dataset namespace on asset references. Dagster assets are tasks
+of their group writing `dagster://<key>` and reading their upstream assets; Dagster op jobs and Prefect flows order
+their tasks with one helper, `passed_results`, that follows results through arguments, variables and `wait_for`.
+*Consequences:* a framework is a parser of a few dozen lines; asset dependencies become lineage edges between
+logical datasets, and code inside an asset / op / task joins them through co-occurrence within the job.
+
+## 13. Terraform module calls (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Trivy [`FindRootModules`](https://github.com/aquasecurity/trivy/blob/main/pkg/iac/scanners/terraform/parser/modules.go), [evaluator](https://github.com/aquasecurity/trivy/blob/main/pkg/iac/scanners/terraform/parser/evaluator.go) | Root modules are the directories no other directory calls: a graph of `module` blocks whose literal `source` starts with `.`, roots have no incoming edge. A child module's variables are the call's attribute values, else the default, converted to the declared type; its outputs are set as `module.<name>` in the caller. |
+| Terraform [resource addressing](https://developer.hashicorp.com/terraform/cli/state/resource-addressing) | A module path is `module.foo[0].module.bar["a"]`; a resource address is the module path followed by the resource and its instance key. |
+| Terraform [variable block](https://developer.hashicorp.com/terraform/language/block/variable), [1.3 optional attributes](https://hashicorp.com/blog/terraform-1-3-improves-extensibility-and-maintainability-of-terraform-modules) | `optional(type, default)` fills absent or null object attributes, at any nesting level; `nullable = false` turns a passed `null` into the default; `tfvars` set root module variables only. Local module sources begin with `./` or `../`. |
+
+Measured on the repositories of section 9 (12 workers): terraform-aws-rds went from 1 dataset
+(`database://{var.identifier}`) to 17 named by engine (`postgres://complete-postgresql`), the S3 Tables of
+terraform-aws-s3-bucket from `s3tables://{each.value.namespace}.{coalesce}` to `example_namespace.table1..3`,
+cloudposse/terraform-aws-glue gained its two flows; terraform-google-bigquery is unchanged (its examples use
+registry sources). Cloud Foundation Fabric instantiates 42 module directories 127 times; `gs://{var.name}/`
+became four buckets such as `gs://{var.prefix}-anonymized-data/`. A first version that enumerated each root
+module's whole call tree doubled Fabric's scan time (2.4 s to 4.8 s), every worker evaluating most modules;
+enumerating only the calls on paths to the directory asked about brought it to 2.8-3.1 s, the cost of the 85
+additional module evaluations.
+
+### ADR-30: Module instances, as Terraform evaluates them
+*Context:* a reusable module names its resources from variables (`bucket = "raw-${var.env}"`), so evaluated per
+directory it only yields templates, while the repository says what is deployed: `envs/prod` calls it with
+`env = "prod"`. *Decision:* the Terraform index keeps the call graph of local sources (built from the files that
+mention a `module` block). A directory with callers is a child module whose instances are the call instances
+reaching it from root modules (`for_each` / `count` of every call on the way, a prefix of the address); other
+directories, and those reachable only through cycles, are root modules. Symbols are keyed by instance: a
+variable is the call's argument evaluated in the caller (`tfvars` only for root modules), else the default,
+converted to the type (`optional()` defaults, `nullable`); `module.<name>` is the object of the child's outputs,
+keyed or listed like the call. An argument that is unknown keeps the child's name (`{var.id}`, not the
+caller's `{each.key}`): it is read in the module's code. In a called instance, a `for_each` / `count` known to
+be empty creates nothing - the caller decided. Extractors and the schema provider evaluate a child module's
+files once per instance (the provider is `prepare`d with the scan's files to see the callers); findings carry
+the absolute address and the root module, and their unit is both. The cache traces the instances of the
+directory a file asks about, so a new call elsewhere re-extracts exactly the modules it instantiates; files
+without resources (variables, outputs, calls) never ask. *Consequences:* child modules name concrete
+datasets per environment; a module scanned on its own still shows its templates; registry and git modules
+stay unknown (`{module.vpc.vpc_id}`); a module directory has at most 64 instances.
+
+### ADR-31: Unknown feature flags are taken as enabled
+*Context:* modules guard resources and outputs with flags (`local.enabled ? aws_glue_catalog_database.this[0].name
+: ""`) that come from registry modules or required variables, so the values every other module receives were
+unknown, rendered `{expr}`. *Decision:* a conditional whose condition is unknown evaluates to its branches when
+they agree, to the non-empty one when the other is empty (`""`, `null`, `[]`, `{}`), else to an unknown named
+after the condition's first operand (`{var.prefix}`, not `{expr}`). *Consequences:* consistent with an unknown
+`count`, which already declares one instance: the scanner reports what the configuration can deploy, and a
+placeholder names the variable a reader would look up.
+
+## 14. Dagster IO managers (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Dagster [IO managers](https://docs.dagster.io/guides/build/io-managers/), `Definitions` and `DEFAULT_IO_MANAGER_KEY` (dagster 1.13.34) | The value an asset returns is handed to the resource its `io_manager_key` names (`io_manager` by default) among the resources of its code location (`Definitions(resources=...)`, `with_resources`); downstream assets load it from there when they take it as a parameter, `deps` load nothing. `io_manager_def=` binds one inline, `SourceAsset(io_manager_key=...)` loads an external asset through one. |
+| `UPathIOManager` (`_core/storage/upath_io_manager.py`), `FilesystemIOManager` | An asset is stored at `<base path>/<asset key parts>` plus the manager's `extension`; the filesystem base is `base_dir`, else `$DAGSTER_HOME/storage` - a property of the instance, not of the code. |
+| `DbIOManager._get_table_slice` (`_core/storage/db_io_manager.py`) | The table is `key[-1]`; the schema is, in order, the output metadata `schema`, the manager's `schema` configuration, `key[-2]`, `public`. Snowflake, BigQuery (`project`, `dataset` as the schema), DuckDB, Delta Lake (`<root_uri>/<schema>/<table>`) and Iceberg (`name`, `namespace`) all build on it. |
+| dagster-aws, dagster-gcp, dagster-azure 0.29.34 | `s3://<s3_bucket>/<s3_prefix>/<key>`, `gs://<gcs_bucket>/<gcs_prefix>/<key>`, `abfss://<file system>@<account>.dfs.core.windows.net/<adls2_prefix>/<key>`, every prefix defaulting to `dagster`; function-style resources (`s3_pickle_io_manager.configured({...})`) take the same fields. |
+| dagster-polars 0.27.12, dagster-iceberg 0.3.14 | Polars managers are `UPathIOManager`s with `.parquet` / `.delta` extensions; Iceberg managers are `DbIOManager`s over a catalog. |
+| `execute_step.py`, `decorator_assets_definition_builder.py`, `UPathIOManager.handle_output` | Outputs of type `Nothing` (multi-asset `specs`, `deps`), `MaterializeResult` / `AssetCheckResult` and assets annotated `-> None` never reach an IO manager. |
+| [examples/development_to_production](https://github.com/dagster-io/dagster/tree/master/examples/development_to_production), [project_fully_featured](https://github.com/dagster-io/dagster/tree/master/examples/project_fully_featured) | Resources are chosen per deployment from a dictionary keyed by `os.getenv("DAGSTER_DEPLOYMENT", "local")` - the documented pattern for moving from development to production. |
+
+Measured on the 40 example projects of dagster-io/dagster (commit 3460fd1, `docs_snippets` excluded): the index
+takes 0-12 ms per project and 60-100 ms for the 273 files of `docs_projects`, where 132 files mention Dagster - a
+first version walked every syntax tree for `Definitions` calls (150 ms); only files naming `Definitions` /
+`with_resources` are walked now. Scanned as one repository (1,924 files, 1,135 mentioning Dagster) the index took
+0.80 s, which a warm cache scan paid in full (0.55 s became 1.36 s): ranking the bindings once per module instead
+of once per asset, parsing on demand the files that neither define assets nor bind resources, and caching the
+index like the schema catalog brought it to 0.45 s and the warm scan back to 0.57 s. Parsing is what remains. Where Dagster's own IO managers are
+configured, assets are resolved: `assets_smoke_test` 5/5 (Snowflake), `assets_dbt_python` 4/4 (DuckDB,
+filesystem), `development_to_production` 3/3 in three deployments (`snowflake://production.hacker_news.comments`,
+`staging...`, `local.${dev_snowflake_schema}...`), `project_analytics` 4/5 (BigQuery in `PROD`, DuckDB in
+`LOCAL`), `assets_dynamic_partitions` 3/5 (`build_duckdb_io_manager`), `with_openai` 2/3 (S3). Elsewhere assets stay
+logical because their IO managers are the project's own (`ConfigurableIOManager` subclasses writing CSV, Parquet or
+Postgres), built by factory functions, from W&B, or not configured. Two projects name their own classes like
+Dagster's - `project_fully_featured` a `SnowflakeIOManager`, `project_multi_tenant` a `DuckDBPandasIOManager` -
+and a first version matching callees by name took them for the integrations (8/9 assets "resolved" in
+`project_fully_featured`, five by coincidence of naming); callees are now looked up through the project's
+definitions and imports first (3/9, the S3 pickles).
+
+### ADR-32: An asset is one dataset, named where its IO manager stores it
+*Context:* `dagster://<key>` connects assets to each other, but not to the dbt models, notebooks and SQL that read
+the same tables and files, and where an asset is stored is decided by resources bound in another file
+(`definitions.py`, `defs/resources.py`). *Decision:* a repository fact, `DagsterIndex`, built in the pre-pass from
+the Python files mentioning `dagster`, evaluates the resources of every `Definitions` / `with_resources` with a
+small total evaluator (module constants, names and attributes of project modules read on demand, `EnvVar` /
+`os.getenv` - the default names the value, as in the Python frontend - `.configured`, `**` merges, keyword
+unpacking) and resolves every asset output it can: a value handed to an IO manager (not `-> None`,
+`MaterializeResult` or a `Nothing` spec) whose resource is one of Dagster's IO managers, or a project subclass of
+one (its own `extension` included). Callees are looked up where Python finds them - a project class names storage
+as its nearest known base does, or not at all. Extraction asks the index per `(key, path)` (the definition closest
+to the file when a key is defined twice) and replaces the logical references of outlets, inlets and `deps` with the
+stored datasets, recording `asset_key`, `io_manager` and `io_manager_key`; the cache traces the answers and keeps
+the index while no Python file changes. The implicit default IO manager is not assumed. *Consequences:* Dagster assets join the rest of the lineage by their
+physical names; a change of resources re-extracts only the files naming the assets it moves; IO managers with
+their own `handle_output`, resources built by functions or run config, op outputs and partitions stay logical.
+
+### ADR-33: Code locations by directory and imports, deployments as variants
+*Context:* nothing in the code says which `Definitions` governs an asset - `workspace.yaml` and `[tool.dagster]`
+are optional, components load whole folders, tests build `Definitions` of their own - and resources are often
+selected by the environment, so one asset is stored in a different place per deployment. *Decision:* a file binding
+resources covers its directory and the project modules it imports; for each resource key an asset takes the
+nearest binding (an importing file first, then the deepest directory above it); test files bind nothing. A
+dictionary selected by a value the environment sets yields every entry, labelled by its key (`prod`, `local`);
+the storage of an asset records the labels it holds in (`AssetStorage.variants`, attribute `deployment`), and a
+task's input flows into an output only when their labels meet or come from unrelated choices. Conditionals yield
+both branches unlabelled. *Consequences:* the documented development-to-production pattern gives one lineage per
+deployment without cross-deployment edges (`s3://dev-lake/...` never feeds `snowflake://analytics...`); a
+configuration with environment-dependent conditionals may still pair branches that never run together.

@@ -32,6 +32,7 @@ from lineage_scanner.extractors.notebook import NotebookExtractor
 from lineage_scanner.extractors.shell import ShellExtractor
 from lineage_scanner.extractors.sql_file import SqlFileExtractor
 from lineage_scanner.extractors.terraform import TerraformExtractor
+from lineage_scanner.facts import RepositoryFacts
 
 PLUGIN_GROUP = "lineage_scanner.extractors"
 ExtractorFactory = Callable[[ExtractionContext], Extractor]
@@ -61,20 +62,27 @@ class ExtractorRegistry:
         return next((e for e in self._extractors if e.supports(file, head)), None)
 
     @classmethod
-    def create(cls, config: ScanConfig, project: str) -> ExtractorRegistry:
-        context = build_context(config, project)
+    def create(cls, config: ScanConfig, project: str, facts: RepositoryFacts | None = None) -> ExtractorRegistry:
+        context = build_context(config, project, facts)
         factories: list[ExtractorFactory] = list(BUILTIN_EXTRACTORS)
         if config.load_plugins:
             factories.extend(_plugin_factories())
         return cls(factory(context) for factory in factories)
 
 
-def build_context(config: ScanConfig, project: str) -> ExtractionContext:
-    """Composition root: instantiate and wire every shared service once."""
+def build_context(config: ScanConfig, project: str, facts: RepositoryFacts | None = None) -> ExtractionContext:
+    """Composition root: instantiate and wire every shared service once.
+
+    ``facts`` (known table schemas, Python modules, Terraform symbols) are collected before extraction; without
+    them every file is analysed in isolation.
+    """
+    facts = facts or RepositoryFacts()
+    catalog, modules = facts.catalog, facts.modules
     resolver = DatasetResolver(sql_namespace=config.sql_namespace)
     call_rules, assignment_rules = collect_rules(config)
     engine = RuleEngine(call_rules, assignment_rules)
-    sql = SqlLineageMapper(SqlAnalyzer(config.sql_dialect, column_lineage=config.column_lineage), resolver)
+    analyzer = SqlAnalyzer(config.sql_dialect, column_lineage=config.column_lineage, catalog=catalog)
+    sql = SqlLineageMapper(analyzer, resolver)
     classifier = LiteralClassifier(resolver)
     code = CodeAnalyzer(
         engine,
@@ -82,8 +90,10 @@ def build_context(config: ScanConfig, project: str) -> ExtractionContext:
         resolver,
         classifier,
         options=CodeAnalysisOptions(include_dynamic=config.include_dynamic, include_literals=config.include_literals),
+        modules=modules if config.cross_module else None,
+        dagster=facts.dagster,
     )
-    return ExtractionContext(config, project, resolver, sql, engine, classifier, code)
+    return ExtractionContext(config, project, resolver, sql, engine, classifier, code, facts.terraform, facts.files)
 
 
 def collect_rules(config: ScanConfig) -> tuple[list[CallRule], list[AssignmentRule]]:

@@ -12,12 +12,19 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
-from lineage_scanner import __version__
+from lineage_scanner import HOMEPAGE, __version__
 from lineage_scanner.analysis.code.frontends.treesitter import treesitter_available
 from lineage_scanner.config import ConfigError, ScanConfig
 from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, PROGRAMMING_LANGUAGES, Language
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.exporters import ExportContext, OpenLineageExporter, available_exporters, emit_events, inventory
+from lineage_scanner.exporters import (
+    ExportContext,
+    Exporter,
+    OpenLineageExporter,
+    available_exporters,
+    emit_events,
+    inventory,
+)
 from lineage_scanner.exporters.openlineage import OpenLineageTransportError
 from lineage_scanner.extractors.registry import collect_rules
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
@@ -37,7 +44,7 @@ DEFAULT_FORMATS = ["json", "html"]
 
 def _version(value: bool) -> None:
     if value:
-        stdout.print(f"lineage-scanner {__version__}")
+        stdout.print(f"lineage-scanner {__version__} - {HOMEPAGE}")
         raise typer.Exit
 
 
@@ -66,6 +73,28 @@ def scan(
     include: Annotated[list[str] | None, typer.Option(help="Only scan matching globs (repeatable).")] = None,
     exclude: Annotated[list[str] | None, typer.Option(help="Skip matching globs (repeatable).")] = None,
     rules: Annotated[list[Path] | None, typer.Option("--rules", exists=True, help="Extra YAML rule file.")] = None,
+    schemas: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--schema",
+            exists=True,
+            dir_okay=False,
+            help="Table schemas (repeatable): dbt catalog/manifest, JSON/YAML mapping, information_schema CSV, DDL.",
+        ),
+    ] = None,
+    no_schema_inference: Annotated[
+        bool, typer.Option("--no-schema-inference", help="Do not learn schemas from DDL / dbt files in PATH.")
+    ] = False,
+    no_cross_module: Annotated[
+        bool, typer.Option("--no-cross-module", help="Do not follow Python data-flow across project modules.")
+    ] = False,
+    cache: Annotated[
+        bool | None, typer.Option("--cache/--no-cache", help="Reuse results of unchanged files between scans.")
+    ] = None,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option("--cache-dir", file_okay=False, help="Cache directory (implies --cache; default: user cache)."),
+    ] = None,
     project: Annotated[str | None, typer.Option(help="Job namespace (default: folder name).")] = None,
     no_gitignore: Annotated[bool, typer.Option("--no-gitignore", help="Ignore .gitignore files.")] = False,
     no_dynamic: Annotated[bool, typer.Option("--no-dynamic", help="Hide runtime-only sources.")] = False,
@@ -83,6 +112,11 @@ def scan(
         "include": tuple(include) if include else None,
         "exclude": tuple(exclude) if exclude else None,
         "rule_files": tuple(rules) if rules else None,
+        "schema_files": tuple(schemas) if schemas else None,
+        "infer_schemas": False if no_schema_inference else None,
+        "cross_module": False if no_cross_module else None,
+        "cache": True if cache_dir is not None and cache is None else cache,
+        "cache_dir": cache_dir,
         "project": project,
         "respect_gitignore": False if no_gitignore else None,
         "include_dynamic": False if no_dynamic else None,
@@ -103,15 +137,16 @@ def scan(
     result = _run_scan(Scanner(config), path, quiet=quiet)
     output.mkdir(parents=True, exist_ok=True)
     context = ExportContext(root=str(result.root), project=config.project_name(result.root))
-    written = []
+    written: list[tuple[Path, Exporter]] = []
     for name in selected:
         exporter = exporters[name]()
         target = output / f"lineage.{exporter.extension}"
         target.write_text(exporter.render(result.graph, context), encoding="utf-8")
-        written.append(target)
+        written.append((target, exporter))
     if not quiet:
         _print_summary(result)
-    for target in written:
+        _suggest_entitix(written)
+    for target, _ in written:
         stdout.print(str(target))
 
 
@@ -247,11 +282,20 @@ def formats() -> None:
     table.add_column("File")
     table.add_column("Description")
     for name, exporter in available_exporters().items():
-        table.add_row(name, f"lineage.{exporter.extension}", exporter.description)
+        entitix = "; imports into Entitix" if exporter.imports_into_entitix else ""
+        table.add_row(name, f"lineage.{exporter.extension}", exporter.description + entitix)
     stdout.print(table)
 
 
 # ---------------------------------------------------------------- helpers
+def _suggest_entitix(written: list[tuple[Path, Exporter]]) -> None:
+    """Reports just written that Entitix imports (on stderr: stdout lists the files)."""
+    names = [target.name for target, exporter in written if exporter.imports_into_entitix]
+    if names:
+        console.print(f"[dim]Import {' and '.join(names)} into Entitix for column-level lineage, impact analysis "
+                      f"and data governance: {HOMEPAGE}[/dim]")  # fmt: skip
+
+
 def _run_scan(scanner: Scanner, path: Path, *, quiet: bool) -> ScanResult:
     if quiet or not console.is_terminal or os.environ.get("CI"):
         return scanner.scan(path)
@@ -272,11 +316,14 @@ def _print_summary(result: ScanResult) -> None:
     for label, value in (
         ("Files scanned", stats.files), ("Data sources (datasets)", stats.datasets), ("Accesses", stats.accesses),
         ("Lineage flows", stats.flows), ("Column mappings", stats.column_mappings),
-        ("Diagnostics", stats.diagnostics),
+        ("Known table schemas", len(result.catalog)), ("Diagnostics", stats.diagnostics),
     ):  # fmt: skip
         table.add_row(label, str(value))
     for kind, count in stats.datasets_by_kind.items():
         table.add_row(f"  {kind}", str(count))
+    if result.cache is not None:
+        schemas = ", schemas reused" if result.cache.schemas_reused else ""
+        table.add_row("Cache", f"{result.cache.reused} reused / {result.cache.extracted} extracted{schemas}")
     console.print(table)
 
 

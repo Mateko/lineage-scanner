@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.2.0 - 2026-12-16
+
+### Added
+- Schema-aware column lineage: a schema pre-pass learns table schemas from DDL, views/CTAS and dbt models
+  (resolved in dependency order), dbt properties YAML, `target/catalog.json` / `manifest.json` and seeds next
+  to `dbt_project.yml`, and explicit files (`--schema`, `schema_files`: dbt artifacts, JSON/YAML mappings,
+  `information_schema` CSV, DDL). `SELECT *` expands through chains of views and models.
+- INDIRECT column lineage following OpenLineage: `FILTER`, `JOIN`, `GROUP_BY`, `SORT` (dataset-level) and
+  `WINDOW`, `CONDITIONAL` (per column). Exported in the facet's `dataset` list and `transformations[].type`.
+- Column lineage for `MERGE`, `UPDATE` and `SELECT ... INTO`.
+- `lineage_scanner.schema_providers` entry point; `--no-schema-inference`; "Known table schemas" in the summary.
+- Cross-module data-flow for Python: modules export symbolic summaries that are linked after extraction over
+  the project call graph. Data returned, written or read by functions imported from other project modules
+  (including re-exports, relative imports, instance methods and parameterised paths / SQL such as
+  `f"select * from {table}"`) is resolved at each call site - also inside one module, so `run("2024-01-02")`
+  names the files `run` writes. Detector `dataflow.linked`; `cross_module` / `--no-cross-module`;
+  `ScanResult.linked`.
+- Relative imports (`from .lake import load`) are resolved by the Python frontend.
+- Incremental scans (`--cache`, `--cache-dir`, `cache` / `cache_dir`): per-file results in a SQLite database,
+  keyed by content and scan context and reused while their dependency trace (table schemas looked up, imports
+  resolved) still verifies; the schema catalog is cached as a whole. Safe whitelisting codec instead of
+  pickle. `ScanResult.cache` and a "Cache" row in the scan summary.
+- CloudFormation / SAM templates (YAML and JSON, intrinsic functions resolved): data stores, Firehose,
+  event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables and
+  crawlers, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants.
+- Kubernetes resources of data operators: Strimzi `KafkaTopic` / `KafkaConnector`, AWS Controllers for
+  Kubernetes, Crossplane (AWS, GCP, Azure), Config Connector (Pub/Sub subscriptions with BigQuery / Cloud
+  Storage delivery, BigQuery jobs), CloudNativePG and Zalando Postgres.
+- Kafka Connect connectors (REST JSON, `.properties`, Strimzi): Debezium, JDBC, MongoDB, MirrorMaker 2 and
+  FileStream sources; JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP and
+  FileStream sinks; `RegexRouter` / `ByLogicalTableRouter` routing.
+- AWS ARNs and SQS queue URLs resolve to the same datasets as Terraform resources.
+- Airflow task jobs (`<dag_id>.<task_id>`) with parent DAG and upstream tasks; findings are attributed to the
+  task whose code produced them; `inlets` / `outlets`, asset schedules and `@asset`. The OpenLineage export
+  adds `parent` and `jobDependencies` run facets.
+
+- Terraform is parsed with a tolerant HCL parser and evaluated per module: variables (with `terraform.tfvars` /
+  `*.auto.tfvars`), locals, references across the module's files, `for_each` / `count` instances, `dynamic`
+  blocks, conditionals, for-expressions and built-in functions including `file()`, `fileset()` and
+  `templatefile()` (confined to the repository). Module symbols are a repository fact traced by the incremental
+  cache.
+- Tables and views declared as infrastructure: Glue (`aws_glue_catalog_table`, `AWS::Glue::Table`, Crossplane
+  `CatalogTable`, Athena views decoded from `ViewOriginalText`), S3 Tables, BigQuery (`google_bigquery_table`,
+  Config Connector `BigQueryTable`, Crossplane `Table`; legacy SQL references rewritten), Snowflake tables /
+  views / materialized views / dynamic tables, Databricks `databricks_sql_table`. Their columns feed the schema
+  catalog (`InfrastructureSchemaProvider`), view SQL becomes lineage into the view, external locations flows
+  into the table.
+- Terraform BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks and pipes, Redshift Data
+  statements.
+- AWS Step Functions: standalone ASL files, CloudFormation / SAM (`Definition`, `DefinitionString`,
+  `DefinitionUri` with `DefinitionSubstitutions`) and Terraform state machines. Task states are jobs
+  `<state machine>.<state>` with parent and upstream states (OpenLineage `parent` / `jobDependencies`); Athena,
+  Redshift Data, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map
+  readers and writers.
+- AWS DMS: endpoints and replication tasks / configs in CloudFormation and Terraform; table mappings
+  (selection, exclusion, transformation rules) give table-level flows to relational, S3, Kinesis, Kafka,
+  DynamoDB, Redshift, OpenSearch and DocumentDB targets.
+- `RepositoryFacts.files`: documents may read other repository files (traced by the incremental cache).
+- Airflow DAG factories: `for` loops over literals / module constants and calls of DAG-building functions
+  (`globals()[name] = make_dag(name, table)`) are unrolled into one DAG per iteration / call, with DAG ids, task
+  ids, group ids and assets evaluated from the bindings (f-strings, `+`, `%`, `.format`, subscripts, `.items()`).
+- dag-factory YAML (list and mapping task formats, task groups, dependencies): tasks are jobs; operator arguments
+  go through the code rules and `bash_command` through the shell analysis.
+- Dagster: `@asset`, `@multi_asset`, `@graph_asset` (keys, `key_prefix`, groups, upstream assets from parameters,
+  `ins` and `deps`) are task jobs `<group>.<key>` writing `dagster://<key>`; ops of `@job` / `@graph` are tasks
+  ordered by passed results (`.alias()` included).
+- Prefect: `@flow` / `@task` (direct calls, `.submit()`, `.map()`, `.with_options(name=...)`), ordered by passed
+  results and `wait_for`; flow names follow Prefect's default (`_` -> `-`).
+- `analysis/code/orchestration.py`: the workflow model shared by Airflow, Dagster and Prefect (`Dag.framework`,
+  `AssetRef.namespace`, `passed_results`).
+- SQL whose engine is known is parsed in that dialect first (`SqlContext.dialect`, inferred from the system);
+  `bigquery.Client().query` / `read_gbq` SQL lives in the `bigquery` namespace.
+- Terraform module calls with local sources are instantiated: a called directory is evaluated once per call
+  instance (`for_each` / `count`, nested calls) with the call's arguments converted to the variable types
+  (`optional()` attribute defaults, `nullable = false`), `module.<name>.<output>` evaluates the child's outputs,
+  `path.root` names the root module. Findings carry `module.<name>...` addresses and `terraform_root_module`;
+  `TerraformSymbols.instances`, `ModuleInstance`; the cache traces a module's instances.
+- Dagster IO managers: an asset is named where its IO manager stores it - S3, GCS and ADLS2 pickles, filesystem,
+  Polars Parquet / Delta, project `UPathIOManager` subclasses (`<base>/<key>`), Snowflake, BigQuery, DuckDB, Delta
+  Lake and Iceberg (table `key[-1]` in `metadata["schema"]` / the configured schema / `key[-2]`). Resources of
+  `Definitions` / `with_resources` are evaluated with module constants, imports from project modules, `EnvVar` /
+  `os.getenv` and `.configured(...)`; a code location covers its directory and the modules it imports, test files
+  bind nothing. Environment-selected resources give every deployment (`deployment` attribute) and flows stay within
+  one. Assets returning nothing stay `dagster://<key>`. `DagsterIndex` (`RepositoryFacts.dagster`, traced and
+  cached like the schema catalog), `asset_outputs`, `AssetRef.dataset` / `attributes` / `variants`.
+- `SchemaProvider.prepare(files)`: an optional hook called with every file the provider supports before
+  `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
+
+### Changed
+- lineage-scanner is developed by [Entitix](https://entitix.tech). OpenLineage events and facets name their
+  producer `https://entitix.tech/lineage-scanner/<version>` (was `urn:lineage-scanner:<version>`). The HTTP user
+  agent, `--version`, the HTML and Markdown reports and the package metadata (authors, `[project.urls]`) refer to
+  Entitix.
+- The JSON report and the CSV inventory import into Entitix. README: "Use the results in Entitix". `formats`
+  marks both formats, and a scan that writes them says so on stderr (`Exporter.imports_into_entitix`).
+- Terraform: a conditional whose condition is unknown takes its non-empty branch when the other is empty
+  (`local.enabled ? x : ""`), and unknowns from operators are named by their operand (`{var.prefix}` instead of
+  `{expr}`). In a called module, a `for_each` / `count` known to be empty creates no instance.
+- `TerraformSymbols.symbol` takes a module instance key (a directory still names its root instance).
+- Detectors of declared workflow assets are named per framework (`airflow.inlet`, `dagster.outlet` ...).
+- Every schema provider that supports a file reads it (previously only the first).
+- Tables of query engines are named canonically everywhere: BigQuery `dataset.table` (project dropped), lower
+  case for Glue, BigQuery, Snowflake, Databricks and Redshift.
+- Terraform names that reference variables or other resources are evaluated (`{var.id}` when unknown) instead of
+  falling back to the resource label.
+- `build_context`, `ExtractorRegistry.create`, `ScanCache.partition` and `verify` take a `RepositoryFacts`.
+- JSON report schema 1.1: column mappings carry `type` (`DIRECT`/`INDIRECT`); dataset-level mappings have
+  `"target": null`.
+- `LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` are `TRANSFORMATION`, not `AGGREGATION`.
+- JSON report: jobs may carry `path`, `parent` and `upstream`.
+- Co-occurrence inference pairs reads and writes only within one resource / connector / Kubernetes object of a
+  configuration document.
+
+### Fixed
+- Configuration files with many entries no longer take quadratic time (line numbers are looked up only for
+  findings).
+- Statements with correlated subqueries, `HAVING` on a name that is both an alias and a column, or columns
+  missing from a known schema no longer lose all column lineage.
+
 ## 0.1.0 - 2026-12-10
 
 Initial release.

@@ -7,6 +7,7 @@ import json
 from dataclasses import asdict
 from typing import Any, Final
 
+from lineage_scanner import HOMEPAGE
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.exporters.base import KIND_COLORS, ExportContext, Exporter, inventory
 
@@ -48,6 +49,7 @@ class HtmlExporter(Exporter):
                 "root": context.root,
                 "generated": context.generated_at,
                 "version": context.version,
+                "homepage": HOMEPAGE,
             },
             "stats": asdict(graph.stats()),
             "datasets": [
@@ -176,7 +178,10 @@ _TEMPLATE: Final = """<!doctype html>
     if (cls) e.className = cls; return e; };
   const byId = Object.fromEntries(DATA.datasets.map(d => [d.id, d]));
   $("#title").textContent = "Data lineage - " + (DATA.meta.project || DATA.meta.root);
-  $("#meta").textContent = `Generated ${DATA.meta.generated} by lineage-scanner ${DATA.meta.version} - ${DATA.meta.root}`;
+  const home = el("a", "Entitix");
+  home.href = DATA.meta.homepage;
+  $("#meta").append(`Generated ${DATA.meta.generated} by lineage-scanner ${DATA.meta.version} from `, home,
+    ` - ${DATA.meta.root}`);
   const s = DATA.stats;
   [["Files", s.files], ["Datasets", s.datasets], ["Accesses", s.accesses], ["Flows", s.flows],
    ["Column mappings", s.column_mappings], ["Diagnostics", s.diagnostics]].forEach(([label, value]) => {
@@ -211,7 +216,7 @@ _TEMPLATE: Final = """<!doctype html>
     section("Upstream", walk(id, incoming, "source"), x => el("li", x));
     section("Downstream (impact)", walk(id, outgoing, "target"), x => el("li", x));
     section("Accesses", d.accesses, a => el("li", `${a.mode} - ${a.location} - ${a.detector} (${a.confidence})`));
-    const cols = (incoming[id] || []).flatMap(f => f.columns.map(c => `${c[0]} <- ${f.source}.${c[1]} [${c[2]}]`));
+    const cols = (incoming[id] || []).flatMap(f => f.columns.map(c => `${c[0] || "(all rows)"} <- ${f.source}.${c[1]} [${c[2]}]`));
     if (cols.length) section("Column lineage", cols, x => el("li", x));
   }
 
@@ -235,7 +240,7 @@ _TEMPLATE: Final = """<!doctype html>
     const q = $("#flowsearch").value.toLowerCase();
     const rows = DATA.flows.filter(f => (f.source + f.target + f.location).toLowerCase().includes(q));
     renderTable("#flowtable", rows, f => [codeCell(f.source), codeCell(f.target), el("td", f.location, "muted"),
-      el("td", f.columns.map(c => `${c[0]}<-${c[1]}`).join(", ")), numCell(f.confidence)]);
+      el("td", f.columns.map(c => `${c[0] || "*"}<-${c[1]}${c[0] ? "" : " (" + c[2] + ")"}`).join(", ")), numCell(f.confidence)]);
   }
   renderTable("#diagtable", DATA.diagnostics, d => [el("td", d.location), el("td", d.severity), el("td", d.message)]);
   $("#invsearch").addEventListener("input", renderInventory); $("#kindfilter").addEventListener("change", renderInventory);

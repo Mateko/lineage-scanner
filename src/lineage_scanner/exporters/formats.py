@@ -8,6 +8,7 @@ import json
 import re
 from typing import Final
 
+from lineage_scanner import HOMEPAGE
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import Confidence, Dataset, DatasetKind
 from lineage_scanner.exporters.base import KIND_COLORS, ExportContext, Exporter, inventory
@@ -18,6 +19,7 @@ class JsonExporter(Exporter):
     name = "json"
     extension = "json"
     description = "Full lineage graph (datasets, jobs, accesses, flows, column lineage)"
+    imports_into_entitix = True
 
     def render(self, graph: LineageGraph, context: ExportContext) -> str:
         metadata = {"root": context.root, "project": context.project, "generated_at": context.generated_at}
@@ -28,6 +30,7 @@ class CsvExporter(Exporter):
     name = "csv"
     extension = "csv"
     description = "Data source inventory, one row per dataset"
+    imports_into_entitix = True
 
     def render(self, graph: LineageGraph, context: ExportContext) -> str:
         buffer = io.StringIO()
@@ -67,7 +70,7 @@ class MarkdownExporter(Exporter):
         lines = [
             f"# Data lineage report - {context.project or context.root}",
             "",
-            f"Generated {context.generated_at} by lineage-scanner {context.version}.",
+            f"Generated {context.generated_at} by lineage-scanner {context.version} from [Entitix]({HOMEPAGE}).",
             "",
             "| Files | Jobs | Datasets | Accesses | Flows | Column mappings |",
             "|---:|---:|---:|---:|---:|---:|",

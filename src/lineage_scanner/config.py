@@ -35,6 +35,15 @@ class ScanConfig(BaseModel):
     sql_dialect: str | None = Field(default=None, description="sqlglot dialect tried first (e.g. snowflake)")
     sql_namespace: str = Field(default="warehouse", description="Namespace for tables without a known system")
     column_lineage: bool = True
+    infer_schemas: bool = Field(
+        default=True, description="Learn table schemas from DDL, dbt models/properties/artifacts and seeds"
+    )
+    schema_files: tuple[Path, ...] = Field(
+        default=(), description="Schema files: dbt catalog/manifest, JSON/YAML table mappings, CSV, DDL"
+    )
+    cross_module: bool = Field(
+        default=True, description="Follow Python data-flow into functions imported from other project modules"
+    )
     parser_backend: Literal["auto", "lexical", "treesitter"] = "auto"
     include_dynamic: bool = Field(default=True, description="Report sources whose name is only known at runtime")
     include_literals: bool = Field(default=True, description="Classify free-standing string literals")
@@ -44,6 +53,8 @@ class ScanConfig(BaseModel):
     rule_files: tuple[Path, ...] = ()
     disabled_rules: tuple[str, ...] = Field(default=(), description="Glob patterns of rule ids to disable")
     load_plugins: bool = True
+    cache: bool = Field(default=False, description="Reuse results of unchanged files between scans")
+    cache_dir: Path | None = Field(default=None, description="Cache directory (default: the per-user cache)")
 
     @classmethod
     def load(cls, root: Path, path: Path | None = None, overrides: Mapping[str, Any] | None = None) -> ScanConfig:
@@ -52,7 +63,10 @@ class ScanConfig(BaseModel):
         if config_path is not None:
             data.update(_read(config_path))
             base = config_path.parent
-            data["rule_files"] = [str((base / p).resolve()) for p in data.get("rule_files", [])]
+            for key in ("rule_files", "schema_files"):
+                data[key] = [str((base / p).resolve()) for p in data.get(key, [])]
+            if data.get("cache_dir"):
+                data["cache_dir"] = str((base / str(data["cache_dir"])).resolve())
         data.update({k: v for k, v in (overrides or {}).items() if v is not None})
         try:
             return cls.model_validate(data)

@@ -34,8 +34,10 @@ jobs:
         python-version: ["3.12", "3.13"]
         extras: ["--all-extras", "--no-extra treesitter"]
         include:
-          # macOS runners cost 10x minutes on private repositories; Linux + Windows cover path handling.
           - os: windows-latest
+            python-version: "3.12"
+            extras: "--all-extras"
+          - os: macos-latest
             python-version: "3.12"
             extras: "--all-extras"
     steps:

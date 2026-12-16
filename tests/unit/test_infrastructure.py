@@ -10,8 +10,9 @@ import pytest
 from lineage_scanner.config import ConfigError, ScanConfig
 from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery
 from lineage_scanner.discovery.languages import Language, detect_language
-from lineage_scanner.domain.graph import LineageGraphBuilder
+from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import (
+    DATASET_LEVEL,
     Access,
     AccessMode,
     ColumnMapping,
@@ -149,3 +150,56 @@ def test_csv_and_mermaid() -> None:
     assert {r["id"] for r in rows} == {"warehouse://raw.trades", "s3://lake/pnl.parquet"}
     mermaid = get_exporter("mermaid").render(_graph(), ExportContext())
     assert mermaid.startswith("flowchart LR") and "-->" in mermaid
+
+
+def _indirect_graph() -> LineageGraph:
+    job = Job("proj", "etl.sql", "sql")
+    trades, out = (
+        Dataset("warehouse", "raw.trades", DatasetKind.TABLE),
+        Dataset("warehouse", "mart.pos", DatasetKind.TABLE),
+    )
+    columns = (
+        ColumnMapping("qty", "qty", TransformationType.AGGREGATION),
+        ColumnMapping("qty", "side", TransformationType.CONDITIONAL),
+        ColumnMapping("qty", "qty", TransformationType.TRANSFORMATION),
+        ColumnMapping(DATASET_LEVEL, "status", TransformationType.FILTER),
+        ColumnMapping(DATASET_LEVEL, "sym", TransformationType.GROUP_BY),
+    )
+    flow = Flow(trades, out, job, SourceLocation("etl.sql", 1), "sql.file", 0.9, columns)
+    return LineageGraphBuilder().add(ExtractionResult("etl.sql", "sql", jobs=[job], flows=[flow])).build()
+
+
+def test_openlineage_indirect_and_dataset_level_lineage() -> None:
+    context = ExportContext(root="/repo", project="proj", generated_at="2026-01-01T00:00:00+00:00")
+    (event,) = [
+        json.loads(line) for line in get_exporter("openlineage").render(_indirect_graph(), context).splitlines()
+    ]
+    facets = event["outputs"][0]["facets"]
+    lineage = facets["columnLineage"]
+    assert set(lineage["fields"]) == {"qty"}, "dataset-level mappings must not become output fields"
+    assert [f["name"] for f in facets["schema"]["fields"]] == ["qty"]
+    by_field = {f["field"]: [(t["type"], t["subtype"]) for t in f["transformations"]]
+                for f in lineage["fields"]["qty"]["inputFields"]}  # fmt: skip
+    assert by_field == {
+        "qty": [("DIRECT", "AGGREGATION"), ("DIRECT", "TRANSFORMATION")],
+        "side": [("INDIRECT", "CONDITIONAL")],
+    }
+    assert [
+        (f["field"], f["transformations"][0]["type"], f["transformations"][0]["subtype"]) for f in lineage["dataset"]
+    ] == [
+        ("status", "INDIRECT", "FILTER"),
+        ("sym", "INDIRECT", "GROUP_BY"),
+    ]
+
+
+def test_json_roundtrip_keeps_dataset_level_mappings() -> None:
+    graph = _indirect_graph()
+    data = graph_to_dict(graph)
+    dataset_level = [c for c in data["flows"][0]["columns"] if c["target"] is None]
+    assert {(c["source"], c["type"], c["transformation"]) for c in dataset_level} == {
+        ("status", "INDIRECT", "FILTER"),
+        ("sym", "INDIRECT", "GROUP_BY"),
+    }
+    assert graph_from_dict(json.loads(json.dumps(data))).flows == graph.flows
+    for name in available_exporters():  # every renderer copes with empty target columns
+        assert "raw.trades" in get_exporter(name).render(graph, ExportContext())

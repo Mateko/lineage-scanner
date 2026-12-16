@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 20
+    assert result.graph.files_scanned == len(result.files) == 28
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -53,6 +53,12 @@ def test_every_file_is_handled(result: ScanResult) -> None:
         "file://data/raw/eod_latest.csv",  # shell
         "redis://cache",  # docker compose
         "warehouse://research.signals",  # notebook %%sql
+        "s3://quant-lake/reports/daily_pnl",  # airflow asset
+        "glue://market.vwap",  # cloudformation athena named query
+        "kafka://cdc.oms.fills",  # debezium connector (strimzi)
+        "bigquery://research_prod.top_signals",  # terraform view (variable resolved)
+        "s3://quant-features/",  # terraform module call (argument resolved)
+        "glue://features.carry",  # terraform module call (for_each over an argument)
     ],
 )
 def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> None:
@@ -73,6 +79,22 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("s3://vendor-drop/eod/latest.csv", "file://data/raw/eod_latest.csv"),
         ("s3://quant-lake/signals/momentum.parquet", "file://output/signals_review.csv"),
         ("warehouse://ticks.quotes_stage", "warehouse://ticks.quotes"),
+        # `run("2024-01-02")` materialises the parameterised paths of `run` (linked at the call site)
+        ("https://api.pricevendor.com/v2/eod/2024-01-02", "file://data/curated/prices/2024-01-02.parquet"),
+        ("warehouse://ref.instruments", "file://data/curated/prices/2024-01-02.parquet"),
+        ("file://data/curated/prices/2024-01-02.parquet", "s3://quant-lake/prices/2024-01-02.parquet"),
+        ("warehouse://oms.fills", "warehouse://raw.fills"),  # airflow SQL operator
+        ("warehouse://oms.fills", "kafka://cdc.oms.fills"),  # debezium CDC
+        ("kafka://exec.reports.v1", "s3://quant-archive/oms/exec.reports.v1"),  # S3 sink connector
+        ("kinesis://md-ticks", "firehose://md-ticks-to-lake"),
+        ("firehose://md-ticks-to-lake", "s3://quant-lake/ticks"),
+        ("s3://quant-lake/ticks", "glue://market.ticks"),
+        ("glue://market.ticks", "glue://market.vwap"),
+        ("bigquery://research_prod.signals", "bigquery://research_prod.top_signals"),  # terraform view
+        ("glue://market.vwap", "glue://market.vwap_daily"),  # step functions athena task
+        ("warehouse://oms.fills", "s3://quant-lake/dms/oms/fills"),  # dms replication task
+        ("s3://quant-lake/dagster/curated/daily_prices", "snowflake://analytics.signals.momentum"),  # io managers
+        ("s3://quant-features/momentum", "glue://features.momentum"),  # terraform module call
     ],
 )
 def test_key_lineage_edges(result: ScanResult, edge: tuple[str, str]) -> None:
@@ -84,6 +106,33 @@ def test_cross_language_impact_analysis(result: ScanResult) -> None:
     assert {"warehouse://staging.prices", "warehouse://mart.daily_prices", "warehouse://risk.exposures"} <= downstream
     upstream = {d.id for d in result.graph.upstream("warehouse://fct_positions")}
     assert {"warehouse://stg_fills", "warehouse://oms.fills", "warehouse://oms.exec_reports"} <= upstream
+
+
+def test_airflow_tasks_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["eod.export_report"].parent == "eod"
+    assert jobs["eod.export_report"].upstream == ("eod.stage_fills",)
+    owners = {f.job.name for f in result.graph.flows_between("warehouse://mart.daily_pnl",
+                                                             "s3://quant-lake/reports/daily_pnl/latest.parquet")}  # fmt: skip
+    assert owners == {"eod.export_report"}
+
+
+def test_step_function_states_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["vwap-refresh.PublishVwap"].parent == "vwap-refresh"
+    assert jobs["vwap-refresh.PublishVwap"].upstream == ("vwap-refresh.RecomputeVwap",)
+    (flow,) = result.graph.flows_between("glue://market.vwap", "glue://market.vwap_daily")
+    assert flow.job.name == "vwap-refresh.RecomputeVwap"
+    downstream = {d.id for d in result.graph.downstream("warehouse://oms.exec_reports")}
+    assert "s3://quant-lake/dms/oms/fills" in downstream  # code -> oms.fills -> DMS -> the lake
+
+
+def test_dagster_assets_are_jobs(result: ScanResult) -> None:
+    jobs = {job.name: job for job in result.graph.jobs.values()}
+    assert jobs["research.momentum"].upstream == ("research.curated/daily_prices",)
+    owners = {a.job.name for a in result.graph.accesses
+              if a.dataset.id == "s3://quant-lake/signals/momentum_dagster.parquet"}  # fmt: skip
+    assert owners == {"research.momentum"}
 
 
 def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:
@@ -125,7 +174,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 20
+    assert json.loads(report.read_text())["stats"]["files"] == 28
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output
@@ -141,4 +190,76 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     for command in (["rules", "--search", "yfinance"], ["languages"], ["formats"], ["--version"]):
         outcome = runner.invoke(app, command)
         assert outcome.exit_code == 0, (command, outcome.output)
+    assert "imports into Entitix" in " ".join(runner.invoke(app, ["formats"]).output.split())
+
+    assert "Entitix" not in scanned.output  # quiet
+    hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e"), "-f", "csv", "-f", "mermaid"])
+    assert hinted.exit_code == 0, hinted.output
+    assert "Import lineage.csv into Entitix" in " ".join(hinted.stderr.split())
+    assert "Entitix" not in hinted.stdout  # stdout lists the files written
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
+
+
+def test_schema_aware_lineage_from_repository_ddl(result: ScanResult) -> None:
+    relation = result.catalog.lookup("mart.daily_pnl")
+    assert relation is not None and relation.columns == ("trade_date", "desk", "pnl")
+    (flow,) = result.graph.flows_between("warehouse://mart.daily_pnl", "warehouse://mart.v_desk_pnl")
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} == {
+        ("trade_date", "trade_date", "IDENTITY"),
+        ("desk", "desk", "IDENTITY"),
+        ("pnl", "pnl", "IDENTITY"),
+        ("", "desk", "FILTER"),
+    }
+
+
+def test_infrastructure_schemas_expand_views(result: ScanResult) -> None:
+    relation = result.catalog.lookup("research_prod.signals")
+    assert relation is not None and relation.columns == ("symbol", "score", "as_of")
+    (flow,) = result.graph.flows_between("bigquery://research_prod.signals", "bigquery://research_prod.top_signals")
+    assert {(c.target_column, c.source_column, c.transformation.value) for c in flow.columns} == {
+        ("symbol", "symbol", "IDENTITY"),
+        ("score", "score", "IDENTITY"),
+        ("as_of", "as_of", "IDENTITY"),
+        ("", "score", "FILTER"),
+    }
+    assert (flow.location.path, flow.location.line) == ("infra/bigquery.tf", 24)
+
+
+def test_cli_accepts_schema_files(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "etl.sql").write_text("INSERT INTO mart.out SELECT * FROM raw.trades", encoding="utf-8")
+    schema = tmp_path / "schema.yml"
+    schema.write_text("raw:\n  trades: [sym, qty]\n", encoding="utf-8")
+    outcome = CliRunner().invoke(
+        app, ["scan", str(repo), "-o", str(tmp_path / "out"), "-f", "json", "-q", "--schema", str(schema)]
+    )
+    assert outcome.exit_code == 0, outcome.output
+    report = json.loads((tmp_path / "out" / "lineage.json").read_text(encoding="utf-8"))
+    (flow,) = report["flows"]
+    assert {c["target"] for c in flow["columns"]} == {"sym", "qty"}
+
+
+@pytest.mark.parametrize(("flags", "linked"), [([], True), (["--no-cross-module"], False)])
+def test_cli_cross_module_flag(tmp_path: Path, flags: list[str], linked: bool) -> None:
+    repo = tmp_path / "repo"
+    (repo / "lake").mkdir(parents=True)
+    (repo / "lake" / "io.py").write_text(
+        "def publish(df, name):\n    df.to_parquet(f's3://lake/{name}.parquet')\n", encoding="utf-8"
+    )
+    (repo / "job.py").write_text(
+        "import pandas as pd\nfrom lake.io import publish\npublish(pd.read_csv('in/fills.csv'), 'fills')\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    outcome = CliRunner().invoke(app, ["scan", str(repo), "-o", str(out), "-f", "json", "-q", "--no-inference", *flags])
+    assert outcome.exit_code == 0, outcome.output
+    report = json.loads((out / "lineage.json").read_text(encoding="utf-8"))
+    edges = {(f["source"], f["target"]) for f in report["flows"]}
+    assert (("file://in/fills.csv", "s3://lake/fills.parquet") in edges) is linked
+
+
+def test_linked_writes_are_explained_without_guessing(result: ScanResult) -> None:
+    linked_target = "s3://quant-lake/prices/2024-01-02.parquet"
+    detectors = {f.detector for f in result.graph.flows if f.target.id == linked_target}
+    assert detectors == {"s3.upload"}  # a transfer flow, not co-occurrence inference

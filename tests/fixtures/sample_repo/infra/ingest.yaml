@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Market data ingestion - ticks stream into the lake, queryable from Athena
+Resources:
+  Ticks:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: md-ticks
+      ShardCount: 4
+  TicksToLake:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: md-ticks-to-lake
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt Ticks.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: arn:aws:s3:::quant-lake
+        Prefix: "ticks/!{timestamp:yyyy/MM/dd}/"
+  TicksTable:
+    Type: AWS::Glue::Table
+    Properties:
+      DatabaseName: market
+      TableInput:
+        Name: ticks
+        StorageDescriptor:
+          Location: s3://quant-lake/ticks/
+  VwapQuery:
+    Type: AWS::Athena::NamedQuery
+    Properties:
+      Database: market
+      QueryString: "INSERT INTO market.vwap SELECT sym, sum(px * qty) / sum(qty) AS vwap FROM market.ticks GROUP BY sym"
+  VwapRefresh:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: vwap-refresh
+      Definition:
+        StartAt: RecomputeVwap
+        States:
+          RecomputeVwap:
+            Type: Task
+            Resource: arn:aws:states:::athena:startQueryExecution.sync
+            Parameters:
+              QueryString: "INSERT INTO market.vwap_daily SELECT sym, vwap FROM market.vwap"
+            Next: PublishVwap
+          PublishVwap:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:s3:copyObject
+            Parameters:
+              Bucket: quant-reports
+              Key: vwap/latest.csv
+              CopySource: quant-lake/athena-results/vwap_daily.csv
+            End: true
+  OmsSource:
+    Type: AWS::DMS::Endpoint
+    Properties: {EndpointType: source, EngineName: postgres, ServerName: oms-db.prod, Port: 5432, DatabaseName: oms}
+  LakeTarget:
+    Type: AWS::DMS::Endpoint
+    Properties:
+      EndpointType: target
+      EngineName: s3
+      S3Settings: {BucketName: quant-lake, BucketFolder: dms}
+  OmsToLake:
+    Type: AWS::DMS::ReplicationTask
+    Properties:
+      MigrationType: full-load-and-cdc
+      SourceEndpointArn: !Ref OmsSource
+      TargetEndpointArn: !Ref LakeTarget
+      TableMappings: '{"rules": [{"rule-type": "selection", "rule-id": "1", "rule-name": "fills",
+        "object-locator": {"schema-name": "oms", "table-name": "fills"}, "rule-action": "include"}]}'

@@ -1,12 +1,18 @@
 [project]
 name = "lineage-scanner"
-version = "0.1.0"
+version = "0.2.0"
 description = "Static data-source discovery and column-level data lineage for polyglot codebases (Python, SQL, JVM, JS/TS, Go, .NET, R, notebooks, configs, IaC)."
 readme = "README.md"
-keywords = ["data-lineage", "static-analysis", "openlineage", "sql", "data-governance", "quant"]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["data-lineage", "column-level-lineage", "static-analysis", "openlineage", "sql", "data-governance",
+            "metadata-management", "impact-analysis", "data-catalog", "entitix", "quant"]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Environment :: Console",
     "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -15,7 +21,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 authors = [
-    { name = "Mateusz Pierzchała", email = "mateusz@pierzchala.eu" }
+    { name = "Mateusz Pierzchała", email = "mateusz@pierzchala.eu" },
+    { name = "Entitix" },
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -27,6 +34,13 @@ dependencies = [
     "sqlglot>=30.40.0",
     "typer>=0.29.3",
 ]
+
+[project.urls]
+Homepage = "https://entitix.tech"
+"Data lineage in Entitix" = "https://entitix.tech/guides/data-lineage/"
+"Impact analysis in Entitix" = "https://entitix.tech/guides/data-impact-analysis/"
+Repository = "https://github.com/Mateko/lineage-scanner"
+Changelog = "https://github.com/Mateko/lineage-scanner/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 treesitter = [

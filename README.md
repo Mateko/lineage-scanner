@@ -1,6 +1,13 @@
 # lineage-scanner
 
+[![CI](https://github.com/Mateko/lineage-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/Mateko/lineage-scanner/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lineage-scanner)](https://pypi.org/project/lineage-scanner/)
+[![Python](https://img.shields.io/pypi/pyversions/lineage-scanner)](https://pypi.org/project/lineage-scanner/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Mateko/lineage-scanner/blob/main/LICENSE)
+
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
+Developed by [Entitix](https://entitix.tech) - self-hosted data governance, column-level lineage and data modeling.
+The JSON report and the CSV inventory [import into Entitix](#use-the-results-in-entitix).
 
 `lineage-scanner` reads a repository - Python, SQL/dbt, notebooks, JVM, JS/TS, Go, .NET, Rust, Ruby, PHP, R,
 Julia, MATLAB, shell, YAML/JSON/TOML/XML configs, OpenAPI/AsyncAPI specs and Terraform - and answers two
@@ -8,16 +15,18 @@ questions without running anything:
 
 1. **Where does data come from and go to?** An inventory of every database, table, file, bucket, API, topic,
    queue and market-data feed the code touches, with exact file:line evidence.
-2. **How does it flow?** A lineage graph (`dataset -> dataset`) with column-level mappings for SQL, cross-language
-   joins on shared datasets, impact analysis and OpenLineage export.
+2. **How does it flow?** A lineage graph (`dataset -> dataset`) with schema-aware column-level lineage for SQL
+   (direct *and* indirect: filters, joins, grouping, windows, conditions), cross-language joins on shared
+   datasets, impact analysis and OpenLineage export.
 
 ```text
 $ lineage-scan scan ./platform -f html -f openlineage
  lineage-scanner - platform (0.1s)
- Files scanned             20
- Data sources (datasets)   68
- Lineage flows             37
- Column mappings           21
+ Files scanned             21
+ Data sources (datasets)   72
+ Lineage flows             41
+ Column mappings           38
+ Known table schemas        5
 ```
 
 Built with quant / trading platforms in mind: Bloomberg, Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link,
@@ -34,10 +43,12 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 - [What is detected](#what-is-detected)
 - [How it works](#how-it-works)
 - [Outputs](#outputs)
+- [Use the results in Entitix](#use-the-results-in-entitix)
 - [Configuration](#configuration)
 - [Extending](#extending)
 - [Limitations](#limitations)
 - [Development](#development)
+- [License](#license)
 
 ## Highlights
 
@@ -45,16 +56,36 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   dependency-free universal lexer. Both produce the same intermediate `CodeModel`, so ~300 declarative rules
   work everywhere.
 - **Real SQL lineage.** [sqlglot](https://github.com/tobymao/sqlglot) parses 20+ dialects: sources, targets, CTEs,
-  `MERGE`, `COPY`, `read_parquet()`, views, `SELECT INTO`, and column lineage classified as `IDENTITY`,
-  `TRANSFORMATION` or `AGGREGATION`. dbt `ref()`/`source()`/`config()` and Jinja are understood.
+  `MERGE`, `UPDATE`, `COPY`, `read_parquet()`, views, `SELECT INTO`. Column lineage follows the OpenLineage
+  model: DIRECT (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) and INDIRECT (`FILTER`, `JOIN`, `GROUP_BY`,
+  `SORT`, `WINDOW`, `CONDITIONAL`). dbt `ref()`/`source()`/`config()` and Jinja are understood.
+- **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
+  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, or files you pass with
+  `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
 - **Data-flow, not just grep.** Constant propagation (f-strings, `os.path.join`, `Path /`, `.format`,
   `os.getenv` defaults, concatenated Java strings), instance tracking (`s3 = boto3.client("s3")`), and taint
   analysis with inter-procedural function summaries connect `read -> transform -> write` across helper functions.
+- **Across modules.** Python modules export symbolic summaries that are linked after extraction: data returned
+  by `from quant.lake import load_prices`, written by a shared `save(df, path)` helper or read by
+  `load(table)` running `f"select * from {table}"` is resolved at each call site, through re-exports, relative
+  imports, instance methods and chains of callers.
+- **Infrastructure and orchestration.** Airflow, Dagster and Prefect workflows, AWS Step Functions and dag-factory
+  YAML become jobs per task, ordered like the scheduler orders them. CloudFormation / SAM templates (intrinsics resolved), Kubernetes
+  resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
+  Kafka Connect connectors (Debezium CDC, JDBC, S3/GCS, BigQuery, Snowflake, ...) become datasets and flows
+  named exactly like the code's. Airflow tasks are jobs of their own (`<dag_id>.<task_id>`, with their DAG and
+  upstream tasks), as the Airflow OpenLineage integration names them at runtime. Terraform is evaluated, not
+  grepped: variables, `tfvars`, locals, references across files, `for_each` and `file()` resolve, and table
+  definitions (Glue, BigQuery, Snowflake, Databricks) contribute schemas and view lineage.
 - **Safe by default.** Credentials in URIs, connection strings, headers and tokens are never emitted: datasets
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
-  Marquez, DataHub, OpenMetadata, Atlan or Dataplex), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
-- **Fast.** Parallel extraction across processes; ~900 files/2s on a laptop.
+  Marquez, DataHub, OpenMetadata, Atlan or Dataplex; the producer is
+  `https://entitix.tech/lineage-scanner/<version>`), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
+  The JSON report and the CSV inventory import into [Entitix](https://entitix.tech).
+- **Fast, and incremental.** Parallel extraction across processes (~900 files/2s on a laptop); with `--cache`,
+  re-scans only extract files whose content - or whose consulted table schemas and imports - changed
+  (about 8x faster warm scans).
 - **Extensible.** Add a library with a few lines of YAML; ship extractors, rules or exporters as entry-point
   plugins.
 
@@ -63,11 +94,13 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 Requires Python 3.12+.
 
 ```bash
-uv tool install "git+https://github.com/Mateko/lineage-scanner.git"              # CLI only
-uv tool install "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+uv tool install "lineage-scanner[treesitter]"   # or: pipx install "lineage-scanner[treesitter]"
+uv tool install lineage-scanner                 # without the tree-sitter parsers (JVM, JS/TS, Go, .NET ...)
 # or, inside a project
-uv add "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+uv add "lineage-scanner[treesitter]"            # or: pip install "lineage-scanner[treesitter]"
 ```
+
+The development version: `uv tool install "git+https://github.com/Mateko/lineage-scanner.git"`.
 
 The `treesitter` extra adds exact parsers for Java, Kotlin, Scala, JS/TS, Go, C#, Rust, Ruby and PHP. Without it
 the universal lexer is used - it is less precise but covers every language.
@@ -80,6 +113,12 @@ lineage-scan scan path/to/repo
 
 # Pick formats, SQL dialect and confidence threshold
 lineage-scan scan . -f html -f openlineage -f mermaid --dialect snowflake --min-confidence 0.6 -o out/
+
+# Expand SELECT * with warehouse schemas (dbt artifacts, information_schema CSV, JSON/YAML, DDL)
+lineage-scan scan . --schema dbt/target/catalog.json --schema exports/columns.csv
+
+# Incremental: reuse results of unchanged files (per-user cache, or --cache-dir .cache/lineage in CI)
+lineage-scan scan . --cache
 
 # Quick inventory in the terminal (or --json for scripting)
 lineage-scan inventory . --kind market_data
@@ -126,8 +165,11 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI specs |
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
-| Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
-| Infrastructure | Terraform: S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent |
+| Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
+| Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`; local module calls instantiated with their arguments, `optional()` defaults and outputs): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants. AWS DMS endpoints and replication tasks / configs (CloudFormation and Terraform): selection and transformation rules, S3 / Kinesis / Kafka / DynamoDB / Redshift / OpenSearch / DocumentDB targets |
+| Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery tables (schema, views, external data) and jobs (SQL, load, extract, copy), Glue `CatalogTable`s, Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
+| Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
+| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators; DAG factories (loops and factory functions are unrolled) and [dag-factory](https://github.com/astronomer/dag-factory) YAML. Dagster: `@asset` / `@multi_asset` (keys, groups, upstream via parameters, `ins` and `deps`) named where their IO managers store them - S3 / GCS / ADLS2 pickles, filesystem, Polars, Snowflake, BigQuery, DuckDB, Delta Lake, Iceberg and project `UPathIOManager` subclasses bound in `Definitions` / `with_resources` - else `dagster://<key>`; op `@job` / `@graph`. Prefect: `@flow` / `@task` (ordering from passed results and `wait_for`). AWS Step Functions (`*.asl.json` / `.asl.yaml`, CloudFormation, SAM `DefinitionUri` + `DefinitionSubstitutions`, Terraform): task states become jobs `<state machine>.<state>` with upstream states; Athena / Redshift Data SQL, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map `ItemReader` / `ResultWriter` |
 | Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
 
 Anything else is still caught by low-priority heuristics: any call receiving SQL text, an absolute URL or a
@@ -149,6 +191,7 @@ flowchart LR
     R --> O[ApiSpecExtractor]
     R --> T[TerraformExtractor]
     R --> H[ShellExtractor]
+    K --> I["Document interpreters<br/>CloudFormation | Kubernetes | Kafka Connect | compose | dbt"]
     C --> F["Frontends<br/>python-ast | tree-sitter | lexical"]
     F --> M[(CodeModel)]
     M --> E[RuleEngine<br/>~300 declarative rules]
@@ -157,15 +200,247 @@ flowchart LR
     E --> Q[SqlAnalyzer<br/>sqlglot]
     S --> Q
   end
+  D -- ModuleLinkage --> XL[CrossModuleLinker<br/>call-graph SCCs]
   subgraph Domain
-    E & L & D & Q & K & O & T & H --> G[LineageGraphBuilder]
+    E & L & D & Q & I & O & T & H & XL --> G[LineageGraphBuilder]
     G --> LG[(LineageGraph)]
   end
   LG --> X[Exporters<br/>JSON - OpenLineage - HTML - Mermaid - DOT - CSV - MD]
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
-[docs/RESEARCH.md](docs/RESEARCH.md) for the research and design decisions behind it.
+Before extraction, a **schema pre-pass** builds a catalog of table schemas (see
+[Schema-aware column lineage](#schema-aware-column-lineage)) and a **module index** maps the repository's Python
+modules; every worker process uses both. After extraction, the **cross-module linker** resolves what single
+files could not know (see [Cross-module data-flow](#cross-module-data-flow)).
+
+See [docs/ARCHITECTURE.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
+[docs/RESEARCH.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/RESEARCH.md) for the research and design decisions behind it.
+
+### Schema-aware column lineage
+
+Column lineage is only as good as what is known about the tables involved. The scanner collects schemas from,
+in order of trust (a more trusted source replaces a less trusted one for the same table):
+
+| Source | Trust | Notes |
+|---|---|---|
+| dbt `target/catalog.json` | warehouse | found next to every `dbt_project.yml`, although `target/` is not scanned |
+| DDL column lists, `--schema` / `schema_files` | declared | JSON/YAML (`{table: [cols]}`, `{table: {col: type}}`, nested `{db: {table: ...}}`), `information_schema.columns` CSV, `.sql` dumps, dbt artifacts |
+| tables declared as infrastructure | declared | Glue storage descriptors and partition keys, Athena view metadata, BigQuery JSON schemas (inline, `jsonencode`, `file()`), Iceberg schemas of S3 Tables, Snowflake / Databricks column blocks - in Terraform, CloudFormation, Config Connector and Crossplane |
+| views, CTAS, dbt models, infrastructure views | inferred | output columns derived in dependency order, so `*` expands through chains |
+| dbt properties YAML, `manifest.json` | documented | often partial; used when nothing better is known |
+
+Names are matched exactly, then by a unique suffix (`trades` finds `raw.trades`); ambiguous names resolve to
+nothing rather than to a guess. A query that qualifies a column with a table's alias (`f.code`) proves the
+column exists, so partial schemas are completed on the fly.
+
+```sql
+INSERT INTO mart.pos
+WITH f AS (SELECT sym, CASE WHEN side = 'B' THEN qty ELSE -qty END AS sq, ts FROM trades WHERE status = 'FILLED')
+SELECT sym, SUM(sq) AS pos, LAG(sq) OVER (PARTITION BY sym ORDER BY ts) AS prev FROM f GROUP BY sym, sq, ts
+```
+
+| Output column | Source column | Type | Subtype |
+|---|---|---|---|
+| `pos` | `trades.qty` | DIRECT | AGGREGATION |
+| `pos` | `trades.side` | INDIRECT | CONDITIONAL |
+| `prev` | `trades.sym`, `trades.ts` | INDIRECT | WINDOW |
+| *(whole dataset)* | `trades.status` | INDIRECT | FILTER |
+| *(whole dataset)* | `trades.sym`, `trades.qty`, `trades.side`, `trades.ts` | INDIRECT | GROUP_BY |
+
+Dataset-wide dependencies are exported in the OpenLineage facet's `dataset` list (as the spec recommends) and
+with `"target": null` in `lineage.json`. `MERGE` and `UPDATE` get column lineage too: each `WHEN` branch /
+`SET` list is analysed as a query, the merge condition yields `JOIN` and `WHEN ... AND` conditions `FILTER`.
+
+### Cross-module data-flow
+
+Each Python file is still analysed on its own (in parallel), but what it cannot know stays *symbolic* in a
+per-module summary: "the value returned by `quant.lake.load` at this call", "whatever the caller passes as
+`path`", "the table named by `{table}` in `select * from {table}`". After extraction the linker resolves the
+summaries over the project call graph, callees first (strongly connected components; a bounded worklist
+fixpoint for recursion), and instantiates them at every call site:
+
+```python
+# src/quant/lake.py                                  # jobs/daily.py
+def load(table):                                     from quant import save        # re-exported in __init__
+    return pd.read_sql(f"select * from {table}", E)  from quant.features import momentum
+
+def save(df, path):                                  def refresh(name):
+    df.to_parquet(path)                                  save(momentum(name), "out/" + name + ".parquet")
+
+# src/quant/features.py                              refresh("prices_eod")
+from .lake import load
+def momentum(table):
+    return load(table).pct_change()
+```
+
+yields `warehouse://prices_eod -> file://out/prices_eod.parquet`, attributed to `jobs/daily.py` (the call that
+names both datasets), plus the read and write accesses there (`"via": "src.quant.lake.load"`). Imports are
+resolved against the repository's own modules: exactly, then by a unique suffix (`quant.lake` finds
+`src/quant/lake.py`), then by proximity to the importer; ambiguous imports resolve to nothing. When a call site
+passes a value that is unknown statically, the templated dataset (`warehouse://{table}`) is used instead.
+Calls inside one file are linked the same way: `run("2024-01-02")` turns `f"{DATA_DIR}/prices/{day}.parquet"`
+in `run` into `data/prices/2024-01-02.parquet`. Flows found this way use the detector `dataflow.linked`.
+Disable with `--no-cross-module` / `cross_module: false`.
+
+### Infrastructure manifests and Airflow tasks
+
+Configuration documents go through **document interpreters** first: the first interpreter that recognises a
+document (a CloudFormation template, a Kubernetes resource of a known operator, a Kafka Connect connector, a
+compose file, dbt properties) reports what it understands and hands the rest back to the generic key/value
+analysis, so nothing is lost when a resource type is unknown.
+
+Names are shared with the rest of the scanner: an ARN, an SQS queue URL, a Crossplane `Bucket`, a Config
+Connector `BigQueryTable` and a Terraform `aws_s3_bucket` all name the same dataset (`s3://quant-lake`,
+`sqs://orders`, `bigquery://market.ticks`), and the relational tables a Debezium or JDBC connector moves land in
+the same namespace as SQL, so a CDC pipeline joins the lineage of the queries that use its tables:
+
+```yaml
+# Strimzi KafkaConnector                         ->  warehouse://oms.fills -> kafka://cdc.oms.fills
+class: io.debezium.connector.postgresql.PostgresConnector
+config: {topic.prefix: cdc, table.include.list: oms.fills}
+```
+
+Every CloudFormation resource, connector and Kubernetes object is a *unit*: flows are only inferred between
+reads and writes of the same unit, so a template defining forty resources does not pair every input with every
+output.
+
+Step Functions state machines are orchestration too: each `Task` state (and a Distributed `Map` that reads or
+writes S3) is a job `<state machine>.<state>` whose upstream jobs are the nearest task states before it, through
+`Choice`, `Parallel` and `Map`. The data a state touches follows from its service integration - an Athena or
+Redshift Data query, an S3 copy, a DynamoDB write, an SQS message - and from its `Parameters` / `Arguments`;
+values computed at run time (`"Key.$"`, JSONata `{% %}`) are not datasets. A SAM template's `DefinitionUri`
+file is read with the template's `DefinitionSubstitutions` applied. DMS replication tasks move the tables their
+selection rules list to where the target endpoint writes them (`s3://lake/<folder>/<schema>/<table>`, a Kinesis
+stream, a Kafka topic), after the transformation rules rename them:
+
+```yaml
+OmsToLake:                    # warehouse://oms.fills -> s3://quant-lake/dms/oms/fills
+  Type: AWS::DMS::ReplicationTask
+  Properties: {SourceEndpointArn: !Ref OmsSource, TargetEndpointArn: !Ref LakeTarget, TableMappings: ...}
+```
+
+Dagster and Prefect are handled the same way. A Dagster asset is a task of its group (`<group>.<asset key>`)
+that writes its asset and reads its upstream assets, so asset dependencies are lineage; ops of a `@job` / `@graph`
+and tasks of a Prefect `@flow` are ordered by the results passed between them. Code in an asset, op or task
+function belongs to that job.
+
+An asset is named where Dagster stores it. The value an asset returns goes to the IO manager its
+`io_manager_key` names among the resources of its code location, so the scanner evaluates the `resources` of every
+`Definitions(...)` / `with_resources(...)` - module constants and dictionaries imported from other modules included
+- and names the asset the way the IO manager does: `<base>/<key>` for S3, GCS, ADLS2, filesystem and Polars
+managers, the table `key[-1]` in the schema `metadata["schema"]`, else the manager's `schema`, else `key[-2]` for
+Snowflake, BigQuery, DuckDB, Delta Lake and Iceberg. Downstream assets read the same dataset, through parameters or
+`deps`, and other code reading the same object or table meets them in the graph:
+
+```python
+@asset(key_prefix="curated")                               # writes s3://quant-lake/dagster/curated/daily_prices
+def daily_prices() -> pd.DataFrame: ...
+
+@asset(io_manager_key="warehouse", metadata={"schema": "signals"})
+def momentum(daily_prices: pd.DataFrame) -> pd.DataFrame: ...  # writes snowflake://analytics.signals.momentum
+
+defs = Definitions(assets=[daily_prices, momentum], resources={
+    "io_manager": S3PickleIOManager(s3_resource=S3Resource(), s3_bucket="quant-lake"),
+    "warehouse": SnowflakePandasIOManager(database="ANALYTICS", account=EnvVar("SNOWFLAKE_ACCOUNT")),
+})
+```
+
+A code location covers the directory of the file binding the resources and the project modules it imports; for
+each resource key the nearest binding wins, and test files bind nothing. Resources selected by the environment
+(`RESOURCES[os.getenv("DAGSTER_DEPLOYMENT", "local")]`) give every deployment: the accesses carry `deployment`
+(`prod`, `local`) and a task's inputs flow only into outputs of the same deployment. Accesses also carry
+`asset_key`, `io_manager` and `io_manager_key`. Assets that return nothing (`-> None`, `MaterializeResult`)
+never reach an IO manager and stay `dagster://<key>`, as do assets without a configured IO manager - the implicit
+default depends on the deployment.
+
+In Airflow DAG files, each finding is attributed to the task whose code produced it - the operator call, its
+`python_callable` or the `@task` body - and becomes part of the job `<dag_id>.<task_id>` (task groups prefix
+the task id, as Airflow does). Task jobs record their DAG and upstream tasks; the OpenLineage export emits them
+as `parent` and `jobDependencies` run facets, so the static lineage lines up with the events the Airflow
+OpenLineage provider emits at runtime. `inlets` / `outlets` are the task's declared inputs and outputs, an
+asset `schedule` an input of the DAG.
+
+### Tables and views declared as infrastructure
+
+Terraform is parsed with a tolerant HCL parser and evaluated per module - all `.tf` files of a directory, with
+variable defaults overridden by `terraform.tfvars` / `*.auto.tfvars`, locals, references to other resources,
+`for_each` / `count` instances, `dynamic` blocks and about sixty built-in functions, `file()`, `fileset()` and
+`templatefile()` included. What stays unknown is kept visible as a placeholder (`{var.project}`). Table
+resources then feed both halves of the scanner:
+
+```hcl
+resource "google_bigquery_table" "raw" {            # schema -> catalog: mart_prod.trades (trade_id, px, qty)
+  for_each   = { for f in fileset(path.module, "schemas/*.json") : trimsuffix(basename(f), ".json") => f }
+  dataset_id = google_bigquery_dataset.mart.dataset_id      # "mart_${var.env}", env = "prod" in tfvars
+  table_id   = each.key
+  schema     = file("${path.module}/${each.value}")
+}
+resource "google_bigquery_table" "enriched" {       # view -> bigquery://mart_prod.trades -> ...trades_enriched
+  dataset_id = google_bigquery_dataset.mart.dataset_id      #   columns: trade_id, px, qty, notional <- px, qty
+  table_id   = "trades_enriched"
+  view {
+    query          = "SELECT *, px * qty AS notional FROM `${var.project}.mart_prod.trades`"
+    use_legacy_sql = false
+  }
+}
+```
+
+The same holds for Glue tables and Athena views (whose SQL and columns Athena stores base64-encoded), S3
+Tables, Snowflake tables, views and dynamic tables, Databricks tables and views, in Terraform, CloudFormation
+and the Kubernetes operators. Views become lineage into the view with column mappings, external locations
+(Glue / Databricks storage, BigQuery external data) flows into the table. BigQuery jobs and scheduled queries,
+Athena named queries, Snowflake tasks and pipes and Redshift Data statements contribute their SQL; SQL whose
+engine is known is parsed in its dialect first. BigQuery tables are `dataset.table` everywhere - code that
+queries `` `my-project.mart_prod.trades_enriched` `` through a BigQuery client meets the Terraform view.
+
+Module calls are instantiated as Terraform does it. A directory another module calls with a local source is a
+child module, evaluated once per call - per `for_each` / `count` instance of it - with the call's arguments
+converted to the variable types (`optional()` attributes get their defaults); `module.<name>.<output>`
+evaluates the child's output in that instance. A reusable module therefore names what each environment
+deploys rather than a template:
+
+```hcl
+# envs/prod/main.tf                                   # modules/lake/main.tf
+module "lake" {                                       # resource "aws_s3_bucket" "raw" {
+  source = "../../modules/lake"                       #   bucket = "raw-${var.env}"   -> s3://raw-prod
+  env    = "prod"                                     # }                               (and s3://raw-dev
+}                                                     #                                  from envs/dev)
+```
+
+Findings in a child module carry the module address (`terraform_address`:
+`module.lake.aws_s3_bucket.raw`) and the root module that called it (`terraform_root_module`: `envs/prod`).
+A module nobody calls - a reusable module scanned on its own - is evaluated with its defaults, so its names
+keep their placeholders (`s3://raw-{var.env}`).
+
+### Incremental scans
+
+With `--cache` (or `cache: true`) every file's result is stored in a SQLite database - by default in the
+per-user cache directory, one database per repository; `--cache-dir` picks another place, e.g. one a CI job
+restores. A stored result is reused when
+
+1. the file's content, path and language are unchanged, and so is the *scan context*: the scanner's own code,
+   the sqlglot / tree-sitter / plugin versions, every setting that influences extraction and the content of
+   rule files; and
+2. its **dependency trace** still verifies: while a file is extracted, every table schema it looks up and
+   every import it resolves is recorded together with the answer. A file is extracted again only if one of
+   those answers changed - adding a column to `raw.trades` re-extracts the DDL and the statements that read
+   `raw.trades`, not the whole repository.
+
+The schema catalog is cached as a whole (four most recent versions) under a digest of the files the schema
+providers read, including dbt artifacts and seeds outside the scan, so code-only edits skip the schema
+pre-pass. The Dagster index is cached the same way, under a digest of the Python files. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
+that one file and still updates every caller's lineage.
+
+| Repository | No cache | Cold cache | Warm | One file edited |
+|---|---:|---:|---:|---:|
+| 600 dbt models + 150 Python jobs | 1.07 s | 1.30 s | 0.14 s | 0.20 s (a Python job) / 0.94 s (a DDL table: 31 files + schema pre-pass) |
+| mypy package (189 files) | 0.98 s | 1.27 s | 0.12 s | 0.35 s (`build.py`, 5.5k lines) |
+
+Best of three runs on a laptop; the cold run pays for hashing, encoding and writing the database.
+
+Entries are stored as tagged JSON through a whitelisting codec (never `pickle`), so a tampered or corrupt cache
+costs a re-scan, not code execution; any database error falls back to scanning without the cache. Delete the
+directory to start over.
 
 ### Confidence
 
@@ -174,26 +449,46 @@ Every access and flow carries a confidence score so consumers can choose precisi
 | Score | Meaning |
 |---|---|
 | 0.9 | Specific rule with a statically resolved identifier, parsed SQL, IaC declaration |
-| 0.6 | Templated identifier (`f"s3://lake/{day}.parquet"`), regex-fallback SQL, generic heuristics, config literals |
+| 0.6 | Templated identifier (`f"s3://lake/{day}.parquet"`), regex-fallback SQL, generic heuristics, config literals, anything resolved across modules |
 | 0.35 | Free-standing data paths, co-occurrence inference (a write whose inputs could not be traced), dynamic sources (`pd.read_csv(path)` where `path` is only known at runtime) |
 
 ## Outputs
 
 | Format | File | Use |
 |---|---|---|
-| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
-| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets |
+| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit`; imports into [Entitix](https://entitix.tech) |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
-| `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools |
+| `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools; imports into [Entitix](https://entitix.tech) |
 | `markdown` | `lineage.md` | Summary for pull-request comments |
 
 Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.daily_pnl`,
 `postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
 `kafka://exec.reports.v1`, `bloomberg://SPX Index`, `dynamic://etl.py:42:path`.
 
-An example generated from the bundled sample repository is in [docs/example-lineage.md](docs/example-lineage.md).
+An example generated from the bundled sample repository is in [docs/example-lineage.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/example-lineage.md).
+
+## Use the results in Entitix
+
+lineage-scanner is developed by [Entitix](https://entitix.tech), self-hosted metadata management aligned with
+DAMA-DMBOK: data models, the processes that move data between them and the business glossary in one graph, on your
+own servers. Entitix imports both reports of a scan:
+
+- `lineage.json` - datasets, the jobs that read and write them and the flows between them with column lineage:
+  the processes of a code base, for [column-level data lineage](https://entitix.tech/guides/data-lineage/) and
+  [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across data models and reports.
+- `lineage.csv` - the inventory of data sources, one row per database, table, file, bucket, API, topic or
+  market-data feed, with the files that use it.
+
+```bash
+lineage-scan scan path/to/repo -f json -f csv -o lineage-report   # then import both files into Entitix
+```
+
+A scan reads code only. Like Entitix, which keeps metadata only, the reports hold names, locations and redacted
+evidence and never data records, so an inventory of a whole code base can be kept current in Entitix without
+access to production data.
 
 ## Configuration
 
@@ -214,13 +509,19 @@ infer_cooccurrence: true           # low-confidence flows for unexplained writes
 workers: 8
 rule_files: [lineage-rules.yml]
 disabled_rules: ["generic.*"]      # glob over rule ids, see `lineage-scan rules`
+column_lineage: true
+infer_schemas: true                # learn schemas from DDL / dbt in the repository (--no-schema-inference)
+cross_module: true                 # follow Python data-flow into project modules (--no-cross-module)
+cache: false                       # incremental scans (--cache / --no-cache)
+cache_dir: .cache/lineage          # default: per-user cache directory (--cache-dir, implies --cache)
+schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
 ```
 
-A complete example lives in [examples/.lineage-scanner.yml](examples/.lineage-scanner.yml).
+A complete example lives in [examples/.lineage-scanner.yml](https://github.com/Mateko/lineage-scanner/blob/main/examples/.lineage-scanner.yml).
 
 ## Extending
 
-**Add a library with YAML** - no code required ([docs/RULES.md](docs/RULES.md) documents the full syntax):
+**Add a library with YAML** - no code required ([docs/RULES.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/RULES.md) documents the full syntax):
 
 ```yaml
 # lineage-rules.yml
@@ -247,6 +548,8 @@ acme = "acme_lineage:rules"            # callable returning CallRule / Assignmen
 cobol = "acme_lineage:CobolExtractor"  # Extractor subclass (takes ExtractionContext)
 [project.entry-points."lineage_scanner.exporters"]
 collibra = "acme_lineage:CollibraExporter"
+[project.entry-points."lineage_scanner.schema_providers"]
+hive = "acme_lineage:HiveMetastoreProvider"  # SchemaProvider subclass (takes the SqlAnalyzer)
 ```
 
 ## Limitations
@@ -255,11 +558,36 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 
 - Values only known at runtime (config services, CLI args, user input) appear as `dynamic://` datasets or
   `{placeholder}` templates rather than concrete names.
-- Data-flow is intra-file: functions are linked through summaries inside a module; across modules, datasets are
-  joined by identity (the same table/path/topic), not by call graphs.
+- Cross-module data-flow is Python-only and follows direct calls of project functions and methods on tracked
+  instances; higher-order calls (callbacks, `map(f, ...)`), dynamic imports, `*args`/`**kwargs` forwarding and
+  parameter defaults are not followed. Other languages link modules by dataset identity (the same
+  table/path/topic), not by call graphs.
 - Branches are not modelled (straight-line, last-assignment-wins semantics).
-- `SELECT *` column lineage requires schema information, which is not inferred.
+- `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
+  column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
+- Terraform: only local module sources (`./`, `../`) are instantiated - registry, git and HTTP modules are code
+  outside the repository, so their outputs stay unknown (`{module.vpc.vpc_id}`); a module directory has at
+  most 64 instances. In a module nobody calls, a resource whose `for_each` is empty by default is reported
+  once with `{each.key}`. A condition that stays unknown is taken to be true when its other branch is empty
+  (`local.enabled ? x : ""`), like a `count` that stays unknown. Provider-computed attributes (`.arn`, `.id`)
+  stay unknown; `.tf.json` files are read as plain JSON configuration.
+- CloudFormation: `Fn::If` takes its first branch, nested stacks, macros other than SAM and Step Functions state
+  machines are not followed; IAM grants are recorded as references, never as reads or writes. Kafka Connect
+  include lists and routing written as regular expressions cannot be expanded to concrete tables or topics.
+- Airflow: DAG factories are unrolled when their inputs are literals or module constants - DAGs generated from
+  a file read at import time, or from an API, are not; SQL inside an unrolled task keeps the loop variable as a
+  placeholder (`mart.{name}`), only ids are evaluated. Dynamic task mapping is one task.
+- Dagster: custom IO managers (a `handle_output` of their own) and resources built by functions or configured in
+  run config / YAML leave assets logical (`dagster://...`); conditionals (`a if prod else b`) give both branches
+  without telling deployments apart, only dictionaries selected by the environment do. Op outputs, partitions,
+  `input_manager_key` and dbt / other integration assets are not resolved. Prefect: subflows are flows of their
+  own, not tasks of the calling flow.
+- Step Functions: a definition with `${Name}` placeholders is analysed where it is deployed (SAM / CloudFormation
+  `DefinitionUri`, Terraform `templatefile`) - one deployed only by the CDK or the CLI has no lineage; a final
+  definition that a template also deploys is reported under both names. Lambda invocations are compute, not
+  data: what a function does is the lineage of its code. DMS: wildcard selections are one database-level flow;
+  a relational replication that keeps every name maps tables onto themselves (no flow).
 
 ## Development
 
@@ -286,4 +614,6 @@ src/lineage_scanner/
 tests/          unit + integration tests, polyglot sample repository fixture
 ```
 
-License: proprietary - private repository, all rights reserved.
+## License
+
+MIT © [Entitix](https://entitix.tech) - see [LICENSE](https://github.com/Mateko/lineage-scanner/blob/main/LICENSE).

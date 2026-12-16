@@ -14,3 +14,12 @@ resource "aws_msk_cluster" "events" {
 resource "aws_iam_role" "ignored" {
   name = "not-a-data-source"
 }
+
+module "features" {
+  source = "./modules/feature_store"
+  name   = "features"
+  tables = {
+    momentum = {}
+    carry    = { format = "csv" }
+  }
+}

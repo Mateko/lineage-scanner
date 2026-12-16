@@ -20,6 +20,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from lineage_scanner.analysis.code.airflow import parse_dags
+from lineage_scanner.analysis.code.dagster import parse_definitions
 from lineage_scanner.analysis.code.model import (
     MODULE_SCOPE,
     Argument,
@@ -31,6 +33,9 @@ from lineage_scanner.analysis.code.model import (
     Return,
     StringLiteral,
 )
+from lineage_scanner.analysis.code.modules import import_aliases, is_package, module_name
+from lineage_scanner.analysis.code.orchestration import Dag, placeholder, source_text
+from lineage_scanner.analysis.code.prefect import parse_flows
 
 _PATH_JOINERS: Final = frozenset(
     {
@@ -57,7 +62,6 @@ _ENV_GETTERS: Final = frozenset(
 )
 _SCALAR: Final = re.compile(r"[\d\-:T.+ ]+|true|false|none|null", re.IGNORECASE)
 _FORMAT_FIELD: Final = re.compile(r"\{(?P<field>[A-Za-z_]\w*|\d*)(?:![rsa])?(?::[^{}]*)?\}")
-_MAX_EXPR: Final = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,29 +77,25 @@ class _Scope:
 
 
 class _ImportTable:
-    """Maps local aliases to fully qualified names."""
+    """Maps local aliases to fully qualified names (relative imports resolved against ``module``)."""
 
-    def __init__(self, tree: ast.AST) -> None:
-        self._aliases: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        self._aliases[alias.asname] = alias.name
-                    else:
-                        top = alias.name.split(".", 1)[0]
-                        self._aliases.setdefault(top, top)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                for alias in node.names:
-                    if alias.name != "*":
-                        self._aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    def __init__(self, tree: ast.AST, module: str = "", *, is_package: bool = False) -> None:
+        self._aliases = import_aliases(ast.walk(tree), module, package=is_package)
+
+    @property
+    def aliases(self) -> dict[str, str]:
+        return dict(self._aliases)
 
     def qualify(self, dotted: str) -> str:
+        return self.resolve(dotted)[0]
+
+    def resolve(self, dotted: str) -> tuple[str, bool]:
+        """Qualified name of ``dotted`` and whether its head is an imported name."""
         head, sep, rest = dotted.partition(".")
         target = self._aliases.get(head)
         if target is None:
-            return dotted
-        return f"{target}{sep}{rest}" if rest else target
+            return dotted, False
+        return (f"{target}{sep}{rest}" if rest else target), True
 
 
 class PythonFrontend:
@@ -108,10 +108,14 @@ class PythonFrontend:
             tree = ast.parse(source, filename=path)
         except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
             raise FrontendError(f"{path}: cannot parse Python: {error}") from error
-        imports = _ImportTable(tree)
+        imports = _ImportTable(tree, module_name(path), is_package=is_package(path))
         model = self._visit(tree, source, imports, {}, path)
         hints = parameter_hints(model)
-        return self._visit(tree, source, imports, hints, path) if hints else model
+        model = self._visit(tree, source, imports, hints, path) if hints else model
+        model.imports = imports.aliases
+        if isinstance(tree, ast.Module):
+            model.dags = _workflows(tree, source, path, model.diagnostics)
+        return model
 
     @staticmethod
     def _visit(
@@ -318,10 +322,11 @@ class _Visitor(ast.NodeVisitor):
         if not isinstance(receiver, ast.Name) or isinstance(func, ast.Attribute):
             parts.append(receiver)
         names, inputs = self._refs_many(parts)
+        callee, qualified = self._callee(func)
         self.model.calls.append(
             CallSite(
                 id=call_id,
-                callee=self._callee(func),
+                callee=callee,
                 arguments=arguments,
                 line=node.lineno,
                 column=node.col_offset,
@@ -331,6 +336,7 @@ class _Visitor(ast.NodeVisitor):
                 inputs=frozenset(inputs),
                 text=self._line(node.lineno),
                 via_attribute=isinstance(func, ast.Attribute),
+                qualified=qualified,
             )
         )
 
@@ -433,7 +439,7 @@ class _Visitor(ast.NodeVisitor):
         else:
             self._env[key].pop(name, None)
         if isinstance(value, ast.Call):
-            self._instances[key][name] = self._callee(value.func) + "()"
+            self._instances[key][name] = self._callee(value.func)[0] + "()"
         else:
             self._instances[key].pop(name, None)
 
@@ -510,7 +516,7 @@ class _Visitor(ast.NodeVisitor):
             static=resolved.static if resolved is not None else False,
             names=frozenset(names),
             inputs=frozenset(inputs),
-            expression=_short(node),
+            expression=source_text(node),
             line=node.lineno,
             literals=literals,
         )
@@ -531,19 +537,20 @@ class _Visitor(ast.NodeVisitor):
             case _:
                 return "<expr>"
 
-    def _callee(self, func: ast.expr) -> str:
+    def _callee(self, func: ast.expr) -> tuple[str, bool]:
+        """Qualified callee name, and whether it was resolved through an import or a tracked instance."""
         dotted = self._dotted(func)
         head, sep, rest = dotted.partition(".")
         if head in {"self", "cls"} and rest:
             attr, sep2, tail = rest.partition(".")
             instance = self._lookup_instance(f"self.{attr}")
             if instance and tail:
-                return f"{instance}{sep2}{tail}"
-            return dotted
+                return f"{instance}{sep2}{tail}", True
+            return dotted, False
         instance = self._lookup_instance(head)
         if instance is not None and rest:
-            return f"{instance}{sep}{rest}"
-        return self._imports.qualify(dotted)
+            return f"{instance}{sep}{rest}", True
+        return self._imports.resolve(dotted)
 
     def _lookup_instance(self, name: str) -> str | None:
         if name.startswith("self."):
@@ -618,7 +625,7 @@ class _Visitor(ast.NodeVisitor):
                     parts.append(resolved.text)
                     static = static and resolved.static
                 else:
-                    parts.append(_placeholder(part.value))
+                    parts.append(placeholder(part.value))
                     static = False
         return _Value("".join(parts), static)
 
@@ -626,15 +633,15 @@ class _Visitor(ast.NodeVisitor):
         lhs, rhs = self._eval(left), self._eval(right)
         if lhs is None and rhs is None:
             return None
-        left_text = lhs.text if lhs else _placeholder(left)
-        right_text = rhs.text if rhs else _placeholder(right)
+        left_text = lhs.text if lhs else placeholder(left)
+        right_text = rhs.text if rhs else placeholder(right)
         if separator:
             left_text, right_text = left_text.rstrip(separator), right_text.lstrip(separator)
         static = bool(lhs and rhs and lhs.static and rhs.static)
         return _Value(f"{left_text}{separator}{right_text}", static)
 
     def _eval_call(self, node: ast.Call) -> _Value | None:
-        callee = self._callee(node.func)
+        callee = self._callee(node.func)[0]
         args = [self._eval(arg) for arg in node.args]
         keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg}
         if callee in _ENV_GETTERS or callee.endswith((".getenv", "environ.get")):
@@ -666,7 +673,7 @@ class _Visitor(ast.NodeVisitor):
     def _join(self, nodes: list[ast.expr], values: list[_Value | None]) -> _Value | None:
         if not values or all(v is None for v in values):
             return None
-        parts = [v.text if v else _placeholder(n) for n, v in zip(nodes, values, strict=False)]
+        parts = [v.text if v else placeholder(n) for n, v in zip(nodes, values, strict=False)]
         text = parts[0].rstrip("/")
         for part in parts[1:]:
             text = part if part.startswith("/") else f"{text}/{part.lstrip('/')}"
@@ -699,13 +706,16 @@ class _Visitor(ast.NodeVisitor):
         return _Value(_FORMAT_FIELD.sub(substitute, template.text), static)
 
 
-def _short(node: ast.AST) -> str:
-    try:
-        text = ast.unparse(node)
-    except (ValueError, RecursionError):
-        return "?"
-    return text if len(text) <= _MAX_EXPR else text[: _MAX_EXPR - 1] + "…"
+_WORKFLOW_PARSERS: Final = (("airflow", parse_dags), ("dagster", parse_definitions), ("prefect", parse_flows))
 
 
-def _placeholder(node: ast.AST) -> str:
-    return "{" + _short(node).replace("{", "").replace("}", "") + "}"
+def _workflows(tree: ast.Module, source: str, path: str, diagnostics: list[str]) -> tuple[Dag, ...]:
+    """Airflow DAGs, Dagster assets / jobs and Prefect flows the module defines (frameworks it mentions)."""
+    found: list[Dag] = []
+    for framework, parse in _WORKFLOW_PARSERS:
+        if framework in source:
+            try:
+                found.extend(parse(tree))
+            except RecursionError:
+                diagnostics.append(f"{path}: {framework} workflow structure too deeply nested")
+    return tuple(found)

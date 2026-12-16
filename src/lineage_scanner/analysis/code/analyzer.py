@@ -5,22 +5,30 @@ Pipeline (each step is a separate collaborator, injected for testability):
 1. :class:`RuleEngine` matches call sites and declarations,
 2. SQL found in arguments is analysed by :class:`SqlLineageMapper`,
 3. unconsumed string literals are classified by :class:`LiteralClassifier`,
-4. :class:`DataflowAnalyzer` derives dataset -> dataset flows.
+4. :class:`DataflowAnalyzer` derives dataset -> dataset flows and, for modules of the scanned project, a
+   symbolic :class:`~lineage_scanner.domain.linkage.ModuleLinkage` (calls into other project modules,
+   accesses whose dataset is named by a parameter) that the cross-module linker resolves later,
+5. workflows (Airflow, Dagster, Prefect) move findings into their task jobs; Dagster assets are named where
+   their IO managers store them, when the repository says so (:mod:`~lineage_scanner.analysis.code.dagster_io`).
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final
 
-from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer
+from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
+from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
-from lineage_scanner.analysis.code.model import Assignment, CodeModel
+from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
+from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
+from lineage_scanner.analysis.code.orchestration import attribute_tasks
 from lineage_scanner.analysis.code.rules.engine import ResolvedTarget, RuleEngine, RuleMatch
 from lineage_scanner.analysis.code.rules.model import AssignmentRule, ModeStrategy
 from lineage_scanner.analysis.sql.detection import looks_like_sql
 from lineage_scanner.analysis.sql.mapper import SqlContext, SqlFindings, SqlLineageMapper
+from lineage_scanner.domain.linkage import TemplateAccess, placeholders
 from lineage_scanner.domain.models import (
     Access,
     AccessMode,
@@ -54,6 +62,8 @@ class CodeAnalyzer:
         classifier: LiteralClassifier,
         dataflow: DataflowAnalyzer | None = None,
         options: CodeAnalysisOptions | None = None,
+        modules: ModuleResolver | None = None,
+        dagster: DagsterStorage | None = None,
     ) -> None:
         self._rules = rules
         self._sql = sql
@@ -61,10 +71,16 @@ class CodeAnalyzer:
         self._classifier = classifier
         self._dataflow = dataflow or DataflowAnalyzer()
         self._options = options or CodeAnalysisOptions()
+        self._modules = modules
+        self._dagster = dagster
 
     def analyze(self, model: CodeModel, job: Job, path: str) -> ExtractionResult:
         result = ExtractionResult(path=path, language=model.language, jobs=[job])
         call_accesses: dict[int, list[Access]] = defaultdict(list)
+        module = self._module_of(model, path)
+        functions = {f.scope: f for f in model.functions}
+        templates: dict[int, list[TemplateAccess]] = defaultdict(list)
+        covered: set[Access] = set()
         consumed: set[str] = set()
         for call in model.calls:
             seen: set[tuple[str, AccessMode]] = set()
@@ -80,6 +96,11 @@ class CodeAnalyzer:
                 consumed.update(_consumed_values(match))
                 if match.rule.mode is not ModeStrategy.SQL:
                     transfers.extend(fresh)
+                if module is not None:
+                    found = self._template(match, fresh, functions.get(call.scope), module, job, path)
+                    if found is not None and not any(t.text == found.text for t in templates[call.id]):
+                        templates[call.id].append(replace(found, id=f"{found.id}:{len(templates[call.id])}"))
+                        covered.update(fresh)
             result.flows.extend(_transfer_flows(transfers))
         for assignment in model.assignments:
             for rule in self._rules.match_assignment(assignment, model.language):
@@ -90,8 +111,88 @@ class CodeAnalyzer:
                 result.flows.extend(findings.flows)
         if self._options.include_literals:
             self._literals(model, job, path, consumed, result)
-        result.flows.extend(self._dataflow.infer(model, call_accesses))
+        link = self._link_context(module, job, path, templates, covered)
+        dataflow = self._dataflow.analyze(model, call_accesses, link)
+        result.flows.extend(dataflow.flows)
+        if module is not None and dataflow.linkage is not None and self._modules is not None:
+            exports = tuple(
+                (alias, target)
+                for alias, qualified in sorted(model.imports.items())
+                if (target := self._modules.resolve_callee(qualified, module)) is not None
+            )
+            linkage = replace(dataflow.linkage, exports=exports)
+            result.linkage = None if linkage.is_empty else linkage
+        if model.dags:
+            dags = with_storage(model.dags, self._dagster, path) if self._dagster is not None else model.dags
+            result = attribute_tasks(result, dags, job, self._resolver)
         return result.deduplicated()
+
+    def _module_of(self, model: CodeModel, path: str) -> str | None:
+        """Module name when cross-module linking applies (Python files of an indexed project)."""
+        if self._modules is None or model.language != "python" or (not model.functions and not model.imports):
+            return None
+        return module_name(path)
+
+    def _link_context(
+        self,
+        module: str | None,
+        job: Job,
+        path: str,
+        templates: dict[int, list[TemplateAccess]],
+        covered: set[Access],
+    ) -> LinkContext | None:
+        if module is None or self._modules is None:
+            return None
+        index = self._modules
+        return LinkContext(
+            module,
+            job,
+            path,
+            lambda callee: index.resolve_callee(callee, module),
+            dict(templates),
+            frozenset(covered),
+        )
+
+    def _template(
+        self, match: RuleMatch, accesses: list[Access], function: FunctionDef | None, module: str, job: Job, path: str
+    ) -> TemplateAccess | None:
+        """The access of ``match`` when its dataset is named by parameters of the enclosing function.
+
+        ``df.to_parquet(path)`` (the whole target is a parameter), ``f"s3://lake/{table}.parquet"`` and
+        ``f"select * from {table}"`` (parameters inside a template) are materialised per call site by the
+        cross-module linker.
+        """
+        if function is None or len(match.targets) != 1:
+            return None
+        (target,) = match.targets
+        rule, params = match.rule, function.params
+        expression = target.expression.strip()
+        if target.text is None:
+            text = "{" + expression + "}" if expression in params else ""
+        else:
+            text = "" if target.static else target.text
+        names = tuple(name for name in placeholders(text) if name in params)
+        if not names:
+            return None
+        sql = rule.mode is ModeStrategy.SQL
+        if not accesses:
+            if target.text is not None:
+                return None
+            dataset = self._resolver.dynamic(target.expression, path, match.call.line, rule.kind)
+            mode = match.mode or AccessMode.READ
+            accesses = [self._access(match, dataset, mode, job, path, target, confidence=Confidence.LOW, dynamic=True)]
+        return TemplateAccess(
+            id=f"{module}:{match.call.id}",
+            function=f"{module}.{function.scope}",
+            text=text,
+            params=names,
+            accesses=tuple(accesses if sql else accesses[:1]),
+            kind=rule.kind,
+            sql=sql,
+            system=rule.system,
+            namespace=rule.namespace,
+            origin=f"{module}:{match.call.id}",
+        )
 
     # ------------------------------------------------------------ rule hits
     def _materialize(self, match: RuleMatch, job: Job, path: str) -> SqlFindings:

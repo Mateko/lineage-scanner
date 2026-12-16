@@ -1,4 +1,7 @@
-"""lineage-scanner: static data-source discovery and data lineage for polyglot codebases.
+"""lineage-scanner: static data-source discovery and data lineage for polyglot codebases, by Entitix.
+
+Its JSON report and CSV inventory import into Entitix (https://entitix.tech), self-hosted data governance with
+column-level lineage and impact analysis.
 
 Quick start::
 
@@ -14,7 +17,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+HOMEPAGE = "https://entitix.tech"
+"""Entitix, who develop lineage-scanner: OpenLineage ``producer`` URIs, reports and the HTTP user agent refer to it."""
 
 if TYPE_CHECKING:
     from lineage_scanner.config import ScanConfig

@@ -97,7 +97,7 @@ _EXTENSIONS: Final[dict[str, Language]] = {
     ".yaml": Language.YAML, ".yml": Language.YAML, ".json": Language.JSON,
     ".jsonc": Language.JSON, ".toml": Language.TOML, ".ini": Language.INI, ".cfg": Language.INI,
     ".conf": Language.INI, ".properties": Language.PROPERTIES, ".env": Language.DOTENV,
-    ".xml": Language.XML, ".tf": Language.HCL, ".hcl": Language.HCL,
+    ".xml": Language.XML, ".tf": Language.HCL, ".tfvars": Language.HCL, ".hcl": Language.HCL,
 }  # fmt: skip
 
 _FILENAMES: Final[dict[str, Language]] = {

@@ -19,7 +19,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from lineage_scanner.domain.linkage import ModuleLinkage
 
 
 class DatasetKind(StrEnum):
@@ -54,11 +57,37 @@ class AccessMode(StrEnum):
 
 
 class TransformationType(StrEnum):
-    """Column transformation subtypes (OpenLineage ``DIRECT`` subtypes)."""
+    """Column transformation subtypes, as defined by the OpenLineage ``columnLineage`` facet (1-2-0).
 
+    ``DIRECT`` subtypes mean the output value is derived from the input value; ``INDIRECT`` subtypes mean the
+    input influences the output (which rows, in which order, under which condition) without flowing into it.
+    """
+
+    # DIRECT
     IDENTITY = "IDENTITY"
     TRANSFORMATION = "TRANSFORMATION"
     AGGREGATION = "AGGREGATION"
+    # INDIRECT
+    JOIN = "JOIN"
+    GROUP_BY = "GROUP_BY"
+    FILTER = "FILTER"
+    SORT = "SORT"
+    WINDOW = "WINDOW"
+    CONDITIONAL = "CONDITIONAL"
+
+    @property
+    def is_indirect(self) -> bool:
+        return self not in _DIRECT_TRANSFORMATIONS
+
+    @property
+    def lineage_type(self) -> str:
+        """``DIRECT`` or ``INDIRECT`` (the OpenLineage ``transformations[].type``)."""
+        return "INDIRECT" if self.is_indirect else "DIRECT"
+
+
+_DIRECT_TRANSFORMATIONS: Final = frozenset(
+    {TransformationType.IDENTITY, TransformationType.TRANSFORMATION, TransformationType.AGGREGATION}
+)
 
 
 class Severity(StrEnum):
@@ -163,24 +192,50 @@ class SourceLocation:
 
 @dataclass(frozen=True, slots=True, order=True)
 class Job:
-    """A unit of code. One job per scanned source file."""
+    """A unit of code: a scanned source file, or a task an orchestrator runs from one (``dag_id.task_id``)."""
 
     namespace: str
     name: str
     language: str = field(default="unknown", compare=False)
+    path: str = field(default="", compare=False)
+    """Source file, when the job is not the file itself."""
+    parent: str = field(default="", compare=False)
+    """Job that schedules this one - the DAG of an Airflow task."""
+    upstream: tuple[str, ...] = field(default=(), compare=False)
+    """Jobs that must finish before this one starts (task dependencies)."""
+
+    @property
+    def source_path(self) -> str:
+        return self.path or self.name
 
     @property
     def id(self) -> str:
         return f"{self.namespace}::{self.name}"
 
 
+UNIT_ATTRIBUTE: Final = "unit"
+"""Access attribute naming the part of a job it belongs to - a template resource, a Kubernetes object, a
+connector. Unexplained writes are only paired with reads of the same unit when co-occurrence is inferred."""
+
+DATASET_LEVEL: Final = ""
+"""``ColumnMapping.target_column`` of a mapping that affects the whole target dataset (filters, joins ...)."""
+
+
 @dataclass(frozen=True, slots=True)
 class ColumnMapping:
-    """``target_column`` is derived from ``source_column`` of the flow source."""
+    """``target_column`` depends on ``source_column`` of the flow source.
+
+    A mapping whose ``target_column`` is :data:`DATASET_LEVEL` affects every row/column of the target - a
+    ``WHERE``, ``JOIN``, ``GROUP BY`` or ``ORDER BY`` input (OpenLineage puts these in the facet's ``dataset``).
+    """
 
     target_column: str
     source_column: str
     transformation: TransformationType = TransformationType.IDENTITY
+
+    @property
+    def is_dataset_level(self) -> bool:
+        return self.target_column == DATASET_LEVEL
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +287,8 @@ class ExtractionResult:
     accesses: list[Access] = field(default_factory=list)
     flows: list[Flow] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    linkage: ModuleLinkage | None = None
+    """Symbolic data-flow summary, resolved across modules after extraction (Python modules)."""
 
     def extend(self, other: ExtractionResult) -> None:
         for job in other.jobs:
@@ -240,6 +297,7 @@ class ExtractionResult:
         self.accesses.extend(other.accesses)
         self.flows.extend(other.flows)
         self.diagnostics.extend(other.diagnostics)
+        self.linkage = self.linkage or other.linkage
 
     def deduplicated(self) -> ExtractionResult:
         return ExtractionResult(
@@ -249,6 +307,7 @@ class ExtractionResult:
             accesses=_unique(self.accesses),
             flows=_unique(self.flows),
             diagnostics=list(dict.fromkeys(self.diagnostics)),
+            linkage=self.linkage,
         )
 
     @property
