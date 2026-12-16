@@ -18,7 +18,6 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 from typing import Final
 
 from lineage_scanner.analysis.code.airflow import parse_dags
@@ -34,8 +33,8 @@ from lineage_scanner.analysis.code.model import (
     Return,
     StringLiteral,
 )
-from lineage_scanner.analysis.code.modules import module_name, resolve_relative
-from lineage_scanner.analysis.code.orchestration import Dag
+from lineage_scanner.analysis.code.modules import import_aliases, is_package, module_name
+from lineage_scanner.analysis.code.orchestration import Dag, placeholder, source_text
 from lineage_scanner.analysis.code.prefect import parse_flows
 
 _PATH_JOINERS: Final = frozenset(
@@ -63,7 +62,6 @@ _ENV_GETTERS: Final = frozenset(
 )
 _SCALAR: Final = re.compile(r"[\d\-:T.+ ]+|true|false|none|null", re.IGNORECASE)
 _FORMAT_FIELD: Final = re.compile(r"\{(?P<field>[A-Za-z_]\w*|\d*)(?:![rsa])?(?::[^{}]*)?\}")
-_MAX_EXPR: Final = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,26 +80,7 @@ class _ImportTable:
     """Maps local aliases to fully qualified names (relative imports resolved against ``module``)."""
 
     def __init__(self, tree: ast.AST, module: str = "", *, is_package: bool = False) -> None:
-        self._aliases: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        self._aliases[alias.asname] = alias.name
-                    else:
-                        top = alias.name.split(".", 1)[0]
-                        self._aliases.setdefault(top, top)
-            elif isinstance(node, ast.ImportFrom):
-                base = (
-                    node.module
-                    if node.level == 0
-                    else resolve_relative(module, node.level, node.module, is_package=is_package)
-                )
-                if not base:
-                    continue
-                for alias in node.names:
-                    if alias.name != "*":
-                        self._aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
+        self._aliases = import_aliases(ast.walk(tree), module, package=is_package)
 
     @property
     def aliases(self) -> dict[str, str]:
@@ -129,8 +108,7 @@ class PythonFrontend:
             tree = ast.parse(source, filename=path)
         except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
             raise FrontendError(f"{path}: cannot parse Python: {error}") from error
-        is_package = PurePosixPath(path.replace("\\", "/")).stem == "__init__"
-        imports = _ImportTable(tree, module_name(path), is_package=is_package)
+        imports = _ImportTable(tree, module_name(path), is_package=is_package(path))
         model = self._visit(tree, source, imports, {}, path)
         hints = parameter_hints(model)
         model = self._visit(tree, source, imports, hints, path) if hints else model
@@ -538,7 +516,7 @@ class _Visitor(ast.NodeVisitor):
             static=resolved.static if resolved is not None else False,
             names=frozenset(names),
             inputs=frozenset(inputs),
-            expression=_short(node),
+            expression=source_text(node),
             line=node.lineno,
             literals=literals,
         )
@@ -647,7 +625,7 @@ class _Visitor(ast.NodeVisitor):
                     parts.append(resolved.text)
                     static = static and resolved.static
                 else:
-                    parts.append(_placeholder(part.value))
+                    parts.append(placeholder(part.value))
                     static = False
         return _Value("".join(parts), static)
 
@@ -655,8 +633,8 @@ class _Visitor(ast.NodeVisitor):
         lhs, rhs = self._eval(left), self._eval(right)
         if lhs is None and rhs is None:
             return None
-        left_text = lhs.text if lhs else _placeholder(left)
-        right_text = rhs.text if rhs else _placeholder(right)
+        left_text = lhs.text if lhs else placeholder(left)
+        right_text = rhs.text if rhs else placeholder(right)
         if separator:
             left_text, right_text = left_text.rstrip(separator), right_text.lstrip(separator)
         static = bool(lhs and rhs and lhs.static and rhs.static)
@@ -695,7 +673,7 @@ class _Visitor(ast.NodeVisitor):
     def _join(self, nodes: list[ast.expr], values: list[_Value | None]) -> _Value | None:
         if not values or all(v is None for v in values):
             return None
-        parts = [v.text if v else _placeholder(n) for n, v in zip(nodes, values, strict=False)]
+        parts = [v.text if v else placeholder(n) for n, v in zip(nodes, values, strict=False)]
         text = parts[0].rstrip("/")
         for part in parts[1:]:
             text = part if part.startswith("/") else f"{text}/{part.lstrip('/')}"
@@ -726,18 +704,6 @@ class _Visitor(ast.NodeVisitor):
             return value.text
 
         return _Value(_FORMAT_FIELD.sub(substitute, template.text), static)
-
-
-def _short(node: ast.AST) -> str:
-    try:
-        text = ast.unparse(node)
-    except (ValueError, RecursionError):
-        return "?"
-    return text if len(text) <= _MAX_EXPR else text[: _MAX_EXPR - 1] + "…"
-
-
-def _placeholder(node: ast.AST) -> str:
-    return "{" + _short(node).replace("{", "").replace("}", "") + "}"
 
 
 _WORKFLOW_PARSERS: Final = (("airflow", parse_dags), ("dagster", parse_definitions), ("prefect", parse_flows))

@@ -17,6 +17,7 @@ from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import Any, Final
 
+from lineage_scanner.analysis.code.dagster_io import AssetStorage
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaOrigin
 from lineage_scanner.domain.linkage import (
     AccessRef,
@@ -66,6 +67,7 @@ _DATACLASSES: Final[dict[str, type[Any]]] = {
         LinkCall,
         ModuleLinkage,
         RelationSchema,
+        AssetStorage,
     )
 }
 _ENUMS: Final[dict[str, type[Enum]]] = {

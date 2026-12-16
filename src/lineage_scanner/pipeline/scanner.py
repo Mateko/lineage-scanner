@@ -81,7 +81,7 @@ class Scanner:
             cache.index(files)
         terraform = self.index_terraform(root, files)
         schemas = self.collect_schemas(files, cache)
-        dagster = self.index_dagster(files, FileReader(str(root)).read)
+        dagster = self.index_dagster(root, files, cache)
         facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)), dagster)
         results = self._results(files, project, facts, cache, progress)
         linked = self.link(results, project, schemas.catalog)
@@ -125,13 +125,17 @@ class Scanner:
         return TerraformIndex.build(root, sources) if sources else None
 
     @staticmethod
-    def index_dagster(files: list[SourceFile], read: Callable[[str], str | None] | None = None) -> DagsterIndex | None:
+    def index_dagster(root: Path, files: list[SourceFile], cache: ScanCache | None = None) -> DagsterIndex:
         """Where the IO managers of the repository's Dagster code locations store each asset."""
         python = [f for f in files if f.language is Language.PYTHON]
-        sources = [(f.relative_path, text) for f in python if "dagster" in (text := f.read_text())]
-        if not sources:
-            return None
-        return DagsterIndex.build(sources, (f.relative_path for f in python), read)
+        key = cache.dagster_key(python) if cache is not None else ""
+        index = cache.dagster(key) if cache is not None else None
+        if index is None:
+            sources = [(f.relative_path, text) for f in python if "dagster" in (text := f.read_text())]
+            index = DagsterIndex.build(sources, (f.relative_path for f in python), FileReader(str(root)).read)
+            if cache is not None:
+                cache.remember_dagster(key, index)
+        return index
 
     def index_modules(self, files: list[SourceFile]) -> ModuleIndex | None:
         """Python modules of the project, so imports of project code can be followed (``cross_module``)."""

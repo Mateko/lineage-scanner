@@ -48,7 +48,6 @@ class AssetOutput:
     """An asset key and how Dagster stores it: the IO manager it names and the schema of its metadata."""
 
     key: str
-    line: int
     io_manager_key: str = DEFAULT_IO_MANAGER_KEY
     schema: str = ""
     stored: bool = True
@@ -75,52 +74,32 @@ def asset_outputs(tree: ast.Module) -> Iterator[AssetOutput]:
     """Every asset key the module defines (assets, multi-assets, source assets) and how it is stored."""
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            yield from _function_outputs(node)
-        elif isinstance(node, ast.Assign | ast.AnnAssign):
-            source = _source_asset(node.value)
-            key = _key(source) if source is not None else ""
-            if key:
-                yield _output(key, source, node.lineno, stored=True)
+            if (decorator := decorator_of(node, *_ASSETS)) is not None:
+                stored = _returns_value(node)
+                for key, call, spec in _declared(node, decorator):  # AssetSpec outputs are of type Nothing
+                    if key:
+                        yield _output(key, call, stored=stored and not spec)
+        elif isinstance(node, ast.Assign | ast.AnnAssign) and (key := _key(source := _source_asset(node.value))):
+            yield _output(key, source, stored=True)
 
 
 def _source_asset(node: ast.expr | None) -> ast.Call | None:
     """``SourceAsset(key=..., io_manager_key=...)``: loaded through its IO manager by the assets reading it."""
-    is_source = isinstance(node, ast.Call) and dotted_name(node.func).rsplit(".", 1)[-1] == "SourceAsset"
-    return node if is_source and isinstance(node, ast.Call) else None
+    if isinstance(node, ast.Call) and dotted_name(node.func).rsplit(".", 1)[-1] == "SourceAsset":
+        return node
+    return None
 
 
-def _function_outputs(function: _Function) -> Iterator[AssetOutput]:
-    decorator = decorator_of(function, *_ASSETS)
-    if decorator is None:
-        return
-    call = decorator if isinstance(decorator, ast.Call) else None
-    stored = _returns_value(function)
-    if dotted_name(decorator).rsplit(".", 1)[-1] != "multi_asset":
-        yield _output(_single_key(function, call), call, function.lineno, stored=stored)
-        return
-    outs = keyword(call, "outs") if call else None
-    if isinstance(outs, ast.Dict):
-        for name, out in zip(outs.keys, outs.values, strict=True):
-            asset_out = out if isinstance(out, ast.Call) else None
-            key = (_key(keyword(asset_out, "key")) if asset_out else "") or _prefixed(
-                keyword(asset_out, "key_prefix") if asset_out else None, string(name)
-            )
-            yield _output(key, asset_out, function.lineno, stored=stored)
-    for spec in _list(keyword(call, "specs") if call else None):  # AssetSpec outputs are of type Nothing
-        if key := _key(spec):
-            yield AssetOutput(key, function.lineno, stored=False)
-
-
-def _output(key: str, call: ast.Call | None, line: int, *, stored: bool) -> AssetOutput:
+def _output(key: str, call: ast.Call | None, *, stored: bool) -> AssetOutput:
     if call is None:
-        return AssetOutput(key, line, stored=stored)
+        return AssetOutput(key, stored=stored)
     metadata = keyword(call, "metadata")
     schema = ""
     if isinstance(metadata, ast.Dict):
         schema = next((string(v) for k, v in zip(metadata.keys, metadata.values, strict=True)
                        if k is not None and string(k) == "schema"), "")  # fmt: skip
     return AssetOutput(
-        key, line, string(keyword(call, "io_manager_key")) or DEFAULT_IO_MANAGER_KEY, schema, stored,
+        key, string(keyword(call, "io_manager_key")) or DEFAULT_IO_MANAGER_KEY, schema, stored,
         keyword(call, "io_manager_def"),
     )  # fmt: skip
 
@@ -177,9 +156,8 @@ def _asset(function: _Function, functions: dict[str, _Function]) -> _Asset | Non
     if decorator is None:
         return None
     call = decorator if isinstance(decorator, ast.Call) else None
-    kind = dotted_name(decorator).rsplit(".", 1)[-1]
     group = (string(keyword(call, "group_name")) if call else "") or "default"
-    keys = _outputs(function, call) if kind == "multi_asset" else [_single_key(function, call)]
+    keys = [key for key, _, _ in _declared(function, decorator)]
     upstream = [*_inputs(function, call), *_deps(keyword(call, "deps") if call else None, functions)]
     if call is not None:
         for spec in _list(keyword(call, "specs")):
@@ -195,16 +173,24 @@ def _single_key(function: _Function, call: ast.Call | None) -> str:
     return _prefixed(keyword(call, "key_prefix"), string(keyword(call, "name")) or function.name)
 
 
-def _outputs(function: _Function, call: ast.Call | None) -> list[str]:
-    keys: list[str] = []
+def _declared(function: _Function, decorator: ast.expr) -> Iterator[tuple[str, ast.Call | None, bool]]:
+    """The keys an asset decorator declares: ``(key, the call configuring its output, whether it is a spec)``."""
+    call = decorator if isinstance(decorator, ast.Call) else None
+    if dotted_name(decorator).rsplit(".", 1)[-1] != "multi_asset":
+        yield _single_key(function, call), call, False
+        return
     outs = keyword(call, "outs") if call else None
-    if isinstance(outs, ast.Dict):
-        for name, out in zip(outs.keys, outs.values, strict=True):
-            prefix = keyword(out, "key_prefix") if isinstance(out, ast.Call) else None
-            key = _key(keyword(out, "key")) if isinstance(out, ast.Call) else ""
-            keys.append(key or _prefixed(prefix, string(name)))
-    keys.extend(_key(spec) for spec in _list(keyword(call, "specs") if call else None))
-    return keys or [function.name]
+    declared = False
+    for name, out in zip(outs.keys, outs.values, strict=True) if isinstance(outs, ast.Dict) else ():
+        asset_out = out if isinstance(out, ast.Call) else None
+        key = _key(keyword(asset_out, "key")) if asset_out else ""
+        declared = True
+        yield key or _prefixed(keyword(asset_out, "key_prefix") if asset_out else None, string(name)), asset_out, False
+    for spec in _list(keyword(call, "specs") if call else None):
+        declared = True
+        yield _key(spec), None, True
+    if not declared:
+        yield function.name, None, False
 
 
 def _inputs(function: _Function, call: ast.Call | None) -> Iterator[str]:

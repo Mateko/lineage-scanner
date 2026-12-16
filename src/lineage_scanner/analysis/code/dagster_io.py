@@ -25,6 +25,7 @@ in open-source deployments) depends on the deployment: neither is assumed, such 
 from __future__ import annotations
 
 import ast
+import hashlib
 import itertools
 import re
 from collections import defaultdict
@@ -33,22 +34,24 @@ from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Final, Protocol
 
-from lineage_scanner.analysis.code.dagster import NAMESPACE, AssetOutput, asset_outputs
-from lineage_scanner.analysis.code.modules import ModuleIndex, module_name, resolve_relative
-from lineage_scanner.analysis.code.orchestration import AssetRef, Dag, dotted_name, keyword, string
-from lineage_scanner.domain.cloud import cloud_dataset
+from lineage_scanner.analysis.code.dagster import FRAMEWORK, NAMESPACE, AssetOutput, asset_outputs
+from lineage_scanner.analysis.code.modules import ModuleIndex, common_prefix, import_aliases, is_package, module_name
+from lineage_scanner.analysis.code.orchestration import AssetRef, Dag, dotted_name, keyword, placeholder, string
 from lineage_scanner.domain.models import Dataset, DatasetKind
 from lineage_scanner.domain.naming import DatasetResolver
 
 _MAX_DEPTH: Final = 12
 _MAX_OPTIONS: Final = 16
-_MAX_LABEL: Final = 60
+_BINDS: Final = ("Definitions", "with_resources")
+_DEFINES: Final = ("asset", "Asset")
 _FIELD: Final = re.compile(r"\{([\w.]+)\}")
 _TEST_NAME: Final = re.compile(r"^(?:test_.*|.*_test|conftest)\.py$")
 _TEST_DIRS: Final = frozenset({"test", "tests", "testing"})
 _RESOLVER: Final = DatasetResolver()
 
 type Reader = Callable[[str], str | None]
+type _Entries = tuple[tuple[str, tuple[AssetStorage, ...]], ...]
+"""The definitions of one asset key: the defining file and the storage there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +66,12 @@ class AssetStorage:
     manager: str
     resource: str
     variants: tuple[str, ...] = ()
+
+
+def storage_digest(storage: Iterable[AssetStorage]) -> str:
+    """Stable digest of where an asset is stored (incremental-scan traces)."""
+    text = "\n".join(f"{s.dataset.id}\x1f{s.manager}\x1f{s.resource}\x1f{','.join(s.variants)}" for s in storage)
+    return hashlib.blake2b(text.encode(), digest_size=12).hexdigest()
 
 
 class DagsterStorage(Protocol):
@@ -92,27 +101,26 @@ class _PathManager:
 
 @dataclass(frozen=True, slots=True)
 class _TableManager:
-    """A ``DbIOManager``: table ``key[-1]`` in ``database`` and the schema of the metadata / config / key prefix.
+    """A ``DbIOManager``: table ``key[-1]`` in the schema of the metadata / config / key prefix.
 
-    ``path`` is the template of a table stored as files (Delta Lake: ``{root_uri}/{schema}/{table}``).
+    ``database_field`` / ``schema_field`` name the configuration fields of the database (part of the table's name
+    for Snowflake and BigQuery) and of the schema; ``path`` is the template of a table stored as files (Delta Lake:
+    ``{root_uri}/{schema}/{table}``).
     """
 
     system: str
-    database: str = ""
-    schema: str = "schema"
+    database_field: str = ""
+    schema_field: str = "schema"
     path: str = ""
 
     def dataset(self, config: Mapping[str, object], key: list[str], schema: str) -> Dataset | None:
         table = key[-1]
-        schema = schema or _text(config.get(self.schema)) or (key[-2] if len(key) > 1 else "") or "public"
+        schema = schema or _text(config.get(self.schema_field)) or (key[-2] if len(key) > 1 else "") or "public"
         if self.path:
             located = _template(self.path, {**config, "schema": schema, "table": table}, {})
             return _RESOLVER.resolve(located, DatasetKind.FILE)
-        database = _text(config.get(self.database)) if self.database else ""
-        name = ".".join(part for part in (database, schema, table) if part)
-        if self.system in {"snowflake", "bigquery"}:
-            return cloud_dataset(self.system, name, DatasetKind.TABLE)
-        return Dataset(self.system, f"{schema}.{table}", DatasetKind.TABLE)
+        name = ".".join(part for part in (_text(config.get(self.database_field)), schema, table) if part)
+        return _RESOLVER.table(name, self.system) or Dataset(self.system, name, DatasetKind.TABLE)
 
 
 type _Manager = _PathManager | _TableManager
@@ -153,9 +161,9 @@ _MANAGERS: Final[dict[str, _Manager]] = {
     "UPathIOManager": _PathManager("{base_path}", required="base_path"),
     **dict.fromkeys(_SNOWFLAKE, _TableManager("snowflake", "database")),
     **dict.fromkeys(_BIGQUERY, _TableManager("bigquery", "project", "dataset")),
-    **dict.fromkeys(_DUCKDB, _TableManager("duckdb", "database")),
+    **dict.fromkeys(_DUCKDB, _TableManager("duckdb")),  # ``database`` is the file, not part of the name
     **dict.fromkeys(_DELTA, _TableManager("delta", path="{root_uri}/{schema}/{table}")),
-    **dict.fromkeys(_ICEBERG, _TableManager("iceberg", "name", "namespace")),
+    **dict.fromkeys(_ICEBERG, _TableManager("iceberg", schema_field="namespace")),
 }
 
 
@@ -233,12 +241,32 @@ def _variants(value: object) -> list[_Variant]:
 
 def _choice(variants: Iterable[_Variant]) -> object:
     """The value, or the choice between distinct variants (nested choices flattened, their labels joined)."""
-    distinct: list[_Variant] = []
-    for label, value in variants:
-        for inner, option in value.options if isinstance(value, _Choice) else (("", value),):
-            if (variant := (_joined(label, inner), option)) not in distinct:
-                distinct.append(variant)
-    return distinct[0][1] if len(distinct) == 1 else _Choice(tuple(distinct[:_MAX_OPTIONS]))
+    distinct = _distinct(
+        (_joined(label, inner), option)
+        for label, value in variants
+        for inner, option in (value.options if isinstance(value, _Choice) else (("", value),))
+    )
+    return distinct[0][1] if len(distinct) == 1 else _Choice(tuple(distinct))
+
+
+def _distinct(variants: Iterable[_Variant]) -> list[_Variant]:
+    """The first ``_MAX_OPTIONS`` distinct variants (compared, not hashed: configurations are dictionaries)."""
+    found: list[_Variant] = []
+    for variant in variants:
+        if variant not in found:
+            found.append(variant)
+            if len(found) == _MAX_OPTIONS:
+                break
+    return found
+
+
+def _entries(options: Iterable[_Variant]) -> dict[str, list[_Variant]]:
+    """The entries of labelled dictionaries by key, each labelled as its dictionary (other options are ignored)."""
+    found: dict[str, list[_Variant]] = defaultdict(list)
+    for label, option in options:
+        for key, value in option.items() if isinstance(option, dict) else ():
+            found[key].append((label, value))
+    return found
 
 
 def _either(*values: object) -> object:
@@ -278,29 +306,22 @@ def _join(base: str, *parts: str) -> str:
     return f"{scheme}://{joined}" if separator else joined
 
 
-def _label(node: ast.AST) -> str:
-    try:
-        text = ast.unparse(node)
-    except (ValueError, RecursionError):
-        text = "?"
-    text = text.replace("{", "").replace("}", "")
-    return "{" + (text if len(text) <= _MAX_LABEL else text[: _MAX_LABEL - 1] + "…") + "}"
-
-
 # ------------------------------------------------------------------ modules and evaluation
 class _Module:
     """One Python file: its top-level bindings, imports and classes."""
 
-    def __init__(self, path: str, tree: ast.Module, *, binds: bool = True) -> None:
+    def __init__(self, path: str, name: str, tree: ast.Module, *, binds: bool = True) -> None:
         self.path = path
-        self.name = module_name(path)
+        self.name = name
         self.tree = tree
         self.binds = binds
         """Whether it may bind resources (mentions ``Definitions`` / ``with_resources``)."""
+        parent = PurePosixPath(path).parent
+        self.directory = "" if parent.as_posix() == "." else parent.as_posix()
+        self.depth = len(parent.parts)
+        self.imports = import_aliases(tree.body, name, package=is_package(path))
         self.bindings: dict[str, ast.expr] = {}
-        self.imports: dict[str, str] = {}
         self.classes: dict[str, ast.ClassDef] = {}
-        is_package = PurePosixPath(path).name == "__init__.py"
         for node in tree.body:
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -310,24 +331,6 @@ class _Module:
                 self.bindings[node.target.id] = node.value
             elif isinstance(node, ast.ClassDef):
                 self.classes[node.name] = node
-            elif isinstance(node, ast.Import):
-                for alias in node.names:  # ``import a.b`` binds ``a``, ``import a.b as c`` binds ``a.b``
-                    bound = alias.name if alias.asname else alias.name.split(".")[0]
-                    self.imports[alias.asname or bound] = bound
-            elif isinstance(node, ast.ImportFrom):
-                base = (
-                    resolve_relative(self.name, node.level, node.module, is_package=is_package)
-                    if node.level
-                    else node.module
-                )
-                for alias in node.names:
-                    if base and alias.name != "*":
-                        self.imports[alias.asname or alias.name] = f"{base}.{alias.name}"
-
-    @property
-    def directory(self) -> str:
-        parent = PurePosixPath(self.path).parent.as_posix()
-        return "" if parent == "." else parent
 
     @property
     def is_test(self) -> bool:
@@ -352,21 +355,18 @@ class _Evaluator:
         if node is None:
             return None
         if depth > _MAX_DEPTH:
-            return _Unknown(_label(node))
+            return _Unknown(placeholder(node))
         deeper = depth + 1
         match node:
             case ast.Constant(value=value):
                 return value
             case ast.JoinedStr(values=parts):
-                return "".join(
-                    _text(self.value(p.value, module, deeper)) if isinstance(p, ast.FormattedValue)
-                    else _text(self.value(p, module, deeper))
-                    for p in parts
-                )  # fmt: skip
+                pieces = (p.value if isinstance(p, ast.FormattedValue) else p for p in parts)
+                return "".join(_text(self.value(piece, module, deeper)) for piece in pieces)
             case ast.BinOp(left=left, op=ast.Add(), right=right):
                 a, b = self.value(left, module, deeper), self.value(right, module, deeper)
                 if isinstance(a, dict | list) or isinstance(b, dict | list):
-                    return _Unknown(_label(node))
+                    return _Unknown(placeholder(node))
                 return _text(a) + _text(b)
             case ast.Name(id=name):
                 return self._name(name, module, deeper)
@@ -380,8 +380,8 @@ class _Evaluator:
                 return self._dict(node, module, deeper)
             case ast.List(elts=items) | ast.Tuple(elts=items):
                 return [self.value(item, module, deeper) for item in items]
-            case ast.Subscript(value=container, slice=key):
-                return self._subscript(node, container, key, module, deeper)
+            case ast.Subscript():
+                return self._subscript(node, module, deeper)
             case ast.IfExp(body=body, orelse=orelse):
                 return _either(self.value(body, module, deeper), self.value(orelse, module, deeper))
             case ast.BoolOp(op=ast.Or(), values=[first, *rest]):
@@ -389,26 +389,32 @@ class _Evaluator:
                 if isinstance(found, _Env) and found.default is None and rest:
                     return _Env(found.name, self.value(rest[0], module, deeper))
                 return found
-        return _Unknown(_label(node))
+        return _Unknown(placeholder(node))
 
     def _name(self, name: str, module: _Module, depth: int) -> object:
         if name in module.bindings:
             return self.value(module.bindings[name], module, depth)
-        if name in module.imports:
-            qualified = module.imports[name]
-            owner, _, attribute = qualified.rpartition(".")
-            target = self._index.resolve_module(owner, module.name) if owner else None
-            imported = self._module(target) if target else None
-            if imported is not None and attribute and depth <= _MAX_DEPTH:
-                return self._name(attribute, imported, depth + 1)
-            name = attribute or qualified
+        if (origin := self._origin(name, module)) is not None and depth <= _MAX_DEPTH:
+            return self._name(origin[1], origin[0], depth + 1)
+        name = module.imports.get(name, name).rsplit(".", 1)[-1]
         return _Instance(name, _MANAGERS[name]) if name in _MANAGERS else _Unknown("{" + name + "}")
+
+    def _origin(self, name: str, module: _Module) -> tuple[_Module, str] | None:
+        """The project module an imported ``name`` comes from and its name there (``from proj.io import Lake``)."""
+        if name in module.bindings or name not in module.imports:
+            return None
+        owner, _, attribute = module.imports[name].rpartition(".")
+        imported = self._project(owner, module) if owner else None
+        return (imported, attribute) if imported is not None else None
 
     def _imported(self, name: str, module: _Module) -> _Module | None:
         """The project module ``name`` is imported as (``from proj import settings``), if parsed."""
         if name in module.bindings or name not in module.imports:
             return None
-        target = self._index.resolve_module(module.imports[name], module.name)
+        return self._project(module.imports[name], module)
+
+    def _project(self, dotted: str, importer: _Module) -> _Module | None:
+        target = self._index.resolve_module(dotted, importer.name)
         return self._module(target) if target else None
 
     def _call(self, node: ast.Call, module: _Module, depth: int) -> object:
@@ -423,7 +429,7 @@ class _Evaluator:
         if last == "getenv" or callee.endswith("environ.get"):
             default = node.args[1] if len(node.args) > 1 else keyword(node, "default")
             return _Env(string(first) or "?", self.value(default, module, depth) if default is not None else None)
-        if last == "EnvVar" or callee.rsplit(".", 2)[-2:-1] == ["EnvVar"]:
+        if "EnvVar" in callee.split(".")[-2:]:  # ``EnvVar("X")``, ``EnvVar.int("X")``
             return _Env(string(first) or "?")
         if last in {"UPath", "Path", "PurePath", "PurePosixPath", "str"}:
             return _join(*(_text(self.value(a, module, depth)) for a in node.args)) if node.args else ""
@@ -431,42 +437,38 @@ class _Evaluator:
             return self._keywords(node, module, depth)
         if (resource := self._resource_class(func, module)) is not None:  # IO managers, resources they configure
             return _Instance(resource[0], resource[1], self._keywords(node, module, depth))
-        return _Unknown(_label(node))
+        return _Unknown(placeholder(node))
 
-    def _resource_class(self, func: ast.expr, module: _Module, depth: int = 0) -> tuple[str, _Manager | None] | None:
+    def _resource_class(self, func: ast.expr, module: _Module) -> tuple[str, _Manager | None] | None:
         """The class a callee names and how it stores assets; ``None`` if it is not a resource class."""
         name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-        owner = self._class_owner(func, module, depth)
+        owner = self._class_owner(func, module)
         if owner is not None:
-            return owner[1], self._class(*owner, depth)
+            return owner[1], self._class(*owner)
         if name in _MANAGERS:
             return name, _MANAGERS[name]
         return (name, None) if name.endswith(("Resource", "IOManager")) else None
 
-    def _class_owner(self, func: ast.expr, module: _Module, depth: int) -> tuple[_Module, str] | None:
+    def _class_owner(self, func: ast.expr, module: _Module, depth: int = 0) -> tuple[_Module, str] | None:
         """The project module defining the class ``func`` names, and its name there (imports, re-exports)."""
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             imported = self._imported(func.value.id, module)
             return (imported, func.attr) if imported is not None and func.attr in imported.classes else None
-        if not isinstance(func, ast.Name) or depth > _MAX_DEPTH:
+        if not isinstance(func, ast.Name) or depth > _MAX_DEPTH:  # re-exports may import each other
             return None
         if func.id in module.classes:
             return module, func.id
-        if func.id in module.bindings or func.id not in module.imports:
-            return None
-        owner, _, attribute = module.imports[func.id].rpartition(".")
-        target = self._index.resolve_module(owner, module.name) if owner else None
-        imported = self._module(target) if target else None
-        return self._class_owner(ast.Name(attribute), imported, depth + 1) if imported is not None else None
+        origin = self._origin(func.id, module)
+        return self._class_owner(ast.Name(origin[1]), origin[0], depth + 1) if origin is not None else None
 
-    def _class(self, module: _Module, name: str, depth: int) -> _Manager | None:
+    def _class(self, module: _Module, name: str) -> _Manager | None:
         """A project class: the storage of its first known base (with its own ``extension``), else ``None``."""
         key = (module.name, name)
         if key not in self._classes:
-            self._classes[key] = None  # cycles and depth end here
+            self._classes[key] = None  # an inheritance cycle ends here
             node = module.classes[name]
             for base in node.bases:
-                found = self._resource_class(base, module, depth + 1) if depth <= _MAX_DEPTH else None
+                found = self._resource_class(base, module)
                 if found is not None and found[1] is not None:
                     manager = found[1]
                     extension = _class_string(node, "extension")
@@ -491,30 +493,27 @@ class _Evaluator:
         result: dict[str, object] = {}
         for key, item in zip(node.keys, node.values, strict=True):
             if key is None:  # {**common, ...}: the keys of every option, a choice where they differ
-                options = _variants(self.value(item, module, depth))
-                expanded = [(label, option) for label, option in options if isinstance(option, dict)]
-                for name in dict.fromkeys(k for _, option in expanded for k in option):
-                    result[name] = _choice((label, option[name]) for label, option in expanded if name in option)
+                for entry, values in _entries(_variants(self.value(item, module, depth))).items():
+                    result[entry] = _choice(values)
             elif isinstance(name := self.value(key, module, depth), str):
                 result[name] = self.value(item, module, depth)
         return result
 
-    def _subscript(
-        self, node: ast.Subscript, container: ast.expr, key: ast.expr, module: _Module, depth: int
-    ) -> object:
-        if dotted_name(container) in {"os.environ", "environ"}:
-            return _Env(string(key) or "?")
-        selector = self.value(key, module, depth)
+    def _subscript(self, node: ast.Subscript, module: _Module, depth: int) -> object:
+        if dotted_name(node.value) in {"os.environ", "environ"}:
+            return _Env(string(node.slice) or "?")
+        selector = self.value(node.slice, module, depth)
         found: list[_Variant] = []
-        for label, option in _variants(self.value(container, module, depth)):
+        for label, option in _variants(self.value(node.value, module, depth)):
             if isinstance(option, dict):
                 if isinstance(selector, str):
-                    found.extend([(label, option[selector])] if selector in option else [])
+                    if selector in option:
+                        found.append((label, option[selector]))
                 else:  # chosen by the environment / at runtime: every entry, labelled by its key
                     found.extend((_joined(label, str(k)), v) for k, v in option.items())
             elif isinstance(option, list) and isinstance(selector, int) and -len(option) <= selector < len(option):
                 found.append((label, option[selector]))
-        return _choice(found) if found else _Unknown(_label(node))
+        return _choice(found) if found else _Unknown(placeholder(node))
 
 
 # ------------------------------------------------------------------ code locations
@@ -522,8 +521,8 @@ class _Evaluator:
 class _Binding:
     """The resources one file binds (``Definitions`` / ``with_resources``) and the code it covers."""
 
-    path: str
     directory: str
+    depth: int
     imports: frozenset[str]
     resources: Mapping[str, tuple[_Variant, ...]]
 
@@ -556,54 +555,69 @@ class DagsterIndex:
 
     __slots__ = ("_assets",)
 
-    def __init__(self, assets: Mapping[str, tuple[tuple[str, tuple[AssetStorage, ...]], ...]]) -> None:
+    def __init__(self, assets: Mapping[str, _Entries] | Iterable[tuple[str, _Entries]] = ()) -> None:
         self._assets = dict(assets)
 
-    def __getstate__(self) -> dict[str, tuple[tuple[str, tuple[AssetStorage, ...]], ...]]:
+    def __getstate__(self) -> dict[str, _Entries]:
         return self._assets
 
-    def __setstate__(self, state: dict[str, tuple[tuple[str, tuple[AssetStorage, ...]], ...]]) -> None:
+    def __setstate__(self, state: dict[str, _Entries]) -> None:
         self._assets = state
 
     def __len__(self) -> int:
         return len(self._assets)
 
+    @property
+    def entries(self) -> tuple[tuple[str, _Entries], ...]:
+        """The definitions of every key (what the scan cache stores)."""
+        return tuple(self._assets.items())
+
     @classmethod
     def build(
         cls, sources: Iterable[tuple[str, str]], python_paths: Iterable[str] = (), read: Reader | None = None
-    ) -> DagsterIndex | None:
+    ) -> DagsterIndex:
         """Index ``sources`` (files mentioning Dagster); other project modules are read on demand by ``read``."""
         return _Builder(sources, python_paths, read).build()
 
     def storage(self, key: str, path: str) -> tuple[AssetStorage, ...]:
         """Where ``key`` is stored: its definition's storage, the definition closest to ``path`` if several."""
         entries = self._assets.get(key, ())
-        if len(entries) <= 1:
-            return entries[0][1] if entries else ()
-        scored = sorted(((_shared(path, defined), storage) for defined, storage in entries), key=lambda e: -e[0])
-        best = [storage for score, storage in scored if score == scored[0][0]]
-        return best[0] if all(storage == best[0] for storage in best) else ()
+        if len(entries) == 1:
+            return entries[0][1]
+        shared = [(_shared(path, defined), storage) for defined, storage in entries]
+        best = max((score for score, _ in shared), default=0)
+        nearest = {storage for score, storage in shared if score == best}
+        return nearest.pop() if len(nearest) == 1 else ()
 
 
 class _Builder:
     def __init__(self, sources: Iterable[tuple[str, str]], python_paths: Iterable[str], read: Reader | None) -> None:
-        self._modules: dict[str, _Module | None] = {}
         self._paths = {module_name(p): p for p in python_paths}
         self._read = read
+        self._texts: dict[str, str] = {}
+        """Sources that neither define assets nor bind resources: parsed only if another module imports them."""
+        self._modules: dict[str, _Module | None] = {}
         for path, text in sources:
-            self._paths.setdefault(module_name(path), path)
-            self._modules[module_name(path)] = _parse(path, text)
+            name = module_name(path)
+            self._paths.setdefault(name, path)
+            if any(marker in text for marker in (*_BINDS, *_DEFINES)):
+                self._modules[name] = _parse(path, name, text)
+            else:
+                self._texts[name] = text
         self._index = ModuleIndex(self._paths)
         self._evaluator = _Evaluator(self._module, self._index)
+        self._covering: dict[str, tuple[tuple[_Binding, ...], ...]] = {}
 
     def _module(self, name: str) -> _Module | None:
         if name not in self._modules:
             path = self._paths.get(name)
-            text = self._read(path) if path and self._read else None
-            self._modules[name] = _parse(path, text) if path and text is not None else None
+            text = self._texts.pop(name, None)
+            if text is None and path and self._read:
+                text = self._read(path)
+            self._modules[name] = _parse(path, name, text) if path and text is not None else None
         return self._modules[name]
 
-    def build(self) -> DagsterIndex | None:
+    def build(self) -> DagsterIndex:
         sources = [m for m in self._modules.values() if m is not None]
         bindings = [b for m in sources if not m.is_test and (b := self._binding(m)) is not None]
         assets: dict[str, list[tuple[str, tuple[AssetStorage, ...]]]] = defaultdict(list)
@@ -611,20 +625,21 @@ class _Builder:
             for output in asset_outputs(module.tree):
                 storage = self._storage(output, module, bindings) if output.stored else ()
                 assets[output.key].append((module.path, storage))
-        return DagsterIndex({key: tuple(entries) for key, entries in assets.items()}) if assets else None
+        return DagsterIndex((key, tuple(entries)) for key, entries in assets.items())
 
     def _binding(self, module: _Module) -> _Binding | None:
-        resources: dict[str, list[_Variant]] = defaultdict(list)
-        for argument in _resource_arguments(module.tree) if module.binds else ():
-            for label, option in _variants(self._evaluator.value(argument, module)):
-                for key, value in option.items() if isinstance(option, dict) else ():
-                    for inner, candidate in _variants(value):
-                        if (variant := (_joined(label, inner), candidate)) not in resources[key]:
-                            resources[key].append(variant)
+        arguments = _resource_arguments(module.tree) if module.binds else iter(())
+        options = (o for argument in arguments for o in _variants(self._evaluator.value(argument, module)))
+        resources = {
+            key: tuple(
+                _distinct((_joined(label, inner), c) for label, value in values for inner, c in _variants(value))
+            )
+            for key, values in _entries(options).items()
+        }
         if not resources:
             return None
         imports = frozenset(m for q in module.imports.values() if (m := self._project_module(q, module)) is not None)
-        return _Binding(module.path, module.directory, imports, {k: tuple(v) for k, v in resources.items()})
+        return _Binding(module.directory, module.depth, imports, resources)
 
     def _project_module(self, qualified: str, importer: _Module) -> str | None:
         parts = qualified.split(".")
@@ -639,7 +654,7 @@ class _Builder:
             candidates = tuple(_variants(self._evaluator.value(output.io_manager, module)))
             resource = "io_manager_def"
         else:
-            candidates, resource = _bound(bindings, output.io_manager_key, module), output.io_manager_key
+            candidates, resource = self._bound(bindings, output.io_manager_key, module), output.io_manager_key
         key = [part for part in output.key.split("/") if part]
         found: dict[Dataset, tuple[str, set[str]]] = {}  # dataset -> manager, labels ("" = every deployment)
         for label, candidate in candidates:
@@ -653,25 +668,29 @@ class _Builder:
             for dataset, (manager, labels) in found.items()
         )
 
+    def _bound(self, bindings: list[_Binding], resource: str, module: _Module) -> tuple[_Variant, ...]:
+        """The candidates for ``resource`` of the nearest bindings covering ``module`` that bind it."""
+        for group in self._covering_bindings(bindings, module):
+            if found := tuple(c for binding in group for c in binding.resources.get(resource, ())):
+                return found
+        return ()
 
-def _bound(bindings: list[_Binding], resource: str, module: _Module) -> tuple[_Variant, ...]:
-    """The candidates for ``resource`` of the nearest bindings covering ``module`` that bind it."""
-    ranked: dict[tuple[int, int], list[_Binding]] = defaultdict(list)
-    for binding in bindings:
-        if binding.imports_module(module.name):
-            ranked[(0, 0)].append(binding)
-        elif binding.above(module.directory):
-            ranked[(1, -len(PurePosixPath(binding.directory).parts) if binding.directory else 0)].append(binding)
-    for rank in sorted(ranked):
-        found = [c for binding in ranked[rank] for c in binding.resources.get(resource, ())]
-        if found:
-            return tuple(found)
-    return ()
+    def _covering_bindings(self, bindings: list[_Binding], module: _Module) -> tuple[tuple[_Binding, ...], ...]:
+        """The bindings covering ``module``, nearest first: files importing it, then the deepest directories."""
+        if module.name not in self._covering:
+            ranked: dict[tuple[int, int], list[_Binding]] = defaultdict(list)
+            for binding in bindings:
+                if binding.imports_module(module.name):
+                    ranked[(0, 0)].append(binding)
+                elif binding.above(module.directory):
+                    ranked[(1, -binding.depth)].append(binding)
+            self._covering[module.name] = tuple(tuple(ranked[rank]) for rank in sorted(ranked))
+        return self._covering[module.name]
 
 
-def _parse(path: str, text: str) -> _Module | None:
+def _parse(path: str, name: str, text: str) -> _Module | None:
     try:
-        return _Module(path, ast.parse(text), binds="Definitions" in text or "with_resources" in text)
+        return _Module(path, name, ast.parse(text), binds=any(marker in text for marker in _BINDS))
     except (SyntaxError, ValueError, RecursionError):
         return None
 
@@ -692,12 +711,8 @@ def _class_string(node: ast.ClassDef, name: str) -> str:
 
 
 def _shared(left: str, right: str) -> int:
-    count = 0
-    for a, b in zip(PurePosixPath(left).parts[:-1], PurePosixPath(right).parts[:-1], strict=False):
-        if a != b:
-            break
-        count += 1
-    return count
+    """How many directories two files share."""
+    return common_prefix(PurePosixPath(left).parts[:-1], PurePosixPath(right).parts[:-1])
 
 
 # ------------------------------------------------------------------ extraction
@@ -711,17 +726,17 @@ def with_storage(dags: tuple[Dag, ...], storage: DagsterStorage, path: str) -> t
             if not places:
                 found.append(ref)
             for place in places:
-                attributes: tuple[tuple[str, str], ...] = (
-                    ("asset_key", ref.value), ("io_manager", place.manager), ("io_manager_key", place.resource),
-                )  # fmt: skip
-                if place.variants:
-                    attributes = (*attributes, ("deployment", ",".join(place.variants)))
+                attributes = (
+                    ("asset_key", ref.value),
+                    ("io_manager", place.manager),
+                    ("io_manager_key", place.resource),
+                )
                 found.append(replace(ref, dataset=place.dataset, attributes=attributes, variants=place.variants))
         return tuple(found)
 
     return tuple(
         replace(dag, tasks=tuple(replace(t, inlets=stored(t.inlets), outlets=stored(t.outlets)) for t in dag.tasks))
-        if dag.framework == "dagster"
+        if dag.framework == FRAMEWORK
         else dag
         for dag in dags
     )

@@ -460,7 +460,10 @@ placeholder names the variable a reader would look up.
 Measured on the 40 example projects of dagster-io/dagster (commit 3460fd1, `docs_snippets` excluded): the index
 takes 0-12 ms per project and 60-100 ms for the 273 files of `docs_projects`, where 132 files mention Dagster - a
 first version walked every syntax tree for `Definitions` calls (150 ms); only files naming `Definitions` /
-`with_resources` are walked now, parsing is what remains. Where Dagster's own IO managers are
+`with_resources` are walked now. Scanned as one repository (1,924 files, 1,135 mentioning Dagster) the index took
+0.80 s, which a warm cache scan paid in full (0.55 s became 1.36 s): ranking the bindings once per module instead
+of once per asset, parsing on demand the files that neither define assets nor bind resources, and caching the
+index like the schema catalog brought it to 0.45 s and the warm scan back to 0.57 s. Parsing is what remains. Where Dagster's own IO managers are
 configured, assets are resolved: `assets_smoke_test` 5/5 (Snowflake), `assets_dbt_python` 4/4 (DuckDB,
 filesystem), `development_to_production` 3/3 in three deployments (`snowflake://production.hacker_news.comments`,
 `staging...`, `local.${dev_snowflake_schema}...`), `project_analytics` 4/5 (BigQuery in `PROD`, DuckDB in
@@ -484,8 +487,8 @@ unpacking) and resolves every asset output it can: a value handed to an IO manag
 one (its own `extension` included). Callees are looked up where Python finds them - a project class names storage
 as its nearest known base does, or not at all. Extraction asks the index per `(key, path)` (the definition closest
 to the file when a key is defined twice) and replaces the logical references of outlets, inlets and `deps` with the
-stored datasets, recording `asset_key`, `io_manager` and `io_manager_key`; the cache traces the answers. The
-implicit default IO manager is not assumed. *Consequences:* Dagster assets join the rest of the lineage by their
+stored datasets, recording `asset_key`, `io_manager` and `io_manager_key`; the cache traces the answers and keeps
+the index while no Python file changes. The implicit default IO manager is not assumed. *Consequences:* Dagster assets join the rest of the lineage by their
 physical names; a change of resources re-extracts only the files naming the assets it moves; IO managers with
 their own `handle_output`, resources built by functions or run config, op outputs and partitions stay logical.
 

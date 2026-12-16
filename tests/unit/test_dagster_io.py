@@ -148,7 +148,7 @@ def test_spec_outputs_and_inline_io_managers() -> None:
             return 1
     """
     outputs = {o.key: o for o in asset_outputs(ast.parse(dedent(source)))}
-    assert outputs["x"] == AssetOutput("x", outputs["x"].line, stored=False)
+    assert outputs["x"] == AssetOutput("x", stored=False)
     assert not outputs["y/z"].stored
     assert outputs["local"].io_manager is not None
     assert _stored(_index({"a.py": source}), "local") == {("file:///data/local", ())}
@@ -448,6 +448,7 @@ def test_without_the_index_assets_stay_logical(tmp_path: Path) -> None:
     _write(tmp_path, {"assets.py": ASSETS})
     edges = _edges(_scan(tmp_path))
     assert ("dagster://curated/daily_prices", "dagster://momentum") in edges
+    assert len(DagsterIndex.build([])) == 0  # a repository without Dagster has an empty index, not none
 
 
 # ---------------------------------------------------------------------- cache
@@ -473,3 +474,16 @@ def test_traces_record_storage_and_a_new_io_manager_reextracts_the_assets(tmp_pa
     changed = _index({**PROJECT, "proj/resources.py": RESOURCES.replace('"DEV"', '"QA"')})
     assert not verify(trace, RepositoryFacts(dagster=changed))
     assert not verify(trace, RepositoryFacts())
+
+
+def test_the_index_is_cached_until_a_python_file_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, cache = tmp_path / "repo", tmp_path / "cache"
+    _write(root, PROJECT)
+    first = _edges(_scan(root, cache=True, cache_dir=cache))
+    original, built = DagsterIndex.build, []
+    monkeypatch.setattr(DagsterIndex, "build", staticmethod(lambda *args: built.append(args) or original(*args)))
+    assert _edges(_scan(root, cache=True, cache_dir=cache)) == first
+    assert built == []  # reused from the cache
+    _write(root, {"proj/util.py": "LIMIT = 3\n"})  # any Python file may configure a code location
+    assert _edges(_scan(root, cache=True, cache_dir=cache)) == first
+    assert len(built) == 1

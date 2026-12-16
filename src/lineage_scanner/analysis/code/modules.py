@@ -9,9 +9,10 @@ closest to the importing module; ties resolve to nothing (precision over recall,
 
 from __future__ import annotations
 
+import ast
 import hashlib
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import PurePosixPath
 from typing import Final, Protocol
 
@@ -25,6 +26,44 @@ def module_name(path: str) -> str:
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(part for part in parts if part not in {"", "."})
+
+
+def is_package(path: str) -> bool:
+    """Whether ``path`` is a package's ``__init__`` (relative imports start from the package itself)."""
+    return PurePosixPath(path.replace("\\", "/")).stem == "__init__"
+
+
+def import_aliases(statements: Iterable[ast.AST], module: str = "", *, package: bool = False) -> dict[str, str]:
+    """Local names the import statements among ``statements`` bind, mapped to the qualified names they stand for.
+
+    ``import a.b`` binds ``a``, ``import a.b as c`` binds ``c`` to ``a.b``; relative imports are resolved against
+    ``module``; star imports bind nothing that is known.
+    """
+    aliases: dict[str, str] = {}
+    for node in statements:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    aliases.setdefault(top, top)
+        elif isinstance(node, ast.ImportFrom):
+            base = resolve_relative(module, node.level, node.module, is_package=package) if node.level else node.module
+            for alias in node.names if base else ():
+                if alias.name != "*":
+                    aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
+    return aliases
+
+
+def common_prefix(left: Sequence[str], right: Sequence[str]) -> int:
+    """How many leading parts two names (dotted, paths) share."""
+    count = 0
+    for a, b in zip(left, right, strict=False):
+        if a != b:
+            break
+        count += 1
+    return count
 
 
 def package_of(module: str, *, is_package: bool = False) -> str:
@@ -95,7 +134,8 @@ class ModuleIndex:
             return candidates[0] if candidates else None
         if importer is None:
             return None
-        scored = sorted(((_common_prefix(c, importer), c) for c in candidates), reverse=True)
+        parts = importer.split(".")
+        scored = sorted(((common_prefix(c.split("."), parts), c) for c in candidates), reverse=True)
         return scored[0][1] if scored[0][0] > scored[1][0] else None
 
     def resolve_callee(self, callee: str, importer: str | None = None) -> str | None:
@@ -109,12 +149,3 @@ class ModuleIndex:
             if module is not None:
                 return f"{module}.{'.'.join(parts[cut:])}"
         return None
-
-
-def _common_prefix(left: str, right: str) -> int:
-    count = 0
-    for a, b in zip(left.split("."), right.split("."), strict=False):
-        if a != b:
-            break
-        count += 1
-    return count

@@ -375,7 +375,8 @@ flowchart LR
 * **Durable facts.** The schema catalog is keyed by the digests of the scanned files a schema provider claims,
   the explicit schema files, and size + mtime of the files providers read outside the scan (`SchemaProvider.inputs`:
   dbt artifacts, seeds). The four most recent catalogs are kept, so switching branches back and forth stays
-  cheap.
+  cheap. The `DagsterIndex` is a durable fact too, keyed by the digests of all Python files (any of them may
+  configure a code location).
 * **Linking stays global.** Module summaries are symbolic, so a caller's cached result never embeds what a
   callee does; the linker re-resolves all summaries on every scan (milliseconds).
 * **Store.** One SQLite file per repository (`files`: path, key, trace, payload; `facts`: name, key, payload,

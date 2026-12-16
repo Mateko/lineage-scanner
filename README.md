@@ -415,7 +415,7 @@ restores. A stored result is reused when
 
 The schema catalog is cached as a whole (four most recent versions) under a digest of the files the schema
 providers read, including dbt artifacts and seeds outside the scan, so code-only edits skip the schema
-pre-pass. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
+pre-pass. The Dagster index is cached the same way, under a digest of the Python files. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
 that one file and still updates every caller's lineage.
 
 | Repository | No cache | Cold cache | Warm | One file edited |

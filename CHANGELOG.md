@@ -83,8 +83,8 @@
   `Definitions` / `with_resources` are evaluated with module constants, imports from project modules, `EnvVar` /
   `os.getenv` and `.configured(...)`; a code location covers its directory and the modules it imports, test files
   bind nothing. Environment-selected resources give every deployment (`deployment` attribute) and flows stay within
-  one. Assets returning nothing stay `dagster://<key>`. `DagsterIndex` (`RepositoryFacts.dagster`, traced by the
-  cache), `asset_outputs`, `AssetRef.dataset` / `attributes` / `variants`.
+  one. Assets returning nothing stay `dagster://<key>`. `DagsterIndex` (`RepositoryFacts.dagster`, traced and
+  cached like the schema catalog), `asset_outputs`, `AssetRef.dataset` / `attributes` / `variants`.
 - `SchemaProvider.prepare(files)`: an optional hook called with every file the provider supports before
   `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
 

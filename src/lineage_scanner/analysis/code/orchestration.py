@@ -10,7 +10,6 @@ containing their line, else the workflow, else the file - and records the declar
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
@@ -38,8 +37,8 @@ class AssetRef:
 
     ``dataset`` names it outright when the framework says where the asset is stored (a Dagster IO manager);
     ``attributes`` are recorded on its access. ``variants`` are the deployments the reference holds in when the
-    environment selects the storage (empty: every one) - a task's inputs flow only into outputs of the same
-    deployment.
+    environment selects the storage (empty: every one), recorded as the attribute ``deployment`` - a task's inputs
+    flow only into outputs of the same deployment.
     """
 
     value: str
@@ -87,6 +86,20 @@ def keyword(call: ast.Call, name: str) -> ast.expr | None:
 
 def string(node: ast.expr | None) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+
+def source_text(node: ast.AST, limit: int = 60) -> str:
+    """The source of ``node``, shortened to ``limit`` characters (``?`` if it cannot be unparsed)."""
+    try:
+        text = ast.unparse(node)
+    except (ValueError, RecursionError):
+        return "?"
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def placeholder(node: ast.AST) -> str:
+    """``{expression}``: what stands for a value not known statically in a name."""
+    return "{" + source_text(node).replace("{", "").replace("}", "") + "}"
 
 
 def span(node: ast.stmt | ast.expr) -> Span:
@@ -161,9 +174,11 @@ def _declared(
         )
         if dataset is None:
             return None
-        attributes = freeze_attributes({"dag": dag.dag_id, **dict(ref.attributes)})
+        attributes = {"dag": dag.dag_id, **dict(ref.attributes)}
+        if ref.variants:
+            attributes["deployment"] = ",".join(ref.variants)
         found = Access(dataset, mode, owner, SourceLocation(path, ref.line), f"{dag.framework}.{detector}",
-                       Confidence.HIGH, ref.value, attributes)  # fmt: skip
+                       Confidence.HIGH, ref.value, freeze_attributes(attributes))  # fmt: skip
         accesses.append(found)
         return found
 
@@ -173,11 +188,11 @@ def _declared(
         owner = jobs[f"{dag.dag_id}.{task.task_id}"]
         inputs = [(r, a) for r in task.inlets if (a := access(r, AccessMode.READ, owner, "inlet"))]
         outputs = [(r, a) for r in task.outlets if (a := access(r, AccessMode.WRITE, owner, "outlet"))]
-        grouped: dict[str, list[tuple[AssetRef, Access]]] = defaultdict(list)
-        for pair in outputs:
-            grouped[pair[1].dataset.id].append(pair)
+        first: dict[str, tuple[AssetRef, Access]] = {}
+        for ref, output in outputs:
+            first.setdefault(output.dataset.id, (ref, output))
         same = _same_deployment([r for r, _ in inputs], [r for r, _ in outputs])
-        for target_ref, output in (group[0] for group in grouped.values()):
+        for target_ref, output in first.values():
             flows.extend(
                 Flow(i.dataset, output.dataset, owner, output.location, f"{dag.framework}.lineage", Confidence.MEDIUM)
                 for source_ref, i in inputs
