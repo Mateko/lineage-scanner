@@ -533,14 +533,21 @@ DAMA-DMBOK: data models, the processes that move data between them and the busin
 own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own import format: on an organization's
 *Import* page choose format *JSON* and upload it. It becomes:
 
-- a data model named after the repository, with an entity per dataset - tables by their SQL name, files, buckets,
-  APIs, Kafka topics and queues by their URI;
+- a data model named after the repository, with an entity per dataset, named as its system names it, the way
+  Entitix's own data models are named: tables by their SQL name (`mart.daily_pnl`), files by their path, topics and
+  queues by their name (`orders.accepted.v1`), endpoints by their API and path (`positions.quant.internal ·
+  /api/orders`; the relative URLs a code base calls are its own API: `<repository> API · /orders`), market data by
+  vendor and instrument (`yfinance · SPY`), objects and databases by their URI (`s3://lake/prices/latest.parquet`).
+  Calls of one endpoint with other query strings are one entity; where two systems have a dataset of one name, the
+  system follows it (`orders · warehouse`). The full URI is in the entity's description;
 - its columns: the [columns and API attributes](#columns-and-api-attributes) a schema declares, in their order, with
   their types, nullability, primary keys and descriptions, then the other columns lineage names (`*` stands for a
   whole dataset);
 - a data store per database, bucket, broker or API host;
-- a process per job; the tasks of a workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state
-  machine) are its steps;
+- a process per job that moves data, `<job> · <repository>` (`dbt/models/marts/fct_positions.sql · platform`), so
+  the processes of several repositories imported into one organization stay apart; the tasks of a workflow (Airflow
+  DAG, Dagster or Prefect workflow, Step Functions state machine) are its steps, any other job has one step named
+  after its file. Files that only name data stores (configuration, CI workflows) are not processes;
 - what each step reads, writes and updates, with every column-to-column flow, for
   [column-level data lineage](https://entitix.tech/guides/data-lineage/) and
   [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across code, SQL, dbt and infrastructure.
@@ -551,7 +558,8 @@ lineage-scan scan path/to/repo -f entitix -o out/      # only the Entitix import
 ```
 
 Entitix keeps what it already holds, so importing the file of a later scan adds only what is new (a column
-already imported keeps its type and description). Entitix keeps
+already imported keeps its type and description). A scan skips the reports of the last one: its output directory,
+when it is inside the repository, and `lineage-report/` wherever it is. Entitix keeps
 one target column for each column a step reads, so a step whose column feeds several targets becomes one step per
 target (`<step> → <target>`), and no flow is lost.
 

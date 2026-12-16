@@ -96,7 +96,8 @@ def test_the_scan_imports_into_entitix_without_losing_a_flow() -> None:
     imported = import_document(entitix_document(_scan(), CONTEXT))
     assert imported.errors == []
     assert not imported.skipped
-    report, latest, topic = (f"{d.id}.{WHOLE}" for d in (REPORT, LATEST, TOPIC))
+    report, latest = (f"{d.id}.{WHOLE}" for d in (REPORT, LATEST))
+    topic = f"pnl.v1.{WHOLE}"  # a topic by its name
     assert imported.flows == {
         ("raw.trades.qty", "mart.pnl.pnl"),
         ("raw.trades.qty", "mart.pnl.qty_abs"),
@@ -110,31 +111,31 @@ def test_the_scan_imports_into_entitix_without_losing_a_flow() -> None:
 
 def test_a_column_a_step_maps_to_several_targets_gets_a_step_per_target() -> None:
     document = entitix_document(_scan(), CONTEXT)
-    assert _steps(document, "proj: sql/pnl.sql") == [
-        "sql/pnl.sql",
-        "sql/pnl.sql → mart.pnl.pnl",
-        "sql/pnl.sql → mart.pnl.qty_abs",
+    assert _steps(document, "sql/pnl.sql · proj") == [
+        "pnl.sql",
+        "pnl.sql → mart.pnl.pnl",
+        "pnl.sql → mart.pnl.qty_abs",
     ]
-    assert _steps(document, "proj: eod") == [
+    assert _steps(document, "eod · proj") == [
         "eod",
         "transform",
         "publish",  # after the task it waits for
-        "publish → kafka://pnl.v1",
+        "publish → pnl.v1",
         "publish → s3://lake/reports/latest.parquet",
     ]
-    (process,) = [p for p in document["processes"] if p["name"] == "proj: eod"]
+    (process,) = [p for p in document["processes"] if p["name"] == "eod · proj"]
     split = process["steps"][3]
-    assert split["description"] == "What publish writes to kafka://pnl.v1"
+    assert split["description"] == "What publish writes to pnl.v1"
     assert split["step_metadata"] == {"job": "eod.publish", "path": "dags/eod.py", "language": "python",
-                                      "target": "kafka://pnl.v1"}  # fmt: skip
+                                      "target": "pnl.v1"}  # fmt: skip
     by_step = {(m["step_name"], m["source_column"], m["target_column"]) for m in document["mappings"]}
-    assert ("sql/pnl.sql", "name", "desk") in by_step  # a single target stays in the step
+    assert ("pnl.sql", "name", "desk") in by_step  # a single target stays in the step
 
 
 def test_a_filter_column_that_also_flows_is_mapped_once_into_its_target() -> None:
     mappings = entitix_document(_scan(), CONTEXT)["mappings"]
     reads = {(m["source_column"], m["target_table"], m["target_column"])
-             for m in mappings if m["source_table"] == "raw.trades" and m["process_name"] == "proj: sql/pnl.sql"}  # fmt: skip
+             for m in mappings if m["source_table"] == "raw.trades" and m["process_name"] == "sql/pnl.sql · proj"}  # fmt: skip
     assert reads == {
         ("trade_date", "mart.pnl", "trade_date"),
         ("status", "", ""),  # read by the filter only
@@ -145,13 +146,13 @@ def test_a_filter_column_that_also_flows_is_mapped_once_into_its_target() -> Non
 
 def test_reads_and_writes_no_flow_explains_are_uses_of_the_whole_dataset() -> None:
     imported = import_document(entitix_document(_scan(), CONTEXT))
-    script = {(usage, column) for process, _, usage, column in imported.uses if process == "proj: jobs/export.py"}
+    script = {(usage, column) for process, _, usage, column in imported.uses if process == "jobs/export.py · proj"}
     assert script == {
         ("READ", "mart.pnl.*"),
-        ("WRITE", f"{PUBSUB.id}.*"),
+        ("WRITE", "projects/p/topics/pnl.*"),
         ("UPDATE", "raw.trades.*"),
     }, "references and dynamic datasets are left out"
-    sql = {(usage, column) for process, _, usage, column in imported.uses if process == "proj: sql/pnl.sql"}
+    sql = {(usage, column) for process, _, usage, column in imported.uses if process == "sql/pnl.sql · proj"}
     assert ("READ", "raw.trades.*") not in sql, "a read a flow explains is not repeated"
 
 
@@ -161,7 +162,7 @@ def test_entities_columns_and_data_sources() -> None:
     assert entities == {
         "raw.trades": "TABLE", "ref.desks": "TABLE", "mart.pnl": "TABLE",
         REPORT.id: "FILE", LATEST.id: "FILE", GRANTED.id: "FILE",
-        TOPIC.id: "KAFKA_TOPIC", PUBSUB.id: "MESSAGE_QUEUE",
+        "pnl.v1": "KAFKA_TOPIC", "projects/p/topics/pnl": "MESSAGE_QUEUE",
     }  # fmt: skip
     columns = {(c["table_name"], c["name"]) for c in document["columns"]}
     assert {("mart.pnl", "pnl"), ("mart.pnl", "*"), ("raw.trades", "status")} <= columns
@@ -199,9 +200,9 @@ def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_colum
     assert desk["description"] == "Declared in sql/ddl.sql, found by lineage-scanner 9.9.9"
     assert (len(note["data_type"]), note["description"]) == (100, "Free text"), "Entitix holds 100 characters"
     assert (pnl["data_type"], pnl["is_nullable"]) == ("UNKNOWN", True), "a column only lineage names"
-    (endpoint,) = [c for c in document["columns"] if c["table_name"] == api.id]
+    (endpoint,) = [c for c in document["columns"] if c["table_name"] == "svc.io · /v1/pnl"]
     assert endpoint | {"id": 0} == {
-        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": api.id, "name": "pnl",
+        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": "svc.io · /v1/pnl", "name": "pnl",
         "data_type": "decimal", "is_primary_key": False, "is_nullable": True, "is_unique": False,
         "description": "P&L of the desk",
     }  # fmt: skip
@@ -212,16 +213,69 @@ def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_colum
     assert imported.created["columns"] == len(document["columns"])
 
 
-def test_tables_of_the_same_name_in_two_systems_are_named_by_uri() -> None:
-    other = Dataset("postgres://db:5432/app", "mart.pnl", DatasetKind.TABLE)
-    job = Job("proj", "sync.py", "python")
-    graph = _graph(ExtractionResult(job.name, "python", [job], [], [_flow(PNL, other, job)]))
+def test_entities_are_named_as_their_systems_name_them() -> None:
+    datasets = {
+        Dataset("warehouse", "mart.pnl", DatasetKind.TABLE): "mart.pnl",
+        Dataset("file", "data/prices.csv", DatasetKind.FILE): "data/prices.csv",
+        Dataset("file", "/var/feed/fx.csv", DatasetKind.FILE): "/var/feed/fx.csv",
+        Dataset("hdfs://nn", "/lake/ticks", DatasetKind.FILE): "hdfs://nn/lake/ticks",
+        Dataset("kafka://broker:9092", "fills.v1", DatasetKind.STREAM): "fills.v1",
+        Dataset("sqs", "orders-dlq", DatasetKind.QUEUE): "orders-dlq",
+        Dataset("https://api.vendor.com", "/v2/eod/{day}", DatasetKind.API): "api.vendor.com · /v2/eod/{day}",
+        Dataset("http://127.0.0.1:8021", "/", DatasetKind.API): "127.0.0.1:8021 · /",
+        Dataset("endpoint", "orders/{id}", DatasetKind.API): "proj API · /orders/{id}",
+        Dataset("yfinance", "SPY", DatasetKind.MARKET_DATA): "yfinance · SPY",
+        Dataset("s3://lake", "prices/latest.parquet", DatasetKind.OBJECT_STORE): "s3://lake/prices/latest.parquet",
+        Dataset("postgres", "db:5432/oms", DatasetKind.DATABASE): "postgres://db:5432/oms",
+        Dataset("kafka://fills.v1", "/", DatasetKind.STREAM): "kafka://fills.v1/",
+    }
+    job = Job("proj", "load.py", "python")
+    accesses = [_access(d, AccessMode.READ, job) for d in datasets]
+    document = entitix_document(_graph(ExtractionResult(job.name, "python", [job], accesses)), CONTEXT)
+    named = {e["description"].split(", found by")[0]: e["name"] for e in document["entities"]}
+    assert named == {d.id: name for d, name in datasets.items()}, "the URI stays in the description"
+    assert [e["name"] for e in document["entities"]] == sorted(named.values())
+    assert import_document(document).errors == []
+
+
+def test_calls_of_one_endpoint_with_other_query_strings_are_one_entity() -> None:
+    job = Job("proj", "ui/api.ts", "typescript")
+    calls = [Dataset("endpoint", path, DatasetKind.API) for path in ("activity", "activity?limit={n}", "activity#top")]
+    graph = _graph(ExtractionResult(job.name, "typescript", [job], [_access(d, AccessMode.READ, job) for d in calls]))
     document = entitix_document(graph, CONTEXT)
-    assert {e["name"] for e in document["entities"]} == {"warehouse://mart.pnl", "postgres://db:5432/app/mart.pnl"}
+    (entity,) = document["entities"]
+    assert entity["name"] == "proj API · /activity"
+    assert entity["description"].startswith(
+        "endpoint://activity, endpoint://activity#top, endpoint://activity?limit={n}"
+    )
+    assert import_document(document).uses == {("ui/api.ts · proj", "api.ts", "READ", "proj API · /activity.*")}
+
+
+def test_datasets_of_two_systems_with_one_name_are_named_with_their_system() -> None:
+    other = Dataset("postgres://db:5432/app", "mart.pnl", DatasetKind.TABLE)
+    topics = [
+        Dataset("kafka://a:9092", "fills", DatasetKind.STREAM),
+        Dataset("kafka://b:9092", "fills", DatasetKind.STREAM),
+    ]
+    job = Job("proj", "sync.py", "python")
+    graph = _graph(ExtractionResult(job.name, "python", [job], [_access(t, AccessMode.READ, job) for t in topics],
+                                    [_flow(PNL, other, job)]))  # fmt: skip
+    document = entitix_document(graph, CONTEXT)
+    assert {e["name"] for e in document["entities"]} == {
+        "mart.pnl · warehouse", "mart.pnl · postgres db:5432/app", "fills · kafka a:9092", "fills · kafka b:9092",
+    }  # fmt: skip
     assert ("postgres://db:5432/app", "db", 5432) in {
         (s["name"], s["host"], s["port"]) for s in document["data_sources"]
     }
-    assert import_document(document).flows == {("warehouse://mart.pnl.*", "postgres://db:5432/app/mart.pnl.*")}
+    assert import_document(document).flows == {("mart.pnl · warehouse.*", "mart.pnl · postgres db:5432/app.*")}
+
+
+def test_only_jobs_that_use_data_are_processes() -> None:
+    config = Job("proj", "config/settings.yaml", "yaml")
+    reference = ExtractionResult(config.name, "yaml", [config], [_access(GRANTED, AccessMode.REFERENCE, config)])
+    document = entitix_document(_graph(reference), CONTEXT)
+    assert document["processes"] == [] and document["mappings"] == []
+    assert [e["name"] for e in document["entities"]] == [GRANTED.id], "the data store it names is still an entity"
 
 
 def test_long_names_are_cut_to_what_entitix_holds() -> None:

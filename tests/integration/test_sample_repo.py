@@ -186,7 +186,7 @@ def test_tables_and_api_endpoints_have_their_declared_columns(result: ScanResult
     ], "what the endpoint is sent, then what it returns"  # fmt: skip
     document = entitix_document(result.graph, ExportContext(project="sample_repo"))
     typed = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
-    assert typed["https://positions.quant.internal/api/orders", "accepted_at"] == "timestamp"
+    assert typed["positions.quant.internal · /api/orders", "accepted_at"] == "timestamp"
     assert typed["mart.daily_pnl", "pnl"] == "DECIMAL(18, 2)"
     assert import_document(document).errors == []
 
@@ -215,6 +215,28 @@ def test_parallel_and_sequential_scans_agree(
     parallel = scan(sample_repo, config=ScanConfig(load_plugins=False, workers=2))
     assert set(parallel.graph.datasets) == set(result.graph.datasets)
     assert _edges(parallel) == _edges(result)
+
+
+def test_a_scan_does_not_read_the_reports_of_the_last_one(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "jobs").mkdir(parents=True)
+    (repo / "jobs" / "load.py").write_text('import pandas as pd\npd.read_csv("data/prices.csv")\n', encoding="utf-8")
+    runner = CliRunner()
+
+    def scanned(output: Path) -> set[str]:
+        """The files evidence of the scan comes from."""
+        outcome = runner.invoke(app, ["scan", str(repo), "-o", str(output), "-f", "json", "-q", "--workers", "1"])
+        assert outcome.exit_code == 0, outcome.output
+        report = json.loads((output / "lineage.json").read_text(encoding="utf-8"))
+        return {a["location"]["path"] for a in report["accesses"]}
+
+    assert scanned(repo / "reports") == {"jobs/load.py"}
+    assert scanned(repo / "reports") == {"jobs/load.py"}, "the output directory inside the repository is skipped"
+    (repo / "lineage-report").mkdir()
+    (repo / "lineage-report" / "lineage.json").write_text(
+        (repo / "reports" / "lineage.json").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    assert scanned(tmp_path / "elsewhere") == {"jobs/load.py", "reports/lineage.json"}, "and the default one"
 
 
 def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:

@@ -94,6 +94,7 @@ and transferable between worker processes.
   Remaining: JVM cross-module calls.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 * ~~Column types, nullability, keys and descriptions; API and message payload fields.~~ (see section 16)
+* ~~Readable entity and process names in Entitix.~~ (see section 17)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -619,3 +620,53 @@ as one field typed by its schema), and following `$ref`s into other files (readi
 being extracted would make results depend on other files without the cache knowing). *Consequences:* endpoints
 and topics found in a repository import with the attributes Entitix would harvest, so the two meet on the same
 entity and column names; error responses and request parameters other than bodies are not fields.
+
+## 17. Readable names in Entitix
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Entitix demo data models (the organization every installation starts with) | Entities are named as their systems name them: Kafka topics `cards.authorisation.v1`, queues `PAY.IN.SWIFT.PACS002`, REST APIs `Accounts API · GET /accounts`, gRPC methods `FraudScoring/ScorePayment`, tables and views `v_customer_360`, files `bfg_scv_file`; " · " joins a context and what it qualifies. Processes have names people say ("Daily FX rate load"). |
+| Entitix naming policies (demo) | A rule checks entity names by type: `KAFKA_TOPIC` names match `[a-z]+(\.[a-z]+)+\.v[0-9]+`, so `kafka://cards.authorisation.v1` breaks the organization's own policy and `cards.authorisation.v1` keeps it. |
+| Entitix data model | An entity name is unique in an organization (`uq_organization_entity_name`), and the import skips a row whose name it holds. A process name is unique in its data model, but the import finds the process of a mapping by name in the whole organization (the last of one name wins), so processes of two repositories imported into one organization need names of their own. Steps are found by name within their process. |
+| Scan of the Entitix repository (606 entities, 483 processes) | 409 endpoints in the `endpoint` namespace (relative URLs of the web client) named `endpoint://...`, 25 of them with query strings (`activity/recent?limit={limit}`); 406 processes without a mapping (configuration files, CI workflows, migrations naming a database); topics doubled as `kafka://<topic>/`, read from `lineage-report/lineage.entitix.json`, the report of the previous scan inside the repository. |
+
+Measured on the scan of the Entitix repository (its `main` of 2026-12-16): 753 entities, none named with a scheme the
+scanner made up (`endpoint://`, `file://`, `kafka://`, `warehouse://`); 16 keep a real URI (11 PostgreSQL and 2
+SQLite databases, 3 objects in S3 and ADLS); 7 entities stand for calls of one endpoint with other query strings;
+106 processes with 147 steps, of 599 jobs (the 493 that only name data stores are no process). On the sample repository: 98 entities, 21
+processes instead of 31, 41 steps instead of 51, and the same 93 mappings and 80 column flows. Both import into
+Entitix through its API with every row created and nothing skipped; impact analysis follows the same paths
+(`ref.desks -> mart.v_desk_pnl.desk`, `oms.fills -> fct_positions.position`).
+
+### ADR-39: Entities named as their systems name them
+*Context:* ADR-35 named every entity but a table by its URI, so Entitix lists `endpoint://admin/users/?page={page}`
+and `file://../tsconfig.json`, unlike its own data models and against its naming policies. *Decision:* an entity is
+named by what its system calls the dataset: a table by its SQL name, a file by its path, a topic or a queue by its
+name, an endpoint by its API (the host, or `<project> API` for the relative URLs of the code base) and its path
+without query string or fragment, market data by vendor and instrument; an object in a bucket and a database keep
+their URI, the name people write for them. Datasets of one name in one namespace are one entity (one endpoint,
+called with other query strings). Where datasets of several namespaces share a name, each gets its system after a
+" · " (`orders · warehouse`, `fills · kafka a:9092`), and its URI where even that is shared. The URI is the first
+thing the description says. Supersedes the naming of ADR-35. *Consequences:* entity lists read like Entitix's own
+and topics pass its naming policy; an entity's name depends on the other datasets of the scan when two systems share
+a name, as table names did; a scan exported by 0.2.0 imports under the old names, so its entities stay next to the
+new ones (an import adds, never renames).
+
+### ADR-40: Processes are the jobs that use data, named `<job> · <project>`
+*Context:* every job was a process named `<project>: <job>`, also the files that only name a data store, whose
+references ADR-35 leaves out, so most processes had no step that does anything. *Decision:* a process is written
+when one of its steps maps a column; its name is the job, then the project (the import finds the process of a
+mapping by name in the whole organization, so two repositories' `dags/etl.py` must not share a name); the one step
+of a job that is no workflow is named after its file. *Consequences:* the process catalog lists what moves data;
+the data stores a configuration names are still entities (the inventory), only without a process; a process name
+still carries its repository, now after what it is.
+
+### ADR-41: A scan does not read the reports of the last one
+*Context:* the default output directory, `lineage-report/` in the current directory, is inside the repository when
+one scans `.`; the next scan read the reports as configuration files and found every dataset again, as strings
+(`kafka://<topic>/`), growing with each scan. *Decision:* `lineage-report/` is a default exclude, and the CLI
+excludes its output directory when it is inside the scanned path. *Consequences:* scans of a repository are
+repeatable wherever their reports go; reports kept under another name and outside the current output directory are
+still read, as any other file.

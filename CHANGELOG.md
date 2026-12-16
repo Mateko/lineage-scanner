@@ -13,6 +13,20 @@
   carry field types and descriptions, on inputs too; the Entitix import file gives entities their declared
   columns with types, nullability, primary keys and descriptions, API endpoints and topics their attributes.
 
+### Changed
+- The Entitix import file names entities as their systems name them, as Entitix's own data models do: topics and
+  queues by name, files by path, endpoints by API and path without the query string (`positions.quant.internal ·
+  /api/orders`, `<repository> API · /orders` for relative URLs), market data by vendor and instrument; tables keep
+  their SQL name, objects and databases their URI. Calls of one endpoint with other query strings are one entity;
+  datasets of two systems with one name are named with their system (`orders · warehouse`). The URI stays in the
+  description. Processes are `<job> · <repository>`, a one-step process's step is named after its file, and jobs
+  that only name data stores (configuration files, CI workflows) are no longer processes. A scan exported by 0.2.0
+  imports under the old names, so its entities stay next to the new ones.
+
+### Fixed
+- A scan no longer reads the reports of the last one: the output directory is skipped when it is inside the
+  scanned repository, and `lineage-report/` always.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added

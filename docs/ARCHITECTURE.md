@@ -406,7 +406,9 @@ data models. `_steps` groups jobs into processes (a workflow's tasks in dependen
 and the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
 one mapping per step, column and usage - a column feeding several targets gets a step per target - before the
 columns are derived from them. `tests/entitix_import.py` models Entitix's import rules so the tests can check that
-nothing is skipped or rejected. `_columns` writes the declared fields of an entity first, in their order and with
+nothing is skipped or rejected. `_entity_names` names entities (ADR-39): `_label` gives what a dataset is called
+in its system, datasets of one label and one namespace become one entity, and labels shared by several namespaces
+get `_system` as a qualifier. `_processes` keeps the processes some mapping uses (ADR-40). `_columns` writes the declared fields of an entity first, in their order and with
 their details (data types cut to Entitix's 100 characters), then the other columns of its mappings, then `*`.
 
 ## API and message payloads

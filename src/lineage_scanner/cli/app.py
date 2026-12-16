@@ -128,6 +128,7 @@ def scan(
     except ConfigError as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(2) from error
+    config = _without_reports(config, path, output)
     exporters = available_exporters()
     selected = formats or DEFAULT_FORMATS
     unknown = [f for f in selected if f not in exporters]
@@ -148,6 +149,17 @@ def scan(
         _suggest_entitix(written)
     for target, _ in written:
         stdout.print(str(target))
+
+
+def _without_reports(config: ScanConfig, root: Path, output: Path) -> ScanConfig:
+    """``config`` excluding ``output`` when it is inside ``root``: a scan does not read the reports of the last one."""
+    try:
+        inside = output.resolve().relative_to(root.resolve())
+    except ValueError:
+        return config
+    if not root.is_dir() or not inside.parts:
+        return config
+    return config.model_copy(update={"exclude": (*config.exclude, f"/{inside.as_posix()}/")})
 
 
 @app.command("inventory")

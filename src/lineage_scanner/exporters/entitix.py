@@ -5,15 +5,23 @@ organization, format *JSON*. It matches what it already holds by name and skips 
 only what is new. The scan becomes:
 
 * a system and a data model named after the scanned project (``systems``, ``projects``);
-* an entity per dataset (``entities``), typed by its kind: a table by its SQL name (by its URI when two systems
-  have a table of that name), anything else by its URI; a data store per namespace (``data_sources``);
+* an entity per dataset (``entities``), typed by its kind and named as its system names it, as Entitix's own
+  data models do: a table by its SQL name, a file by its path, a topic or a queue by its name, an endpoint by its
+  API and path (``positions.quant.internal · /api/orders``; relative URLs of the code base are its own API:
+  ``<project> API · /orders``), market data by its vendor and instrument, an object or a database by its URI.
+  Calls of one endpoint with other query strings are one entity; where datasets of two systems would have one
+  name, the system follows it (``orders · warehouse``). The URI is in the description. A data store per
+  namespace (``data_sources``);
 * its columns (``columns``): the fields a schema declares - the columns of a table (DDL, dbt, warehouse catalog,
   infrastructure), the attributes of an API endpoint or a message (OpenAPI, AsyncAPI) - in their order, with
   their types, nullability, primary keys and descriptions, then the other columns its column lineage names.
   Entitix draws lineage between columns, so a dataset whose flows or uses are known only as a whole gets the
   column :data:`WHOLE`;
-* a process per job (``processes``): the tasks of a workflow (an Airflow DAG, a Dagster or Prefect workflow, a
-  Step Functions state machine) are its steps in dependency order, any other job is a process of one step;
+* a process per job that moves data (``processes``), named ``<job> · <project>`` (Entitix finds the process of a
+  mapping by its name in the whole organization, so the processes of two code bases stay apart): the tasks of a
+  workflow (an Airflow DAG, a Dagster or Prefect workflow, a Step Functions state machine) are its steps in
+  dependency order, any other job is a process of one step named after its file. A job that only names data
+  stores (a configuration file, a CI workflow) is no process;
 * what each step does with columns (``mappings``): ``READ`` of a source column into its target column, ``READ`` of
   ``*`` into ``*`` for a flow known only as a whole, ``READ`` without a target for a column a filter, join or
   grouping reads, ``READ`` / ``WRITE`` / ``UPDATE`` of ``*`` for the other reads and writes of the job. Entitix
@@ -32,7 +40,9 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import reduce
 from graphlib import CycleError, TopologicalSorter
+from pathlib import PurePosixPath
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -130,7 +140,7 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
     project = _name(context.project or "lineage-scanner")
     described = f"found by lineage-scanner {context.version}"
     datasets = sorted((d for d in graph.datasets.values() if not d.is_dynamic), key=lambda d: d.id)
-    names = _entity_names(datasets)
+    names = _entity_names(datasets, project)
     steps = _steps(graph.jobs.values())
     mappings = _one_target_per_use(_mappings(graph, names, steps))
     used: dict[str, set[str]] = defaultdict(set)  # by entity: the columns the mappings name
@@ -139,18 +149,23 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
         if mapping.target:
             used[mapping.target].add(mapping.target_column)
 
+    members: dict[str, list[Dataset]] = defaultdict(list)  # by entity: its datasets
+    for dataset in datasets:
+        members[names[dataset.id]].append(dataset)
     entities: list[Row] = []
     column_rows: list[Row] = []
     rows = {row.dataset.id: row for row in inventory(graph)}
-    for entity_id, dataset in enumerate(datasets, start=1):
-        name = names[dataset.id]
-        found = rows.get(dataset.id)
+    for entity_id, (name, group) in enumerate(sorted(members.items()), start=1):
+        found = rows.get(group[0].id)
         where = f" at {found.first_location}" if found is not None and found.first_location else ""
         entities.append({
-            "id": entity_id, "name": name, "entity_type": _entity_type(dataset),
-            "description": f"{dataset.id}, {described}{where}", "project_id": 1, "project_ids": [1],
+            "id": entity_id, "name": name, "entity_type": _entity_type(group[0]),
+            "description": f"{', '.join(d.id for d in group)}, {described}{where}", "project_id": 1,
+            "project_ids": [1],
         })  # fmt: skip
-        column_rows.extend(_columns(entity_id, name, graph.schemas.get(dataset.id), used[name], described))
+        schemas = [graph.schemas[d.id] for d in group if d.id in graph.schemas]
+        schema = reduce(DatasetSchema.merged, schemas) if schemas else None
+        column_rows.extend(_columns(entity_id, name, schema, used[name], described))
     return {
         "systems": [
             {"id": 1, "name": project, "description": f"Code base scanned by lineage-scanner {context.version}"}
@@ -183,11 +198,50 @@ def _columns(entity: int, name: str, schema: DatasetSchema | None, used: set[str
         }  # fmt: skip
 
 
-def _entity_names(datasets: Iterable[Dataset]) -> dict[str, str]:
-    """Tables by their SQL name where it is unique in the scan, anything else by its URI."""
-    datasets = list(datasets)
-    tables = Counter(d.name for d in datasets if d.kind is DatasetKind.TABLE)
-    return {d.id: _name(d.name if d.kind is DatasetKind.TABLE and tables[d.name] == 1 else d.id) for d in datasets}
+def _entity_names(datasets: Iterable[Dataset], project: str) -> dict[str, str]:
+    """The entity of every dataset, by name: see the module docstring.
+
+    Datasets of one name and one namespace are one entity (an endpoint called with other query strings); where
+    datasets of several namespaces have one name, each is named with its system, and where that is not enough,
+    by its URI.
+    """
+    by_label: dict[str, list[Dataset]] = defaultdict(list)
+    for dataset in datasets:
+        by_label[_label(dataset, project)].append(dataset)
+    names: dict[str, str] = {}
+    for label, group in by_label.items():
+        if len({d.namespace for d in group}) == 1:
+            names.update((d.id, _name(label)) for d in group)
+            continue
+        qualified = {d.id: f"{label} · {_system(d.namespace)}" for d in group}
+        repeated = Counter(qualified.values())
+        names.update((key, _name(name if repeated[name] == 1 else key)) for key, name in qualified.items())
+    return names
+
+
+def _label(dataset: Dataset, project: str) -> str:
+    """What a dataset is called in its system, or its URI where nothing shorter names it."""
+    name = dataset.name.strip()
+    kind = dataset.kind
+    if kind is DatasetKind.API:
+        path = "/" + name.split("#", 1)[0].split("?", 1)[0].lstrip("/")
+        api = f"{project} API" if dataset.namespace == "endpoint" else _system(dataset.namespace)
+        return f"{api} · {path}"
+    if kind is DatasetKind.MARKET_DATA and name:
+        return f"{_system(dataset.namespace)} · {name}"
+    named = kind in (DatasetKind.TABLE, DatasetKind.STREAM, DatasetKind.QUEUE) or (
+        kind is DatasetKind.FILE and dataset.namespace == "file"
+    )
+    return name if named and name.strip("/") else dataset.id
+
+
+def _system(namespace: str) -> str:
+    """A namespace as people name its system: ``positions.quant.internal``, ``kafka broker:9092``, ``warehouse``."""
+    scheme, separator, rest = namespace.partition("://")
+    if not separator:
+        return namespace
+    rest = rest.rstrip("/")
+    return rest if scheme in ("http", "https") or not rest else f"{scheme} {rest}"
 
 
 def _entity_type(dataset: Dataset) -> str:
@@ -203,9 +257,12 @@ def _steps(jobs: Iterable[Job]) -> dict[str, _Step]:
         families[(job.namespace, job.parent or job.name)].append(job)
     found: dict[str, _Step] = {}
     for (namespace, root), members in families.items():
-        process = _name(f"{namespace}: {root}" if namespace else root)
+        process = _name(f"{root} · {namespace}" if namespace else root)
+        taken: set[str] = set()
         for order, job in enumerate(_dependency_order(members, root)):
-            step = job.name.removeprefix(f"{root}.") if job.name != root else root
+            step = job.name.removeprefix(f"{root}.") if job.name != root else PurePosixPath(root).name or root
+            step = job.name if step in taken else step  # a task named like its workflow's file
+            taken.add(step)
             found[job.id] = _Step(process, _name(step), order, job)
     return found
 
@@ -277,13 +334,17 @@ def _one_target_per_use(mappings: Iterable[_Mapping]) -> list[_Mapping]:
 
 
 def _processes(steps: Mapping[str, _Step], mappings: Iterable[_Mapping], described: str) -> list[Row]:
-    by_process: dict[str, list[_Step]] = defaultdict(list)
-    for step in steps.values():
-        by_process[step.process].append(step)
+    """The processes some of whose steps use data, with all their steps."""
     parts: dict[tuple[str, str], set[str]] = defaultdict(set)
+    used: set[str] = set()
     for mapping in mappings:
+        used.add(mapping.process)
         if mapping.part:
             parts[(mapping.process, mapping.step)].add(mapping.part)
+    by_process: dict[str, list[_Step]] = defaultdict(list)
+    for step in steps.values():
+        if step.process in used:
+            by_process[step.process].append(step)
     rows: list[Row] = []
     for index, (process, members) in enumerate(sorted(by_process.items()), start=1):
         members.sort(key=lambda s: s.order)

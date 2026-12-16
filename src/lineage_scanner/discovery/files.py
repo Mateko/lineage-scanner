@@ -19,6 +19,7 @@ DEFAULT_EXCLUDES: Final = (
     ".ipynb_checkpoints/", "*.min.js", "*.bundle.js", "*.map", "package-lock.json",
     "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum",
     "composer.lock", "Gemfile.lock",
+    "lineage-report/",  # the reports of an earlier scan (the default output directory)
 )  # fmt: skip
 
 _BINARY_PROBE_BYTES: Final = 8192
