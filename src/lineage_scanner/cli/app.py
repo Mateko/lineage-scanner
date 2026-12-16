@@ -17,7 +17,14 @@ from lineage_scanner.analysis.code.frontends.treesitter import treesitter_availa
 from lineage_scanner.config import ConfigError, ScanConfig
 from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, PROGRAMMING_LANGUAGES, Language
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.exporters import ExportContext, OpenLineageExporter, available_exporters, emit_events, inventory
+from lineage_scanner.exporters import (
+    ExportContext,
+    Exporter,
+    OpenLineageExporter,
+    available_exporters,
+    emit_events,
+    inventory,
+)
 from lineage_scanner.exporters.openlineage import OpenLineageTransportError
 from lineage_scanner.extractors.registry import collect_rules
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
@@ -130,15 +137,16 @@ def scan(
     result = _run_scan(Scanner(config), path, quiet=quiet)
     output.mkdir(parents=True, exist_ok=True)
     context = ExportContext(root=str(result.root), project=config.project_name(result.root))
-    written = []
+    written: list[tuple[Path, Exporter]] = []
     for name in selected:
         exporter = exporters[name]()
         target = output / f"lineage.{exporter.extension}"
         target.write_text(exporter.render(result.graph, context), encoding="utf-8")
-        written.append(target)
+        written.append((target, exporter))
     if not quiet:
         _print_summary(result)
-    for target in written:
+        _suggest_entitix(written)
+    for target, _ in written:
         stdout.print(str(target))
 
 
@@ -274,11 +282,20 @@ def formats() -> None:
     table.add_column("File")
     table.add_column("Description")
     for name, exporter in available_exporters().items():
-        table.add_row(name, f"lineage.{exporter.extension}", exporter.description)
+        entitix = "; imports into Entitix" if exporter.imports_into_entitix else ""
+        table.add_row(name, f"lineage.{exporter.extension}", exporter.description + entitix)
     stdout.print(table)
 
 
 # ---------------------------------------------------------------- helpers
+def _suggest_entitix(written: list[tuple[Path, Exporter]]) -> None:
+    """Reports just written that Entitix imports (on stderr: stdout lists the files)."""
+    names = [target.name for target, exporter in written if exporter.imports_into_entitix]
+    if names:
+        console.print(f"[dim]Import {' and '.join(names)} into Entitix for column-level lineage, impact analysis "
+                      f"and data governance: {HOMEPAGE}[/dim]")  # fmt: skip
+
+
 def _run_scan(scanner: Scanner, path: Path, *, quiet: bool) -> ScanResult:
     if quiet or not console.is_terminal or os.environ.get("CI"):
         return scanner.scan(path)

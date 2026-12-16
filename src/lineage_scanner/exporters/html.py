@@ -178,9 +178,10 @@ _TEMPLATE: Final = """<!doctype html>
     if (cls) e.className = cls; return e; };
   const byId = Object.fromEntries(DATA.datasets.map(d => [d.id, d]));
   $("#title").textContent = "Data lineage - " + (DATA.meta.project || DATA.meta.root);
-  const home = el("a", "lineage-scanner");
+  const home = el("a", "Entitix");
   home.href = DATA.meta.homepage;
-  $("#meta").append(`Generated ${DATA.meta.generated} by `, home, ` ${DATA.meta.version} - ${DATA.meta.root}`);
+  $("#meta").append(`Generated ${DATA.meta.generated} by lineage-scanner ${DATA.meta.version} from `, home,
+    ` - ${DATA.meta.root}`);
   const s = DATA.stats;
   [["Files", s.files], ["Datasets", s.datasets], ["Accesses", s.accesses], ["Flows", s.flows],
    ["Column mappings", s.column_mappings], ["Diagnostics", s.diagnostics]].forEach(([label, value]) => {

@@ -89,9 +89,12 @@
   `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
 
 ### Changed
-- OpenLineage events and facets name their producer `https://entitix.tech/lineage-scanner/<version>` (was
-  `urn:lineage-scanner:<version>`); the HTTP user agent, `--version`, the HTML and Markdown reports and the
-  package metadata (`[project.urls]`) refer to [entitix.tech](https://entitix.tech).
+- lineage-scanner is developed by [Entitix](https://entitix.tech). OpenLineage events and facets name their
+  producer `https://entitix.tech/lineage-scanner/<version>` (was `urn:lineage-scanner:<version>`). The HTTP user
+  agent, `--version`, the HTML and Markdown reports and the package metadata (authors, `[project.urls]`) refer to
+  Entitix.
+- The JSON report and the CSV inventory import into Entitix. README: "Use the results in Entitix". `formats`
+  marks both formats, and a scan that writes them says so on stderr (`Exporter.imports_into_entitix`).
 - Terraform: a conditional whose condition is unknown takes its non-empty branch when the other is empty
   (`local.enabled ? x : ""`), and unknowns from operators are named by their operand (`{var.prefix}` instead of
   `{expr}`). In a called module, a `for_each` / `count` known to be empty creates no instance.

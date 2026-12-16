@@ -40,6 +40,8 @@ class Exporter(ABC):
     name: str = ""
     extension: str = ""
     description: str = ""
+    imports_into_entitix: bool = False
+    """Entitix (:data:`~lineage_scanner.HOMEPAGE`) imports the format: listed by ``formats``, suggested after a scan."""
 
     @abstractmethod
     def render(self, graph: LineageGraph, context: ExportContext) -> str: ...

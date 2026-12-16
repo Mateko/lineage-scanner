@@ -3,7 +3,8 @@ name = "lineage-scanner"
 version = "0.1.0"
 description = "Static data-source discovery and column-level data lineage for polyglot codebases (Python, SQL, JVM, JS/TS, Go, .NET, R, notebooks, configs, IaC)."
 readme = "README.md"
-keywords = ["data-lineage", "static-analysis", "openlineage", "sql", "data-governance", "quant"]
+keywords = ["data-lineage", "column-level-lineage", "static-analysis", "openlineage", "sql", "data-governance",
+            "metadata-management", "impact-analysis", "data-catalog", "entitix", "quant"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -15,7 +16,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 authors = [
-    { name = "Mateusz Pierzchała", email = "mateusz@pierzchala.eu" }
+    { name = "Mateusz Pierzchała", email = "mateusz@pierzchala.eu" },
+    { name = "Entitix" },
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -30,6 +32,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://entitix.tech"
+"Data lineage in Entitix" = "https://entitix.tech/guides/data-lineage/"
+"Impact analysis in Entitix" = "https://entitix.tech/guides/data-impact-analysis/"
 Repository = "https://github.com/Mateko/lineage-scanner"
 Changelog = "https://github.com/Mateko/lineage-scanner/blob/main/CHANGELOG.md"
 

@@ -190,6 +190,13 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     for command in (["rules", "--search", "yfinance"], ["languages"], ["formats"], ["--version"]):
         outcome = runner.invoke(app, command)
         assert outcome.exit_code == 0, (command, outcome.output)
+    assert "imports into Entitix" in " ".join(runner.invoke(app, ["formats"]).output.split())
+
+    assert "Entitix" not in scanned.output  # quiet
+    hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e"), "-f", "csv", "-f", "mermaid"])
+    assert hinted.exit_code == 0, hinted.output
+    assert "Import lineage.csv into Entitix" in " ".join(hinted.stderr.split())
+    assert "Entitix" not in hinted.stdout  # stdout lists the files written
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
 
 
