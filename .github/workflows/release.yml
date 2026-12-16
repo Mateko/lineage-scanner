@@ -25,7 +25,7 @@ jobs:
           uv venv "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke" dist/*.whl
           "$RUNNER_TEMP/smoke/bin/lineage-scan" --version
-          "$RUNNER_TEMP/smoke/bin/lineage-scan" scan tests/fixtures/sample_repo -f json -f csv -q -o "$RUNNER_TEMP/report"
+          "$RUNNER_TEMP/smoke/bin/lineage-scan" scan tests/fixtures/sample_repo -f json -f csv -f entitix -q -o "$RUNNER_TEMP/report"
       - uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -61,7 +61,7 @@ jobs:
         run: |
           awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## "v" " {found=1; next} found && /^## / {exit} found' CHANGELOG.md > notes.md
           printf '\nInstall: `uv tool install "lineage-scanner[treesitter]"` or `pip install "lineage-scanner[treesitter]"`.\n' >> notes.md
-          printf 'Import `lineage.json` and `lineage.csv` into [Entitix](https://entitix.tech) for column-level lineage and impact analysis.\n' >> notes.md
+          printf 'Every scan writes `lineage.entitix.json`: import it into [Entitix](https://entitix.tech) (Import, format JSON) for column-level lineage and impact analysis.\n' >> notes.md
       - run: gh release create "$GITHUB_REF_NAME" dist/* --title "lineage-scanner $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}
