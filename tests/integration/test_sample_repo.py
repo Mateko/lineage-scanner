@@ -165,6 +165,32 @@ def test_the_entitix_export_imports_without_losing_a_flow(result: ScanResult) ->
     }
 
 
+def test_tables_and_api_endpoints_have_their_declared_columns(result: ScanResult) -> None:
+    def fields(dataset: str) -> list[tuple[str, str, bool | None]]:
+        return [(f.name, f.data_type, f.nullable) for f in result.graph.schemas[dataset].fields]
+
+    assert fields("warehouse://mart.daily_pnl") == [
+        ("trade_date", "DATE", False), ("desk", "VARCHAR(64)", False), ("pnl", "DECIMAL(18, 2)", None),
+    ]  # fmt: skip
+    assert fields("bigquery://research_prod.signals")[0] == ("symbol", "STRING", True)
+    positions = result.graph.schemas["warehouse://fct_positions"].fields
+    assert [(f.name, f.data_type, f.nullable, f.description) for f in positions][:2] == [
+        ("account", "varchar", False, "Trading account"), ("position", "", None, "Net quantity held"),
+    ], "dbt documentation completes the columns the model's query gives"  # fmt: skip
+    assert fields("https://positions.quant.internal/api/positions/{account}") == [
+        ("account", "varchar(32)", False), ("symbol", "string", False), ("quantity", "bigint", False),
+        ("cost_basis", "decimal", True),
+    ]  # fmt: skip
+    assert [name for name, *_ in fields("https://positions.quant.internal/api/orders")] == [
+        "symbol", "side", "quantity", "limit_price", "order_id", "accepted_at",
+    ], "what the endpoint is sent, then what it returns"  # fmt: skip
+    document = entitix_document(result.graph, ExportContext(project="sample_repo"))
+    typed = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
+    assert typed["https://positions.quant.internal/api/orders", "accepted_at"] == "timestamp"
+    assert typed["mart.daily_pnl", "pnl"] == "DECIMAL(18, 2)"
+    assert import_document(document).errors == []
+
+
 def test_no_secret_leaks_in_any_format(sample_repo: Path, tmp_path: Path) -> None:
     runner = CliRunner()
     outcome = runner.invoke(

@@ -37,10 +37,12 @@ from lineage_scanner.domain.models import (
     ColumnMapping,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     Diagnostic,
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     Severity,
     SourceLocation,
     TransformationType,
@@ -68,6 +70,8 @@ _DATACLASSES: Final[dict[str, type[Any]]] = {
         ModuleLinkage,
         RelationSchema,
         AssetStorage,
+        SchemaField,
+        DatasetSchema,
     )
 }
 _ENUMS: Final[dict[str, type[Enum]]] = {

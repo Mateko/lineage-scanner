@@ -29,6 +29,7 @@ from lineage_scanner.analysis.iac.cloudformation import CloudFormationTemplate
 from lineage_scanner.analysis.iac.documents import lookup, mappings, text
 from lineage_scanner.analysis.iac.terraform import Node, Resource, Unknown, Value, render
 from lineage_scanner.domain.cloud import name_parts
+from lineage_scanner.domain.models import SchemaField
 
 _PRESTO_VIEW: Final = re.compile(r"/\*\s*Presto View:\s*(?P<payload>[A-Za-z0-9+/=\s]+?)\s*\*/", re.IGNORECASE)
 _SQL_START: Final = re.compile(r"^\s*(?:\(\s*)*(?:select|with|from)\b", re.IGNORECASE)
@@ -55,6 +56,12 @@ class TableDefinition:
     unit: str = ""
     line: int = 0
     query_line: int = 0
+    fields: tuple[SchemaField, ...] = ()
+    """Types, nullability and comments of the columns; when given alone, they name the columns too."""
+
+    def __post_init__(self) -> None:
+        if self.fields and not self.columns:
+            object.__setattr__(self, "columns", tuple(f.name for f in self.fields))
 
     @property
     def catalog_name(self) -> str:
@@ -69,7 +76,7 @@ class TableDefinition:
 # ------------------------------------------------------------------ shared formats
 
 
-def glue_view(original: str, expanded: str = "") -> tuple[str, tuple[str, ...]]:
+def glue_view(original: str, expanded: str = "") -> tuple[str, tuple[SchemaField, ...]]:
     """SQL and columns of a Glue view: an Athena (Presto) view or a Hive / Spark view text."""
     match = _PRESTO_VIEW.search(original)
     if match:
@@ -78,16 +85,18 @@ def glue_view(original: str, expanded: str = "") -> tuple[str, tuple[str, ...]]:
         except (binascii.Error, ValueError, UnicodeDecodeError):
             data = None
         if isinstance(data, Mapping):
-            columns = tuple(text(c.get("name")) for c in mappings(data.get("columns")) if text(c.get("name")))
-            return text(data.get("originalSql")), columns
+            return text(data.get("originalSql")), tuple(_mapped_fields(data.get("columns")))
     for candidate in (expanded, original):
         if _SQL_START.match(candidate):
             return candidate, ()
     return "", ()
 
 
-def bigquery_columns(schema: object) -> tuple[str, ...]:
-    """Top-level column names of a BigQuery JSON schema (a list of fields, or ``{"fields": [...]}``)."""
+def bigquery_fields(schema: object) -> tuple[SchemaField, ...]:
+    """Top-level columns of a BigQuery JSON schema (a list of fields, or ``{"fields": [...]}``).
+
+    ``mode`` gives nullability (``REQUIRED``); a ``REPEATED`` field is an ``ARRAY<type>``.
+    """
     if isinstance(schema, str):
         try:
             schema = json.loads(schema)
@@ -95,7 +104,13 @@ def bigquery_columns(schema: object) -> tuple[str, ...]:
             return ()
     if isinstance(schema, Mapping):
         schema = schema.get("fields")
-    return tuple(text(field.get("name")) for field in mappings(schema) if text(field.get("name")))
+    found = []
+    for field in mappings(schema):
+        name, kind, mode = text(field.get("name")), text(field.get("type")), text(field.get("mode")).upper()
+        if name:
+            data_type = f"ARRAY<{kind}>" if mode == "REPEATED" and kind else kind
+            found.append(SchemaField(name, data_type, mode != "REQUIRED", description=text(field.get("description"))))
+    return tuple(found)
 
 
 def bigquery_sql(query: str, *, legacy: bool) -> str:
@@ -110,8 +125,30 @@ def bigquery_sql(query: str, *, legacy: bool) -> str:
     return _LEGACY_TABLE.sub(standard, query)
 
 
-def _names(columns: object, key: str = "name") -> list[str]:
-    return [text(c.get(key)) for c in mappings(columns) if text(c.get(key))]
+def _mapped_fields(
+    columns: object, name: str = "name", kind: str = "type", comment: str = "comment", required: str = ""
+) -> list[SchemaField]:
+    """Columns written as mappings (``{Name: id, Type: bigint, Comment: ...}``)."""
+    found = []
+    for column in mappings(columns):
+        if text(column.get(name)):
+            flag = column.get(required) if required else None
+            nullable = None if not isinstance(flag, bool) else not flag
+            found.append(SchemaField(text(column.get(name)), text(column.get(kind)), nullable,
+                                     description=text(column.get(comment))))  # fmt: skip
+    return found
+
+
+def _block_fields(blocks: list[Node], *, required: str = "") -> list[SchemaField]:
+    """Columns written as Terraform blocks (``column { name = "id" type = "NUMBER" nullable = false }``)."""
+    found = []
+    for block in blocks:
+        if block.text("name"):
+            flag = block.value(required) if required else block.value("nullable")
+            nullable = None if not isinstance(flag, bool) else (not flag if required else flag)
+            found.append(SchemaField(block.text("name"), block.text("type"), nullable,
+                                     description=block.text("comment")))  # fmt: skip
+    return found
 
 
 def _complete(*parts: str) -> str:
@@ -132,16 +169,18 @@ def cloudformation_table(template: CloudFormationTemplate, lid: str) -> TableDef
         storage = storage if isinstance(storage, Mapping) else {}
         query, view_columns = glue_view(template.value(table.get("ViewOriginalText")),
                                         template.value(table.get("ViewExpandedText")))  # fmt: skip
-        columns = _names(storage.get("Columns"), "Name") + _names(table.get("PartitionKeys"), "Name")
+        columns = [*_mapped_fields(storage.get("Columns"), "Name", "Type", "Comment"),
+                   *_mapped_fields(table.get("PartitionKeys"), "Name", "Type", "Comment")]  # fmt: skip
         location = template.value(storage.get("Location"))
         return TableDefinition(
-            "glue", template.name(lid), tuple(columns) or view_columns, query, "athena",
-            (location,) if location else (), lid,
+            "glue", template.name(lid), query=query, dialect="athena", locations=(location,) if location else (),
+            unit=lid, fields=tuple(columns) or view_columns,
         )  # fmt: skip
     if kind == "AWS::S3Tables::Table":
         name = _complete(template.value(properties.get("Namespace")), template.value(properties.get("TableName")))
         fields = lookup(properties, "IcebergMetadata.IcebergSchema.SchemaFieldList")
-        return TableDefinition("s3tables", name, tuple(_names(fields, "Name")), unit=lid) if name else None
+        columns = _mapped_fields(fields, "Name", "Type", required="Required")
+        return TableDefinition("s3tables", name, unit=lid, fields=tuple(columns)) if name else None
     return None
 
 
@@ -177,13 +216,13 @@ def kubernetes_table(document: Mapping[str, Any]) -> TableDefinition | None:
     if re.fullmatch(r"glue\.aws\.(?:m\.)?upbound\.io", group) and kind == "CatalogTable":
         database = text(provider.get("databaseName")) or text(lookup(provider, "databaseNameRef.name"))
         storage = next(mappings(provider.get("storageDescriptor")), {})
-        columns = _names(storage.get("columns")) + _names(provider.get("partitionKeys"))
+        columns = [*_mapped_fields(storage.get("columns")), *_mapped_fields(provider.get("partitionKeys"))]
         query, view_columns = glue_view(text(provider.get("viewOriginalText")),
                                         text(provider.get("viewExpandedText")))  # fmt: skip
         location = text(storage.get("location"))
         return TableDefinition(
-            "glue", _complete(database, name), tuple(columns) or view_columns, query, "athena",
-            (location,) if location else (), unit,
+            "glue", _complete(database, name), query=query, dialect="athena",
+            locations=(location,) if location else (), unit=unit, fields=tuple(columns) or view_columns,
         )  # fmt: skip
     return None
 
@@ -207,7 +246,7 @@ def _bigquery(dataset: str, table: str, spec: Mapping[str, Any], unit: str) -> T
         return None
     external = spec.get("externalDataConfiguration")
     external = external if isinstance(external, Mapping) else {}
-    columns = bigquery_columns(spec.get("schema")) or bigquery_columns(external.get("schema"))
+    columns = bigquery_fields(spec.get("schema")) or bigquery_fields(external.get("schema"))
     query = ""
     for key in ("view", "materializedView"):
         view = spec.get(key)
@@ -217,7 +256,8 @@ def _bigquery(dataset: str, table: str, spec: Mapping[str, Any], unit: str) -> T
             break
     uris = external.get("sourceUris")
     locations = tuple(text(u) for u in uris if text(u)) if isinstance(uris, list) else ()
-    return TableDefinition("bigquery", name, columns, query, "bigquery", locations, unit)
+    return TableDefinition("bigquery", name, query=query, dialect="bigquery", locations=locations, unit=unit,
+                           fields=columns)  # fmt: skip
 
 
 # ------------------------------------------------------------------ Terraform
@@ -251,14 +291,14 @@ def _tf_glue(resource: Resource) -> TableDefinition | None:
     node = resource.node
     name = _complete(node.text("database_name"), node.text("name"))
     storage = node.block("storage_descriptor")
-    columns = [c.text("name") for c in storage.blocks("columns")] if storage else []
-    columns += [p.text("name") for p in node.blocks("partition_keys")]
+    columns = _block_fields(storage.blocks("columns")) if storage else []
+    columns += _block_fields(node.blocks("partition_keys"))
     query, view_columns = glue_view(node.text("view_original_text"), node.text("view_expanded_text"))
     location = storage.text("location") if storage else ""
     plain_text = [a for a in ("view_expanded_text", "view_original_text") if query and node.text(a) == query]
     line = _query(node, plain_text[0])[1] if plain_text else 0  # Athena views are base64: no line mapping
     return _definition(
-        resource, "glue", name, columns=tuple(c for c in columns if c) or view_columns, query=query,
+        resource, "glue", name, fields=tuple(columns) or view_columns, query=query,
         dialect="athena", locations=(location,) if location else (), query_line=line,
     )  # fmt: skip
 
@@ -267,9 +307,9 @@ def _tf_bigquery(resource: Resource) -> TableDefinition | None:
     node = resource.node
     name = _complete(node.text("dataset_id"), node.text("table_id"))
     external = node.block("external_data_configuration")
-    columns = bigquery_columns(node.value("schema"))
+    columns = bigquery_fields(node.value("schema"))
     if not columns and external is not None:
-        columns = bigquery_columns(external.value("schema"))
+        columns = bigquery_fields(external.value("schema"))
     query, line = "", 0
     for kind in ("view", "materialized_view"):
         view = node.block(kind)
@@ -278,12 +318,12 @@ def _tf_bigquery(resource: Resource) -> TableDefinition | None:
             query = bigquery_sql(query, legacy=kind == "view" and view.value("use_legacy_sql") is not False)
             break
     locations = _strings(external.value("source_uris")) if external is not None else ()
-    return _definition(resource, "bigquery", name, columns=columns, query=query, dialect="bigquery",
+    return _definition(resource, "bigquery", name, fields=columns, query=query, dialect="bigquery",
                        locations=locations, query_line=line)  # fmt: skip
 
 
-def _tf_columns(node: Node) -> tuple[str, ...]:
-    return tuple(name for name in (c.text("name") for c in node.blocks("column")) if name)
+def _tf_columns(node: Node) -> tuple[SchemaField, ...]:
+    return tuple(_block_fields(node.blocks("column")))
 
 
 def _tf_snowflake(attribute: str | None) -> Callable[[Resource], TableDefinition | None]:
@@ -291,7 +331,7 @@ def _tf_snowflake(attribute: str | None) -> Callable[[Resource], TableDefinition
         node = resource.node
         name = _complete(node.text("database"), node.text("schema"), node.text("name"))
         query, line = _query(node, attribute) if attribute else ("", 0)
-        return _definition(resource, "snowflake", name, columns=_tf_columns(node), query=query, dialect="snowflake",
+        return _definition(resource, "snowflake", name, fields=_tf_columns(node), query=query, dialect="snowflake",
                            query_line=line)  # fmt: skip
 
     return read
@@ -302,7 +342,7 @@ def _tf_databricks(resource: Resource) -> TableDefinition | None:
     name = _complete(node.text("catalog_name"), node.text("schema_name"), node.text("name"))
     query, line = _query(node, "view_definition")
     location = node.text("storage_location")
-    return _definition(resource, "databricks", name, columns=_tf_columns(node), query=query, dialect="databricks",
+    return _definition(resource, "databricks", name, fields=_tf_columns(node), query=query, dialect="databricks",
                        locations=(location,) if location else (), query_line=line)  # fmt: skip
 
 
@@ -311,9 +351,8 @@ def _tf_s3tables(resource: Resource) -> TableDefinition | None:
     schema = node.block("metadata")
     iceberg = schema.block("iceberg") if schema else None
     fields = iceberg.block("schema") if iceberg else None
-    columns = tuple(f.text("name") for f in fields.blocks("field")) if fields else ()
-    return _definition(resource, "s3tables", _complete(node.text("namespace"), node.text("name")),
-                       columns=tuple(c for c in columns if c))  # fmt: skip
+    columns = tuple(_block_fields(fields.blocks("field"), required="required")) if fields else ()
+    return _definition(resource, "s3tables", _complete(node.text("namespace"), node.text("name")), fields=columns)
 
 
 _TERRAFORM_TABLES: Final[dict[str, Callable[[Resource], TableDefinition | None]]] = {

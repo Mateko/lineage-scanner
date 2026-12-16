@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
@@ -11,9 +12,11 @@ from lineage_scanner.domain.models import (
     ColumnMapping,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     SourceLocation,
     TransformationType,
 )
@@ -170,6 +173,43 @@ def test_entities_columns_and_data_sources() -> None:
     (system,), (project,) = document["systems"], document["projects"]
     assert (system["name"], project["name"], project["system_id"]) == ("proj", "proj", system["id"])
     assert "lineage-scanner 9.9.9" in project["description"]
+
+
+def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_columns() -> None:
+    api = Dataset("https://svc.io", "/v1/pnl", DatasetKind.API)
+    graph = _scan()
+    graph = replace(graph, datasets={**graph.datasets, api.id: api}).with_schemas([
+        DatasetSchema(PNL, (SchemaField("trade_date", "DATE", False, True), SchemaField("desk", "VARCHAR(64)", False),
+                            SchemaField("note", "X" * 300, description="Free text")), "sql/ddl.sql"),
+        DatasetSchema(api, (SchemaField("pnl", "decimal", True, description="P&L of the desk"),), "api/openapi.yaml"),
+    ])  # fmt: skip
+    document = entitix_document(graph, CONTEXT)
+    columns = {(c["table_name"], c["name"]): c for c in document["columns"]}
+    assert [name for table, name in columns if table == "mart.pnl"] == [
+        "trade_date",
+        "desk",
+        "note",
+        "pnl",
+        "qty_abs",
+        "*",
+    ], "declared fields in their order, then other lineage columns, then the whole dataset"
+    date, desk, note, pnl = (columns["mart.pnl", n] for n in ("trade_date", "desk", "note", "pnl"))
+    assert (date["data_type"], date["is_nullable"], date["is_primary_key"]) == ("DATE", False, True)
+    assert (desk["data_type"], desk["is_nullable"], desk["is_primary_key"]) == ("VARCHAR(64)", False, False)
+    assert desk["description"] == "Declared in sql/ddl.sql, found by lineage-scanner 9.9.9"
+    assert (len(note["data_type"]), note["description"]) == (100, "Free text"), "Entitix holds 100 characters"
+    assert (pnl["data_type"], pnl["is_nullable"]) == ("UNKNOWN", True), "a column only lineage names"
+    (endpoint,) = [c for c in document["columns"] if c["table_name"] == api.id]
+    assert endpoint | {"id": 0} == {
+        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": api.id, "name": "pnl",
+        "data_type": "decimal", "is_primary_key": False, "is_nullable": True, "is_unique": False,
+        "description": "P&L of the desk",
+    }  # fmt: skip
+    entity = next(e for e in document["entities"] if e["id"] == endpoint["entity_id"])
+    assert entity["entity_type"] == "REST_API"
+    imported = import_document(document)
+    assert imported.errors == [] and not imported.skipped
+    assert imported.created["columns"] == len(document["columns"])
 
 
 def test_tables_of_the_same_name_in_two_systems_are_named_by_uri() -> None:

@@ -12,12 +12,14 @@ Terminology follows the OpenLineage object model:
 * :class:`Access` - a single observed interaction between a job and a dataset.
 * :class:`Flow` - a derived ``dataset -> dataset`` edge, optionally carrying
   column level lineage.
+* :class:`DatasetSchema` - the fields of a dataset (table columns, attributes of
+  an API payload or a message) as a schema declares them.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
@@ -270,6 +272,61 @@ class Flow:
 
 
 @dataclass(frozen=True, slots=True)
+class SchemaField:
+    """A column of a table, or a top-level field of an API payload or a message, as a schema declares it."""
+
+    name: str
+    data_type: str = ""
+    """As the schema writes it (``NUMERIC(18,2)``, ``STRING``, ``timestamp``); ``""`` when it gives none."""
+    nullable: bool | None = None
+    """``None`` when the schema does not say."""
+    primary_key: bool = False
+    description: str = ""
+
+    def completed(self, other: SchemaField) -> SchemaField:
+        """This field, with what it leaves unsaid taken from ``other`` (the description documentation gives)."""
+        return SchemaField(
+            self.name,
+            self.data_type or other.data_type,
+            self.nullable if self.nullable is not None else other.nullable,
+            self.primary_key or other.primary_key,
+            self.description or other.description,
+        )
+
+
+def merge_fields(
+    first: Iterable[SchemaField], second: Iterable[SchemaField], *, add: bool = True
+) -> tuple[SchemaField, ...]:
+    """The fields of ``first`` completed by those of ``second`` of the same name; then, with ``add``, the others."""
+    others = {f.name: f for f in unique_fields(second)}
+    merged = [f.completed(others.pop(f.name)) if f.name in others else f for f in unique_fields(first)]
+    return (*merged, *others.values()) if add else tuple(merged)
+
+
+def unique_fields(fields: Iterable[SchemaField]) -> tuple[SchemaField, ...]:
+    """The fields in order, one per name (later declarations complete earlier ones)."""
+    found: dict[str, SchemaField] = {}
+    for item in fields:
+        if item.name:
+            found[item.name] = found[item.name].completed(item) if item.name in found else item
+    return tuple(found.values())
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSchema:
+    """The fields of a dataset and where they are declared (a DDL file, a dbt catalog, an OpenAPI document)."""
+
+    dataset: Dataset
+    fields: tuple[SchemaField, ...]
+    source: str = ""
+    detector: str = ""
+
+    def merged(self, other: DatasetSchema) -> DatasetSchema:
+        """Both declarations: this one's fields first, completed and extended by the other's."""
+        return replace(self, fields=merge_fields(self.fields, other.fields))
+
+
+@dataclass(frozen=True, slots=True)
 class Diagnostic:
     location: SourceLocation
     message: str
@@ -289,6 +346,8 @@ class ExtractionResult:
     diagnostics: list[Diagnostic] = field(default_factory=list)
     linkage: ModuleLinkage | None = None
     """Symbolic data-flow summary, resolved across modules after extraction (Python modules)."""
+    schemas: list[DatasetSchema] = field(default_factory=list)
+    """Fields of datasets the file declares (the payloads of an API specification)."""
 
     def extend(self, other: ExtractionResult) -> None:
         for job in other.jobs:
@@ -297,6 +356,7 @@ class ExtractionResult:
         self.accesses.extend(other.accesses)
         self.flows.extend(other.flows)
         self.diagnostics.extend(other.diagnostics)
+        self.schemas.extend(other.schemas)
         self.linkage = self.linkage or other.linkage
 
     def deduplicated(self) -> ExtractionResult:
@@ -308,11 +368,12 @@ class ExtractionResult:
             flows=_unique(self.flows),
             diagnostics=list(dict.fromkeys(self.diagnostics)),
             linkage=self.linkage,
+            schemas=_unique(self.schemas),
         )
 
     @property
     def is_empty(self) -> bool:
-        return not (self.accesses or self.flows or self.diagnostics)
+        return not (self.accesses or self.flows or self.diagnostics or self.schemas)
 
 
 def _unique[T](items: Iterable[T]) -> list[T]:

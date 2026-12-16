@@ -7,8 +7,9 @@
 
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
 Developed by [Entitix](https://entitix.tech) - self-hosted data governance, column-level lineage and data modeling.
-Every scan writes `lineage.entitix.json`, which [imports into Entitix](#use-the-results-in-entitix) as data models,
-processes and column-level data lineage.
+Every scan writes `lineage.entitix.json`, which [imports into Entitix](#use-the-results-in-entitix) as data models
+(tables with their typed columns, API endpoints and topics with their attributes), processes and column-level data
+lineage.
 
 `lineage-scanner` reads a repository - Python, SQL/dbt, notebooks, JVM, JS/TS, Go, .NET, Rust, Ruby, PHP, R,
 Julia, MATLAB, shell, YAML/JSON/TOML/XML configs, OpenAPI/AsyncAPI specs and Terraform - and answers two
@@ -63,6 +64,10 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 - **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
   dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, or files you pass with
   `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
+- **Columns and API attributes.** Column types, nullability, primary keys and descriptions are kept from every
+  schema source and completed across them (DDL types, dbt descriptions and `not_null` tests, warehouse comments);
+  OpenAPI / Swagger endpoints and AsyncAPI channels get the fields of their request, response and message
+  payloads (JSON Schema or Avro), typed as [Entitix](https://entitix.tech) harvests them.
 - **Data-flow, not just grep.** Constant propagation (f-strings, `os.path.join`, `Path /`, `.format`,
   `os.getenv` defaults, concatenated Java strings), instance tracking (`s3 = boto3.client("s3")`), and taint
   analysis with inter-procedural function summaries connect `read -> transform -> write` across helper functions.
@@ -162,8 +167,8 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Spark | DataFrameReader/Writer in Python/Scala/Java (`read.format().load`, `saveAsTable`, `insertInto`, JDBC, Delta, temp views, `spark.sql`) |
 | Databases | SQLAlchemy, DB-API drivers, JDBC, Spring/JPA (`@Table`, `@Query`), Hibernate, MyBatis XML, EF Core, Dapper, ADO.NET, Go `database/sql`/pgx/gorm, sqlx/diesel, ActiveRecord, PDO/mysqli, DBI (R), LibPQ (Julia), MongoDB, Redis, Elasticsearch, Cassandra, Neo4j, InfluxDB, kdb+, ArcticDB |
 | Cloud storage | S3 (boto3, AWS SDK v3 / Go), GCS, Azure Blob, fsspec/s3fs/smart_open, `s3://`/`gs://`/`abfss://` literals, BigQuery load jobs |
-| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI specs; exposed endpoints (FastAPI/Flask/Express/Spring) are marked `role=provides` |
-| Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI specs |
+| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI / Swagger specs (with the fields of request and response bodies); exposed endpoints (FastAPI/Flask/Express/Spring) are marked `role=provides` |
+| Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI 2 / 3 specs (with the fields of message payloads, JSON Schema or Avro) |
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
 | Config | URIs / JDBC / ODBC / libpq / PDO / Go DSNs / AWS ARNs anywhere in YAML, JSON, TOML, INI, `.properties`, `.env`, XML; `host`+`database` groups; `table:`, `topic:`, `bucket:`, `queue:` keys; docker-compose services; dbt `sources`/`models` YAML; CI `run:` steps |
@@ -251,6 +256,55 @@ SELECT sym, SUM(sq) AS pos, LAG(sq) OVER (PARTITION BY sym ORDER BY ts) AS prev 
 Dataset-wide dependencies are exported in the OpenLineage facet's `dataset` list (as the spec recommends) and
 with `"target": null` in `lineage.json`. `MERGE` and `UPDATE` get column lineage too: each `WHEN` branch /
 `SET` list is analysed as a query, the merge condition yields `JOIN` and `WHEN ... AND` conditions `FILTER`.
+
+### Columns and API attributes
+
+Besides the column names lineage needs, every schema source keeps what it says about a column: its type, whether it
+may be null, whether it belongs to the primary key and its description. The most trusted source's details come
+first and the others fill in what it leaves unsaid, so a DDL file's types and `NOT NULL` and a dbt `schema.yml`'s
+descriptions end up on the same column.
+
+| Source | Type | Not null | Primary key | Description |
+|---|---|---|---|---|
+| DDL (`CREATE TABLE`) | column type, as the dialect writes it | `NOT NULL` | `PRIMARY KEY` (column or table constraint) | `COMMENT` |
+| dbt `catalog.json` | warehouse type | | | warehouse comment |
+| dbt properties YAML, `manifest.json` | `data_type` | `not_null` constraint or test | `primary_key` constraint | `description` |
+| `--schema` mapping files, `information_schema.columns` CSV | `{col: type}`, `type` / `data_type` | `nullable: false`, `is_nullable = NO` | | `column_comment` |
+| Glue, Athena views, S3 Tables | `Type` | `Required` (S3 Tables) | | `Comment` |
+| BigQuery | `type` (`REPEATED` is `ARRAY<type>`) | `mode: REQUIRED` | | `description` |
+| Snowflake, Databricks (Terraform) | `type` | `nullable = false` | | `comment` |
+
+API endpoints and channels get the fields of their payloads: OpenAPI 3 request bodies and successful responses (the
+JSON content first), Swagger 2 body parameters and response schemas, AsyncAPI 2 and 3 message payloads in JSON
+Schema or Avro. The fields are the top-level properties (of the items, for an array), with `allOf` merged, `oneOf`
+/ `anyOf` united and local `$ref`s followed. An endpoint lists what `GET` returns, then what its other operations
+are sent and return. Types are written as Entitix's own harvest of OpenAPI and Avro documents writes them
+(`timestamp` for a `date-time` string, `bigint` for `int64`, `varchar(32)` for `maxLength: 32`, the schema's name
+for a `$ref`), so an endpoint found in a repository and the same endpoint harvested in Entitix describe their
+attributes alike. A field is nullable unless the schema requires it.
+
+```yaml
+paths:
+  /positions/{account}:
+    get:
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: "#/components/schemas/Position"}}
+components:
+  schemas:
+    Position:
+      required: [account, quantity]
+      properties:
+        account: {type: string, maxLength: 32}      # varchar(32), not null
+        quantity: {type: integer, format: int64}    # bigint, not null
+        cost_basis: {type: number, nullable: true}  # decimal, nullable
+```
+
+The fields are written to `lineage.json` (`schemas`), to the OpenLineage `schema` facet of inputs and outputs
+(`type`, `description`) and to the Entitix import file (typed columns of tables, attributes of `REST_API` and
+`KAFKA_TOPIC` entities).
 
 ### Cross-module data-flow
 
@@ -457,14 +511,14 @@ Every access and flow carries a confidence score so consumers can choose precisi
 
 | Format | File | Use |
 |---|---|---|
-| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
-| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
+| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, the declared columns and API attributes of datasets, diagnostics); input for `impact` and `emit` |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` facets with field types and descriptions, `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
 | `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools |
 | `markdown` | `lineage.md` | Summary for pull-request comments |
-| `entitix` | `lineage.entitix.json` | Import file for [Entitix](https://entitix.tech) (*Import*, format JSON): entities, columns and data stores, processes with their steps, column-level data flows |
+| `entitix` | `lineage.entitix.json` | Import file for [Entitix](https://entitix.tech) (*Import*, format JSON): entities with their typed columns and API attributes, data stores, processes with their steps, column-level data flows |
 
 Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.daily_pnl`,
 `postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
@@ -480,7 +534,10 @@ own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own i
 *Import* page choose format *JSON* and upload it. It becomes:
 
 - a data model named after the repository, with an entity per dataset - tables by their SQL name, files, buckets,
-  APIs, Kafka topics and queues by their URI - and the columns their lineage names (`*` stands for a whole dataset);
+  APIs, Kafka topics and queues by their URI;
+- its columns: the [columns and API attributes](#columns-and-api-attributes) a schema declares, in their order, with
+  their types, nullability, primary keys and descriptions, then the other columns lineage names (`*` stands for a
+  whole dataset);
 - a data store per database, bucket, broker or API host;
 - a process per job; the tasks of a workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state
   machine) are its steps;
@@ -493,7 +550,8 @@ lineage-scan scan path/to/repo -o lineage-report       # writes lineage-report/l
 lineage-scan scan path/to/repo -f entitix -o out/      # only the Entitix import file
 ```
 
-Entitix keeps what it already holds, so importing the file of a later scan adds only what is new. Entitix keeps
+Entitix keeps what it already holds, so importing the file of a later scan adds only what is new (a column
+already imported keeps its type and description). Entitix keeps
 one target column for each column a step reads, so a step whose column feeds several targets becomes one step per
 target (`<step> → <target>`), and no flow is lost.
 
@@ -577,6 +635,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
+- Columns of views and models inferred from their queries have names, not types: types are not propagated through
+  SQL. Payload fields are the top-level ones (a nested object is one field, typed by its schema's name);
+  `$ref`s into other files are not followed.
 - Terraform: only local module sources (`./`, `../`) are instantiated - registry, git and HTTP modules are code
   outside the repository, so their outputs stay unknown (`{module.vpc.vpc_id}`); a module directory has at
   most 64 instances. In a module nobody calls, a resource whose `for_each` is empty by default is reported

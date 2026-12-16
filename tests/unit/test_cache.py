@@ -25,10 +25,12 @@ from lineage_scanner.domain.models import (
     ColumnMapping,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     Diagnostic,
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     Severity,
     SourceLocation,
     TransformationType,
@@ -103,8 +105,11 @@ def test_codec_roundtrips_results_with_enums_and_linkage() -> None:
     assert type(restored.accesses[0].mode) is AccessMode  # StrEnum members must not degrade to str
     assert restored.flows[0].columns[1].transformation is TransformationType.FILTER
     assert restored.linkage.functions[0].returns == original.linkage.functions[0].returns
-    relations = (RelationSchema("raw.t", ("a", "b"), SchemaOrigin.CATALOG, "x"),)
+    relations = (RelationSchema("raw.t", ("a", "b"), SchemaOrigin.CATALOG, "x", (SchemaField("a", "INT", False),)),)
+    assert codec.loads(codec.dumps(relations)) == relations
     assert codec.loads(codec.dumps(relations))[0].origin is SchemaOrigin.CATALOG
+    schema = DatasetSchema(Dataset("api", "orders", DatasetKind.API), (SchemaField("id", "uuid", False, True, "Id"),))
+    assert codec.loads(codec.dumps(ExtractionResult("a.yaml", "yaml", schemas=[schema]))).schemas == [schema]
 
 
 @pytest.mark.parametrize(

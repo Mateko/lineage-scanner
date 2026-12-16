@@ -25,6 +25,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaOrigin
+from lineage_scanner.domain.models import SchemaField
 
 _DBT_TABLE_RESOURCES = frozenset({"model", "seed", "snapshot"})
 _INFO_SCHEMA_TABLE = ("table_catalog", "table_schema", "table_name")
@@ -58,19 +59,18 @@ def _catalog_relations(data: Mapping[str, Any], source: str) -> Iterator[Relatio
             metadata = entry.get("metadata") or {}
             columns = _catalog_columns(entry.get("columns"))
             physical = _join(metadata.get("database"), metadata.get("schema"), metadata.get("name"))
-            for name in (physical, _logical_name(str(unique_id))):
-                if name:
-                    yield RelationSchema(name, columns, SchemaOrigin.CATALOG, source)
+            yield from _relations((physical, _logical_name(str(unique_id))), columns, SchemaOrigin.CATALOG, source)
 
 
-def _catalog_columns(columns: object) -> tuple[str, ...]:
-    entries: list[Mapping[str, Any]] = []
-    if isinstance(columns, Mapping):
-        entries = [{"name": key, **(value if isinstance(value, Mapping) else {})} for key, value in columns.items()]
-    elif isinstance(columns, list):
-        entries = [c for c in columns if isinstance(c, Mapping)]
+def _catalog_columns(columns: object) -> tuple[SchemaField, ...]:
+    """Warehouse columns of a ``catalog.json`` entry, in table order, with their types and comments."""
+    entries = _entries(columns)
     entries.sort(key=lambda c: _int(c.get("index"), default=1 << 30))
-    return tuple(str(c["name"]) for c in entries if c.get("name"))
+    return tuple(
+        SchemaField(str(c["name"]), _text(c.get("type")), description=_text(c.get("comment")))
+        for c in entries
+        if c.get("name")
+    )
 
 
 def _manifest_relations(data: Mapping[str, Any], source: str) -> Iterator[RelationSchema]:
@@ -123,13 +123,29 @@ def dbt_properties_relations(data: Mapping[str, Any], source: str) -> list[Relat
     return relations
 
 
-def _documented_columns(columns: object) -> tuple[str, ...]:
-    if isinstance(columns, Mapping):  # manifest.json: {name: {...}}
-        return tuple(str(name) for name in columns)
-    if not isinstance(columns, list):
+def _documented_columns(columns: object) -> tuple[SchemaField, ...]:
+    """Columns of dbt properties / ``manifest.json`` (``{name: {...}}``) or of a mapping file (names or objects).
+
+    ``data_type`` (or ``type``), ``description``, ``nullable``, and dbt's ``not_null`` / ``primary_key``
+    constraints and ``not_null`` tests are kept.
+    """
+    if not isinstance(columns, Mapping | list):
         return ()
-    names = (c.get("name") if isinstance(c, Mapping) else c for c in columns)
-    return tuple(str(name) for name in names if isinstance(name, str | int) and str(name))
+    found: list[SchemaField] = []
+    for entry in _entries(columns, plain=True):
+        name = entry.get("name")
+        if not isinstance(name, str | int) or not str(name):
+            continue
+        constraints = {_text(c.get("type")).lower() for c in _mappings(entry.get("constraints"))}
+        tests = {_test_name(t) for key in ("data_tests", "tests") for t in _list(entry.get(key))}
+        primary_key = "primary_key" in constraints
+        nullable = entry.get("nullable")
+        not_null = primary_key or "not_null" in constraints or "not_null" in tests or nullable is False
+        found.append(SchemaField(
+            str(name), _text(entry.get("data_type") or entry.get("type")),
+            False if not_null else (True if nullable is True else None), primary_key, _text(entry.get("description")),
+        ))  # fmt: skip
+    return tuple(found)
 
 
 def mapping_relations(data: object, source: str, origin: SchemaOrigin = SchemaOrigin.DECLARED) -> list[RelationSchema]:
@@ -138,7 +154,7 @@ def mapping_relations(data: object, source: str, origin: SchemaOrigin = SchemaOr
         data = data["tables"]
     if isinstance(data, list):  # [{name: t, columns: [...]}, ...]
         return [
-            RelationSchema(str(item["name"]), _documented_columns(item.get("columns")), origin, source)
+            _relation(str(item["name"]), _documented_columns(item.get("columns")), origin, source)
             for item in _mappings(data)
             if item.get("name")
         ]
@@ -153,9 +169,10 @@ def _walk_mapping(
     for key, value in data.items():
         name = (*prefix, str(key))
         if isinstance(value, list):
-            yield RelationSchema(".".join(name), _documented_columns(value), origin, source)
+            yield _relation(".".join(name), _documented_columns(value), origin, source)
         elif isinstance(value, Mapping) and value and all(_is_type(v) for v in value.values()):
-            yield RelationSchema(".".join(name), tuple(str(column) for column in value), origin, source)
+            fields = tuple(SchemaField(str(column), _text(kind)) for column, kind in value.items())
+            yield _relation(".".join(name), fields, origin, source)
         elif isinstance(value, Mapping) and len(name) < 4:
             yield from _walk_mapping(value, name, origin, source)
 
@@ -171,16 +188,22 @@ def information_schema_relations(text: str, source: str) -> list[RelationSchema]
     fields = {name.strip().lower(): name for name in reader.fieldnames or ()}
     if "table_name" not in fields or "column_name" not in fields:
         raise SchemaFormatError("CSV needs table_name and column_name columns")
-    columns: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    columns: dict[str, list[tuple[int, SchemaField]]] = defaultdict(list)
+
+    def value(row: Mapping[str, str], *keys: str) -> str:
+        return next((row.get(fields[key]) or "" for key in keys if key in fields), "").strip()
+
     for row_number, row in enumerate(reader):
         parts = [row.get(fields[key], "") for key in _INFO_SCHEMA_TABLE if key in fields]
         name = _join(*parts)
-        column = (row.get(fields["column_name"]) or "").strip()
+        column = value(row, "column_name")
         if name and column:
-            position = _int(row.get(fields.get("ordinal_position", ""), ""), default=row_number)
-            columns[name].append((position, column))
+            position = _int(value(row, "ordinal_position"), default=row_number)
+            nullable = {"yes": True, "no": False}.get(value(row, "is_nullable").lower())
+            description = value(row, "column_comment", "comment", "description")
+            columns[name].append((position, SchemaField(column, value(row, "data_type"), nullable, False, description)))
     return [
-        RelationSchema(name, tuple(c for _, c in sorted(values)), SchemaOrigin.DECLARED, source)
+        _relation(name, tuple(f for _, f in sorted(values, key=lambda v: v[0])), SchemaOrigin.DECLARED, source)
         for name, values in columns.items()
     ]
 
@@ -188,18 +211,46 @@ def information_schema_relations(text: str, source: str) -> list[RelationSchema]
 def csv_header_relation(name: str, text: str, source: str) -> RelationSchema | None:
     """The header row of a CSV file as a relation (dbt seeds)."""
     first = next(csv.reader(io.StringIO(text.split("\n", 1)[0])), [])
-    columns = tuple(c.strip() for c in first if c.strip())
-    return RelationSchema(name, columns, SchemaOrigin.DECLARED, source) if columns else None
+    fields = tuple(SchemaField(c.strip()) for c in first if c.strip())
+    return _relation(name, fields, SchemaOrigin.DECLARED, source) if fields else None
 
 
 # ------------------------------------------------------------------ helpers
 def _relations(
-    names: Iterable[object], columns: tuple[str, ...], origin: SchemaOrigin, source: str
+    names: Iterable[object], fields: tuple[SchemaField, ...], origin: SchemaOrigin, source: str
 ) -> Iterator[RelationSchema]:
-    if not columns:
+    if not fields:
         return
     for name in dict.fromkeys(n for n in names if isinstance(n, str) and n):
-        yield RelationSchema(name, columns, origin, source)
+        yield _relation(name, fields, origin, source)
+
+
+def _relation(name: str, fields: tuple[SchemaField, ...], origin: SchemaOrigin, source: str) -> RelationSchema:
+    return RelationSchema(name, tuple(f.name for f in fields), origin, source, fields)
+
+
+def _entries(columns: object, *, plain: bool = False) -> list[Mapping[str, Any]]:
+    """Column objects of ``{name: {...}}`` or ``[{name: ...}, ...]``; with ``plain``, also ``[name, ...]``."""
+    if isinstance(columns, Mapping):
+        return [{"name": key, **(value if isinstance(value, Mapping) else {})} for key, value in columns.items()]
+    if not isinstance(columns, list):
+        return []
+    return [c if isinstance(c, Mapping) else {"name": c} for c in columns if isinstance(c, Mapping) or plain]
+
+
+def _test_name(test: object) -> str:
+    """``not_null`` of a dbt test written ``not_null`` or ``{not_null: {...}}``."""
+    if isinstance(test, Mapping):
+        return str(next(iter(test), ""))
+    return str(test)
+
+
+def _list(value: object) -> list[object]:
+    return value if isinstance(value, list) else []
+
+
+def _text(value: object) -> str:
+    return "" if value is None or isinstance(value, Mapping | list) else str(value).strip()
 
 
 def _logical_name(unique_id: str) -> str | None:

@@ -67,7 +67,13 @@ class SqlSchemaProvider(SchemaProvider):
         for definition in self._analyzer.definitions(content):
             if definition.columns:
                 facts.relations.append(
-                    RelationSchema(definition.name, definition.columns, SchemaOrigin.DECLARED, file.relative_path)
+                    RelationSchema(
+                        definition.name,
+                        definition.columns,
+                        SchemaOrigin.DECLARED,
+                        file.relative_path,
+                        definition.fields,
+                    )
                 )
             elif definition.query is not None:
                 facts.definitions.append(definition)
@@ -178,7 +184,7 @@ def read_schema_file(path: Path, *, origin_label: str | None = None) -> list[Rel
         return information_schema_relations(text if suffix == ".csv" else text.replace("\t", ","), label)
     if suffix == ".sql":
         return [
-            RelationSchema(d.name, d.columns, SchemaOrigin.DECLARED, label)
+            RelationSchema(d.name, d.columns, SchemaOrigin.DECLARED, label, d.fields)
             for d in SqlAnalyzer().definitions(text)
             if d.columns
         ]

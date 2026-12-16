@@ -27,6 +27,7 @@ from sqlglot.errors import ErrorLevel, SqlglotError
 from lineage_scanner.analysis.sql.catalog import SchemaLookup
 from lineage_scanner.analysis.sql.columns import ColumnLineageResolver, SqlColumnLineage, table_name
 from lineage_scanner.analysis.sql.templating import TemplateInfo, render_template
+from lineage_scanner.domain.models import SchemaField
 from lineage_scanner.domain.naming import normalize_table_name
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
@@ -105,6 +106,8 @@ class RelationDefinition:
     query: exp.Query | None = None
     dialect: str | None = None
     dependencies: tuple[str, ...] = ()
+    fields: tuple[SchemaField, ...] = ()
+    """Types, ``NOT NULL``, primary keys and comments of the declared columns."""
 
 
 class SqlAnalyzer:
@@ -167,7 +170,10 @@ class SqlAnalyzer:
             if shape is None or name is None:
                 continue
             query = shape.queries[0] if shape.queries else None
-            definitions.append(RelationDefinition(name, shape.target_columns, query, dialect, _dependencies(query)))
+            fields = _declared_fields(expression, dialect) if isinstance(expression, exp.Create) else ()
+            definitions.append(
+                RelationDefinition(name, shape.target_columns, query, dialect, _dependencies(query), fields)
+            )
         return definitions
 
     def query_definition(self, name: str, sql: str) -> RelationDefinition | None:
@@ -399,6 +405,36 @@ def _maybe(table: exp.Table | None) -> tuple[exp.Table, ...]:
 
 def _is_identifier_table(node: exp.Expr | None) -> bool:
     return isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
+
+
+def _declared_fields(create: exp.Create, dialect: str | None) -> tuple[SchemaField, ...]:
+    """The column definitions of ``CREATE TABLE t (...)``: type, nullability, primary key, comment."""
+    schema = create.this
+    if not isinstance(schema, exp.Schema):
+        return ()
+    keys = {
+        identifier.name.lower()
+        for key in schema.find_all(exp.PrimaryKey)
+        for identifier in key.expressions
+        if isinstance(identifier, exp.Identifier | exp.Column | exp.Ordered)
+    }
+    fields: list[SchemaField] = []
+    for column in schema.expressions:
+        if not isinstance(column, exp.ColumnDef) or not column.name:
+            continue
+        kind = column.args.get("kind")
+        nullable: bool | None = None
+        primary_key, description = column.name.lower() in keys, ""
+        for constraint in column.constraints:
+            if isinstance(constraint.kind, exp.NotNullColumnConstraint):
+                nullable = bool(constraint.kind.args.get("allow_null"))
+            elif isinstance(constraint.kind, exp.PrimaryKeyColumnConstraint):
+                primary_key = True
+            elif isinstance(constraint.kind, exp.CommentColumnConstraint):
+                description = constraint.kind.this.name
+        data_type = kind.sql(dialect=dialect) if isinstance(kind, exp.DataType) else ""
+        fields.append(SchemaField(column.name, data_type, False if primary_key else nullable, primary_key, description))
+    return tuple(fields)
 
 
 def _dependencies(query: exp.Query | None) -> tuple[str, ...]:

@@ -99,11 +99,15 @@ classDiagram
   class Access { dataset; mode; job; location; detector; confidence; evidence; attributes }
   class Flow { source; target; job; location; detector; confidence; columns }
   class ColumnMapping { target_column; source_column; transformation; is_dataset_level }
+  class DatasetSchema { dataset; fields; source; detector; merged() }
+  class SchemaField { name; data_type; nullable; primary_key; description; completed() }
   Access --> Dataset
   Access --> Job
   Flow --> Dataset : source
   Flow --> Dataset : target
   Flow --> ColumnMapping
+  DatasetSchema --> Dataset
+  DatasetSchema --> SchemaField
 ```
 
 * `Dataset` identity is `(namespace, name)` only - the same S3 object seen by Terraform and by Python collapses
@@ -124,6 +128,10 @@ classDiagram
 * `ColumnMapping.transformation` is an OpenLineage subtype; `TransformationType.lineage_type` gives `DIRECT` or
   `INDIRECT`. A mapping whose `target_column` is `DATASET_LEVEL` (empty) affects the whole target (filters,
   joins, grouping, sorting) and maps onto the facet's `dataset` list.
+* A `DatasetSchema` is what a schema declares about a dataset's fields: the columns of a table, the attributes of
+  an API endpoint or a message. `SchemaField.completed` fills what a field leaves unsaid from another declaration
+  of it, and `merge_fields` completes a list of fields with another one, so declarations of one dataset in several
+  sources add up; `LineageGraph.schemas` holds one per dataset (ADR-37).
 
 ## Code analysis pipeline
 
@@ -285,7 +293,14 @@ flowchart LR
 2. **Resolve.** Definitions are processed in dependency order (`graphlib`), each one's output columns computed
    with the catalog built so far, so `SELECT *` expands through chains of views and models. A few extra passes
    cover dependencies that only match after name normalisation.
-3. **Look up.** Names match exactly, then by a *unique* suffix. For each query, `sqlglot_mapping` builds a
+3. **Details.** A `RelationSchema` carries `fields` (`SchemaField`s) next to its column names: types, nullability,
+   primary keys and descriptions as DDL (`_declared_fields` reads sqlglot's `ColumnDef`s and table-level
+   `PRIMARY KEY`s), dbt artifacts and properties, mapping files, `information_schema` and infrastructure tables
+   (`TableDefinition.fields`) write them. When a less trusted relation of a known table is added, it does not
+   replace the columns but completes their details, so the catalog unites what every source says about a column.
+   Details do not enter the catalog's fingerprint: they change no lineage, so no cached result. After the scan,
+   `SchemaCatalog.dataset_schemas` gives the tables of the graph their fields (`LineageGraph.with_schemas`).
+4. **Look up.** Names match exactly, then by a *unique* suffix. For each query, `sqlglot_mapping` builds a
    sqlglot schema keyed by the table names *as written in the query*, padded with a placeholder to a uniform
    depth (sqlglot rejects mixed `t` / `db.t` nesting); columns the query qualifies with a table's alias are
    added, which completes partial (documented) schemas.
@@ -391,7 +406,20 @@ data models. `_steps` groups jobs into processes (a workflow's tasks in dependen
 and the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
 one mapping per step, column and usage - a column feeding several targets gets a step per target - before the
 columns are derived from them. `tests/entitix_import.py` models Entitix's import rules so the tests can check that
-nothing is skipped or rejected.
+nothing is skipped or rejected. `_columns` writes the declared fields of an entity first, in their order and with
+their details (data types cut to Entitix's 100 characters), then the other columns of its mappings, then `*`.
+
+## API and message payloads
+
+`analysis/payloads.py` reads the fields of a payload (ADR-38). `JsonSchemas` wraps one document and follows its
+local `$ref` pointers (cycles end at a fixed depth); `fields` takes the top-level properties - of the items, for an
+array - with `allOf` parts merged and `oneOf` / `anyOf` alternatives united, and `type_of` writes a property's type
+as Entitix's OpenAPI harvest does. `avro_fields` does the same for Avro records (logical types, unions with
+`null`), and `message_fields` picks one or the other for an AsyncAPI message (`schemaFormat`, AsyncAPI 3
+multi-format schemas, `oneOf` messages). `ApiSpecExtractor` attaches the fields of each path (what `GET` returns,
+then what the other operations are sent and return) and each channel (the payloads of its messages) to its
+dataset as a `DatasetSchema` of the `ExtractionResult`; the graph builder merges the schemas of a dataset found in
+several documents.
 
 ## Concurrency
 

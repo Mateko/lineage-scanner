@@ -14,7 +14,7 @@ from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import SourceFile
 from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.cloud import cloud_dataset
-from lineage_scanner.domain.models import UNIT_ATTRIBUTE, DatasetKind, Job
+from lineage_scanner.domain.models import UNIT_ATTRIBUTE, DatasetKind, Job, SchemaField
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.pipeline.scanner import Scanner
 from lineage_scanner.schemas import InfrastructureSchemaProvider
@@ -128,8 +128,10 @@ SNOWFLAKE_TF = dedent("""
       schema   = "RAW"
       name     = "FILLS"
       column {
-        name = "FILL_ID"
-        type = "NUMBER"
+        name     = "FILL_ID"
+        type     = "NUMBER(38,0)"
+        nullable = false
+        comment  = "Fill of an order"
       }
     }
     resource "snowflake_dynamic_table" "agg" {
@@ -158,7 +160,7 @@ CLOUDFORMATION = dedent(f'''
             Name: ticks
             StorageDescriptor:
               Location: s3://lake/ticks/
-              Columns: [{{Name: symbol, Type: string}}, {{Name: px, Type: double}}]
+              Columns: [{{Name: symbol, Type: string, Comment: Ticker}}, {{Name: px, Type: double}}]
             PartitionKeys: [{{Name: dt, Type: string}}]
       AvgPx:
         Type: AWS::Glue::Table
@@ -176,7 +178,7 @@ CLOUDFORMATION = dedent(f'''
           OpenTableFormat: ICEBERG
           IcebergMetadata:
             IcebergSchema:
-              SchemaFieldList: [{{Name: book, Type: string}}, {{Name: qty, Type: long}}]
+              SchemaFieldList: [{{Name: book, Type: string, Required: true}}, {{Name: qty, Type: long}}]
 ''')
 KUBERNETES = dedent("""
     apiVersion: bigquery.cnrm.cloud.google.com/v1beta1
@@ -224,7 +226,13 @@ KUBERNETES = dedent("""
 def _repo(root: Path) -> Path:
     files = {
         "infra/bq/main.tf": BIGQUERY_TF,
-        "infra/bq/schemas/trades.json": json.dumps([{"name": "trade_id"}, {"name": "px"}, {"name": "qty"}]),
+        "infra/bq/schemas/trades.json": json.dumps(
+            [
+                {"name": "trade_id", "type": "STRING", "mode": "REQUIRED", "description": "Exchange trade id"},
+                {"name": "px", "type": "NUMERIC"},
+                {"name": "qty", "type": "INT64", "mode": "REPEATED"},
+            ]
+        ),
         "infra/glue/main.tf": GLUE_TF,
         "infra/snowflake/main.tf": SNOWFLAKE_TF,
         "infra/cfn/template.yaml": CLOUDFORMATION,
@@ -240,7 +248,10 @@ def _repo(root: Path) -> Path:
 
 
 def test_glue_views_and_legacy_bigquery_sql() -> None:
-    assert glue_view(PRESTO_VIEW) == (_PRESTO["originalSql"], ("symbol", "avg_px"))
+    assert glue_view(PRESTO_VIEW) == (
+        _PRESTO["originalSql"],
+        (SchemaField("symbol", "varchar"), SchemaField("avg_px", "double")),
+    )
     assert glue_view("/* Presto View: not base64! */") == ("", ())
     assert glue_view("SELECT a FROM t", "SELECT `t`.`a` FROM `db`.`t`") == ("SELECT `t`.`a` FROM `db`.`t`", ())
     assert bigquery_sql("SELECT a FROM [p:d.t] JOIN [d.u] USING (k)", legacy=True) == (
@@ -347,6 +358,27 @@ def test_schema_catalog_from_infrastructure(tmp_path: Path) -> None:
     for name, columns in expected.items():
         relation = catalog.lookup(name)
         assert (relation.columns if relation is not None else None) == columns, name
+
+
+def test_infrastructure_declares_column_types_nullability_and_comments(tmp_path: Path) -> None:
+    catalog = Scanner(ScanConfig(load_plugins=False, workers=1)).scan(_repo(tmp_path)).catalog
+
+    def fields(name: str) -> list[tuple[str, str, bool | None, str]]:
+        relation = catalog.lookup(name)
+        assert relation is not None, name
+        return [(f.name, f.data_type, f.nullable, f.description) for f in relation.fields]
+
+    assert fields("mart.trades") == [
+        ("trade_id", "STRING", False, "Exchange trade id"), ("px", "NUMERIC", True, ""),
+        ("qty", "ARRAY<INT64>", True, ""),
+    ]  # fmt: skip
+    assert fields("quant.raw.fills") == [("fill_id", "NUMBER(38,0)", False, "Fill of an order")]
+    assert fields("risk.positions") == [("book", "string", False, ""), ("qty", "long", None, "")]
+    assert fields("lake.avg_px") == [("symbol", "varchar", None, ""), ("avg_px", "double", None, "")]
+    assert fields("lake.fills") == [("fill_id", "bigint", None, ""), ("dt", "string", None, "")]
+    ticks = fields("lake.ticks")  # Terraform and CloudFormation declare it: one completes the other
+    assert ticks == [("symbol", "string", None, "Ticker"), ("px", "double", None, ""), ("dt", "string", None, "")]
+    assert fields("mart.trades_enriched") == [], "a view inferred from its query declares no types"
 
 
 def test_schema_inputs_name_the_files_terraform_reads(tmp_path: Path) -> None:

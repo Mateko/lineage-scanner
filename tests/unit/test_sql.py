@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from lineage_scanner.analysis.sql import SqlAnalyzer, looks_like_sql, render_template
-from lineage_scanner.domain.models import TransformationType
+from lineage_scanner.domain.models import SchemaField, TransformationType
 
 analyzer = SqlAnalyzer()
 
@@ -85,6 +85,24 @@ def test_ddl_is_not_data_write() -> None:
     assert create.targets == ("t",)
     assert create.target_columns == ("a", "b")
     assert create.writes_data is False
+
+
+def test_ddl_declares_column_types_keys_nullability_and_comments() -> None:
+    table, keyed, view = analyzer.definitions(
+        "CREATE TABLE mart.t (id BIGINT PRIMARY KEY, d DATE NOT NULL, desk VARCHAR(64) NOT NULL COMMENT 'Desk code',"
+        " pnl NUMERIC(18, 2), n INTEGER NULL, PRIMARY KEY (d, desk));"
+        "CREATE TABLE u (a INT, b TEXT, CONSTRAINT pk_u PRIMARY KEY (a));"
+        "CREATE VIEW v AS SELECT id FROM mart.t;"
+    )
+    assert table.fields == (
+        SchemaField("id", "BIGINT", False, True),
+        SchemaField("d", "DATE", False, True),
+        SchemaField("desk", "VARCHAR(64)", False, True, "Desk code"),
+        SchemaField("pnl", "DECIMAL(18, 2)"),
+        SchemaField("n", "INT", True),
+    )
+    assert keyed.fields == (SchemaField("a", "INT", False, True), SchemaField("b", "TEXT"))
+    assert view.fields == (), "a view declares no types: its columns come from its query"
 
 
 def test_dbt_templating() -> None:

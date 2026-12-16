@@ -12,6 +12,7 @@ from lineage_scanner.analysis.sql import RelationSchema, SchemaCatalog, SchemaOr
 from lineage_scanner.analysis.sql.catalog import PLACEHOLDER, sqlglot_mapping
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery
+from lineage_scanner.domain.models import Dataset, DatasetKind, SchemaField
 from lineage_scanner.pipeline.scanner import Scanner
 from lineage_scanner.schemas import SchemaCollector, SchemaFormatError, read_schema_file
 from lineage_scanner.schemas.formats import (
@@ -52,6 +53,31 @@ def test_more_trustworthy_origin_wins_regardless_of_order() -> None:
         assert relation is not None and relation.columns == ("a", "b")
 
 
+def test_catalog_completes_the_column_details_of_one_source_with_another() -> None:
+    ddl = RelationSchema("mart.pnl", ("day", "pnl"), SchemaOrigin.DECLARED, "ddl.sql",
+                         (SchemaField("DAY", "DATE", False), SchemaField("pnl", "DECIMAL(18, 2)")))  # fmt: skip
+    docs = RelationSchema("mart.pnl", ("pnl", "day", "desk"), SchemaOrigin.DOCUMENTED, "schema.yml",
+                          (SchemaField("pnl", description="Daily P&L"), SchemaField("desk", "TEXT")))  # fmt: skip
+    for relations in ([ddl, docs], [docs, ddl]):
+        relation = SchemaCatalog(relations).lookup("pnl")
+        assert relation is not None and relation.columns == ("day", "pnl"), "the declared columns win"
+        assert relation.fields == (
+            SchemaField("day", "DATE", False),
+            SchemaField("pnl", "DECIMAL(18, 2)", description="Daily P&L"),
+        )
+    catalog = SchemaCatalog([ddl, RelationSchema("raw.t", ("a",))])
+    pnl, raw, api = (Dataset("warehouse", n, k) for n, k in
+                     [("mart.pnl", DatasetKind.TABLE), ("raw.t", DatasetKind.TABLE), ("pnl", DatasetKind.API)])  # fmt: skip
+    schemas = {s.dataset.id: s for s in catalog.dataset_schemas([pnl, raw, api])}
+    assert set(schemas) == {pnl.id, raw.id}, "only tables are looked up"
+    assert schemas[pnl.id].detector == "schema.declared" and schemas[pnl.id].source == "ddl.sql"
+    assert schemas[raw.id].fields == (SchemaField("a"),), "a column with no details is still a field"
+    plain = SchemaCatalog(
+        [RelationSchema("mart.pnl", ("day", "pnl"), SchemaOrigin.DECLARED), RelationSchema("raw.t", ("a",))]
+    )
+    assert catalog.fingerprint == plain.fingerprint, "column details do not change lineage, nor cached results"
+
+
 def test_catalog_pickles_and_fingerprints() -> None:
     catalog = SchemaCatalog([RelationSchema("raw.trades", ("a", "b"))])
     restored = pickle.loads(pickle.dumps(catalog))
@@ -83,11 +109,46 @@ def test_dbt_catalog_mapping_and_list_columns() -> None:
             "source.proj.oms.fills": {"metadata": {"schema": "OMS", "name": "FILLS"}, "columns": [{"name": "QTY"}]}
         },
     }
-    relations = {(r.name, r.columns, r.origin) for r in dbt_artifact_relations(data, "catalog.json")}
+    found = dbt_artifact_relations(data, "catalog.json")
+    relations = {(r.name, r.columns, r.origin) for r in found}
     assert ("PROD.MART.FCT_PNL", ("DAY", "PNL"), SchemaOrigin.CATALOG) in relations
     assert ("fct_pnl", ("DAY", "PNL"), SchemaOrigin.CATALOG) in relations
     assert ("dim_desk", ("ID",), SchemaOrigin.CATALOG) in relations
     assert ("oms.fills", ("QTY",), SchemaOrigin.CATALOG) in relations
+
+
+def test_dbt_catalog_keeps_warehouse_types_and_comments() -> None:
+    data = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/catalog/v1.json"},
+        "nodes": {"model.p.pnl": {"metadata": {"schema": "mart", "name": "pnl"}, "columns": {
+            "day": {"index": 1, "name": "day", "type": "DATE", "comment": None},
+            "pnl": {"index": 2, "name": "pnl", "type": "NUMBER(18,2)", "comment": "Daily P&L"},
+        }}},
+    }  # fmt: skip
+    (relation, _) = dbt_artifact_relations(data, "catalog.json")
+    assert relation.fields == (SchemaField("day", "DATE"), SchemaField("pnl", "NUMBER(18,2)", description="Daily P&L"))
+
+
+def test_dbt_documentation_gives_types_descriptions_and_not_null() -> None:
+    data = {"version": 2, "models": [{"name": "fct", "columns": [
+        {"name": "id", "data_type": "bigint", "constraints": [{"type": "primary_key"}]},
+        {"name": "desk", "description": "Desk code", "data_tests": ["not_null", {"accepted_values": {}}]},
+        {"name": "region", "tests": [{"not_null": {"config": {}}}]},
+        {"name": "note", "constraints": [{"type": "check", "expression": "len(note) < 9"}]},
+    ]}]}  # fmt: skip
+    (relation,) = dbt_properties_relations(data, "schema.yml")
+    assert relation.fields == (
+        SchemaField("id", "bigint", False, True),
+        SchemaField("desk", "", False, description="Desk code"),
+        SchemaField("region", "", False),
+        SchemaField("note"),
+    )
+    manifest = {
+        "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+        "nodes": {"model.p.m": {"resource_type": "model", "name": "m", "columns": {
+            "a": {"name": "a", "data_type": "text", "description": "A", "constraints": [{"type": "not_null"}]}}}},
+    }  # fmt: skip
+    assert dbt_artifact_relations(manifest, "manifest.json")[0].fields == (SchemaField("a", "text", False, False, "A"),)
 
 
 def test_dbt_manifest_relations() -> None:
@@ -133,6 +194,24 @@ def test_mapping_shapes(data: object) -> None:
 def test_mapping_rejects_scalars() -> None:
     with pytest.raises(SchemaFormatError):
         mapping_relations("nope", "s")
+
+
+def test_mapping_and_information_schema_types() -> None:
+    (typed,) = mapping_relations({"raw": {"trades": {"qty": "INT", "sym": "TEXT"}}}, "m.yml")
+    assert typed.fields == (SchemaField("qty", "INT"), SchemaField("sym", "TEXT"))
+    (listed,) = mapping_relations(
+        {"tables": [{"name": "t", "columns": ["a", {"name": "b", "type": "INT", "nullable": False}]}]}, "m.yml"
+    )
+    assert listed.fields == (SchemaField("a"), SchemaField("b", "INT", False))
+    text = (
+        "table_schema,table_name,column_name,ordinal_position,data_type,is_nullable,column_comment\n"
+        "raw,trades,qty,2,integer,YES,Quantity\nraw,trades,sym,1,text,NO,\n"
+    )
+    (relation,) = information_schema_relations(text, "cols.csv")
+    assert relation.fields == (
+        SchemaField("sym", "text", False),
+        SchemaField("qty", "integer", True, False, "Quantity"),
+    )
 
 
 def test_information_schema_csv_and_seed_header() -> None:

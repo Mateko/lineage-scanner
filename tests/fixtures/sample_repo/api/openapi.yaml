@@ -8,6 +8,69 @@ paths:
   /positions/{account}:
     get:
       operationId: getPositions
+      responses:
+        "200":
+          description: Positions of the account
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Position"
   /orders:
     post:
       operationId: createOrder
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Order"
+      responses:
+        "201":
+          description: The accepted order
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Order"
+                  - type: object
+                    required: [order_id]
+                    properties:
+                      order_id:
+                        type: string
+                        format: uuid
+                      accepted_at:
+                        type: string
+                        format: date-time
+components:
+  schemas:
+    Position:
+      type: object
+      required: [account, symbol, quantity]
+      properties:
+        account:
+          type: string
+          maxLength: 32
+        symbol:
+          type: string
+          description: Exchange ticker
+        quantity:
+          type: integer
+          format: int64
+        cost_basis:
+          type: number
+          nullable: true
+    Order:
+      type: object
+      required: [symbol, side, quantity]
+      properties:
+        symbol:
+          type: string
+        side:
+          type: string
+          enum: [BUY, SELL]
+        quantity:
+          type: integer
+          format: int64
+        limit_price:
+          type: number

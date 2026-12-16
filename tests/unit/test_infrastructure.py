@@ -18,9 +18,11 @@ from lineage_scanner.domain.models import (
     ColumnMapping,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     SourceLocation,
     TransformationType,
 )
@@ -103,12 +105,30 @@ def _graph():  # type: ignore[no-untyped-def]
     return LineageGraphBuilder().add(result).build()
 
 
+def _described():  # type: ignore[no-untyped-def]
+    """:func:`_graph` with the schemas of both datasets: a table's columns and the output's fields."""
+    raw = Dataset("warehouse", "raw.trades", DatasetKind.TABLE)
+    out = Dataset("s3://lake", "pnl.parquet", DatasetKind.OBJECT_STORE)
+    return _graph().with_schemas([
+        DatasetSchema(raw, (SchemaField("qty", "BIGINT", False, True, "Traded quantity"), SchemaField("px")),
+                      "ddl.sql", "schema.declared"),
+        DatasetSchema(out, (SchemaField("desk", "string"),), "pnl.avsc", "test"),
+    ])  # fmt: skip
+
+
 def test_json_roundtrip() -> None:
-    graph = _graph()
-    restored = graph_from_dict(json.loads(json.dumps(graph_to_dict(graph))))
+    graph = _described()
+    data = json.loads(json.dumps(graph_to_dict(graph)))
+    restored = graph_from_dict(data)
     assert restored.datasets == graph.datasets
     assert restored.flows == graph.flows
     assert restored.accesses == graph.accesses
+    assert restored.schemas == graph.schemas
+    (_, raw) = data["schemas"]  # by dataset id
+    assert raw == {"dataset": "warehouse://raw.trades", "source": "ddl.sql", "detector": "schema.declared",
+                   "fields": [{"name": "qty", "type": "BIGINT", "nullable": False, "primary_key": True,
+                               "description": "Traded quantity"}, {"name": "px", "type": ""}]}  # fmt: skip
+    assert graph_from_dict({k: v for k, v in data.items() if k != "schemas"}).schemas == {}, "1.1 documents load"
 
 
 def test_every_exporter_renders() -> None:
@@ -137,6 +157,17 @@ def test_openlineage_events() -> None:
                                            "masking": False}  # fmt: skip
     again = json.loads(exporter.render(_graph(), context).splitlines()[0])
     assert again["run"]["runId"] == event["run"]["runId"], "runId must be deterministic"
+
+
+def test_openlineage_schema_facets_carry_types_and_descriptions() -> None:
+    context = ExportContext(generated_at="2026-01-01T00:00:00+00:00")
+    (event,) = [json.loads(line) for line in get_exporter("openlineage").render(_described(), context).splitlines()]
+    assert event["inputs"][0]["facets"]["schema"]["fields"] == [
+        {"name": "qty", "type": "BIGINT", "description": "Traded quantity"}, {"name": "px"},
+    ]  # fmt: skip
+    output = event["outputs"][0]["facets"]
+    assert output["schema"]["fields"] == [{"name": "desk", "type": "string"}, {"name": "pnl"}], "then lineage fields"
+    assert set(output) == {"schema", "columnLineage"}
 
 
 def test_html_escapes_script_injection() -> None:

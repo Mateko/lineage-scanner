@@ -159,7 +159,7 @@ flowchart LR
 | `https://fx.rates-provider.com/latest` | api | read | services/positions/main.go:13 | 0.90 |
 | `https://md.exchange-feed.io/` | api | reference | services/marketdata/client.ts:5 | 0.90 |
 | `https://md.exchange-feed.io/v1/quotes/{symbol}` | api | read | services/marketdata/client.ts:9 | 0.90 |
-| `https://positions.quant.internal/api/orders` | api | reference | api/openapi.yaml:11 | 0.90 |
+| `https://positions.quant.internal/api/orders` | api | reference | api/openapi.yaml:20 | 0.90 |
 | `https://positions.quant.internal/api/positions/{account}` | api | reference | api/openapi.yaml:8 | 0.90 |
 | `bigquery://research_prod` | database | reference | infra/bigquery.tf:5 | 0.90 |
 | `database://pg.research.internal` | database | reference | research/factor_model.R:4 | 0.90 |

@@ -7,8 +7,11 @@ only what is new. The scan becomes:
 * a system and a data model named after the scanned project (``systems``, ``projects``);
 * an entity per dataset (``entities``), typed by its kind: a table by its SQL name (by its URI when two systems
   have a table of that name), anything else by its URI; a data store per namespace (``data_sources``);
-* the columns its column lineage names (``columns``). Entitix draws lineage between columns, so a dataset whose
-  flows or uses are known only as a whole gets the column :data:`WHOLE`;
+* its columns (``columns``): the fields a schema declares - the columns of a table (DDL, dbt, warehouse catalog,
+  infrastructure), the attributes of an API endpoint or a message (OpenAPI, AsyncAPI) - in their order, with
+  their types, nullability, primary keys and descriptions, then the other columns its column lineage names.
+  Entitix draws lineage between columns, so a dataset whose flows or uses are known only as a whole gets the
+  column :data:`WHOLE`;
 * a process per job (``processes``): the tasks of a workflow (an Airflow DAG, a Dagster or Prefect workflow, a
   Step Functions state machine) are its steps in dependency order, any other job is a process of one step;
 * what each step does with columns (``mappings``): ``READ`` of a source column into its target column, ``READ`` of
@@ -34,14 +37,24 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.domain.models import Access, AccessMode, Dataset, DatasetKind, Flow, Job
+from lineage_scanner.domain.models import (
+    Access,
+    AccessMode,
+    Dataset,
+    DatasetKind,
+    DatasetSchema,
+    Flow,
+    Job,
+    SchemaField,
+)
 from lineage_scanner.exporters.base import ExportContext, Exporter, inventory
 
 WHOLE: Final = "*"
 """The column that stands for a whole dataset."""
 UNKNOWN_TYPE: Final = "UNKNOWN"
-"""Data type of the columns (Entitix requires one; the scan reads code, not schemas with types)."""
+"""Data type of a column no schema types (Entitix requires one)."""
 _MAX_NAME: Final = 255  # Entitix names are VARCHAR(255)
+_MAX_DATA_TYPE: Final = 100  # and data types VARCHAR(100)
 _ENTITY_TYPES: Final = {
     DatasetKind.TABLE: "TABLE",
     DatasetKind.FILE: "FILE",
@@ -120,11 +133,11 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
     names = _entity_names(datasets)
     steps = _steps(graph.jobs.values())
     mappings = _one_target_per_use(_mappings(graph, names, steps))
-    columns: dict[str, set[str]] = defaultdict(set)
+    used: dict[str, set[str]] = defaultdict(set)  # by entity: the columns the mappings name
     for mapping in mappings:
-        columns[mapping.source].add(mapping.source_column)
+        used[mapping.source].add(mapping.source_column)
         if mapping.target:
-            columns[mapping.target].add(mapping.target_column)
+            used[mapping.target].add(mapping.target_column)
 
     entities: list[Row] = []
     column_rows: list[Row] = []
@@ -137,20 +150,7 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
             "id": entity_id, "name": name, "entity_type": _entity_type(dataset),
             "description": f"{dataset.id}, {described}{where}", "project_id": 1, "project_ids": [1],
         })  # fmt: skip
-        column_rows.extend(
-            {
-                "entity_id": entity_id,
-                "schema": "",
-                "table_name": name,
-                "name": column,
-                "data_type": UNKNOWN_TYPE,
-                "is_primary_key": False,
-                "is_nullable": True,
-                "is_unique": False,
-                "description": "The whole dataset" if column == WHOLE else f"{described} in column lineage",
-            }
-            for column in sorted(columns.get(name, ()))
-        )
+        column_rows.extend(_columns(entity_id, name, graph.schemas.get(dataset.id), used[name], described))
     return {
         "systems": [
             {"id": 1, "name": project, "description": f"Code base scanned by lineage-scanner {context.version}"}
@@ -162,6 +162,25 @@ def entitix_document(graph: LineageGraph, context: ExportContext) -> dict[str, l
         "mappings": [mapping.row() for mapping in mappings],
         "data_sources": _data_sources(datasets, described),
     }
+
+
+def _columns(entity: int, name: str, schema: DatasetSchema | None, used: set[str], described: str) -> Iterator[Row]:
+    """The declared fields of an entity, then the other columns its mappings name, then :data:`WHOLE`."""
+    declared = {_name(f.name): f for f in schema.fields} if schema is not None else {}
+    lineage = sorted(c for c in used if c not in declared and c != WHOLE)
+    for column in (*declared, *lineage, *([WHOLE] if WHOLE in used else [])):
+        field = declared.get(column) or SchemaField(column)
+        if column == WHOLE:
+            description = "The whole dataset"
+        elif schema is not None and column in declared:
+            description = field.description or f"Declared in {schema.source}, {described}"
+        else:
+            description = f"{described} in column lineage"
+        yield {
+            "entity_id": entity, "schema": "", "table_name": name, "name": column,
+            "data_type": field.data_type[:_MAX_DATA_TYPE] or UNKNOWN_TYPE, "is_primary_key": field.primary_key,
+            "is_nullable": field.nullable is not False, "is_unique": False, "description": description,
+        }  # fmt: skip
 
 
 def _entity_names(datasets: Iterable[Dataset]) -> dict[str, str]:

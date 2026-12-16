@@ -13,16 +13,18 @@ from lineage_scanner.domain.models import (
     ColumnMapping,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     Diagnostic,
     Flow,
     Job,
+    SchemaField,
     Severity,
     SourceLocation,
     TransformationType,
     freeze_attributes,
 )
 
-SCHEMA_VERSION: Final = "1.1"  # 1.1: INDIRECT transformations, dataset-level mappings, task jobs
+SCHEMA_VERSION: Final = "1.2"  # 1.1: INDIRECT transformations, dataset-level mappings, task jobs; 1.2: schemas
 
 
 def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -80,6 +82,15 @@ def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None
             {"location": _location(d.location), "message": d.message, "severity": d.severity.value, "source": d.source}
             for d in graph.diagnostics
         ],
+        "schemas": [
+            {
+                "dataset": s.dataset.id,
+                "source": s.source,
+                "detector": s.detector,
+                "fields": [_field(f) for f in s.fields],
+            }
+            for s in graph.schemas.values()
+        ],
     }
 
 
@@ -133,6 +144,15 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
         )
         for item in data.get("diagnostics", [])
     ]
+    schemas = {
+        item["dataset"]: DatasetSchema(
+            datasets[item["dataset"]],
+            tuple(_parse_field(f) for f in item.get("fields", [])),
+            item.get("source", ""),
+            item.get("detector", ""),
+        )
+        for item in data.get("schemas", [])
+    }
     return LineageGraph(
         datasets=datasets,
         jobs=jobs,
@@ -140,11 +160,34 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
         flows=flows,
         diagnostics=diagnostics,
         files_scanned=int(data.get("stats", {}).get("files", 0)),
+        schemas=schemas,
     )
 
 
 def _dataset(dataset: Dataset) -> dict[str, str]:
     return {"namespace": dataset.namespace, "name": dataset.name, "kind": dataset.kind.value}
+
+
+def _field(item: SchemaField) -> dict[str, Any]:
+    found: dict[str, Any] = {"name": item.name, "type": item.data_type}
+    if item.nullable is not None:
+        found["nullable"] = item.nullable
+    if item.primary_key:
+        found["primary_key"] = True
+    if item.description:
+        found["description"] = item.description
+    return found
+
+
+def _parse_field(data: dict[str, Any]) -> SchemaField:
+    nullable = data.get("nullable")
+    return SchemaField(
+        str(data["name"]),
+        str(data.get("type") or ""),
+        None if nullable is None else bool(nullable),
+        bool(data.get("primary_key", False)),
+        str(data.get("description") or ""),
+    )
 
 
 def _location(location: SourceLocation) -> dict[str, Any]:

@@ -93,6 +93,7 @@ and transferable between worker processes.
   13). ~~Dagster IO managers~~ (0.2, see section 14).
   Remaining: JVM cross-module calls.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
+* ~~Column types, nullability, keys and descriptions; API and message payload fields.~~ (see section 16)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -561,3 +562,60 @@ foreign keys of the data model), and a change of Entitix's rule (the export has 
 have it). *Consequences:* no flow is lost; a column that gains a second target in a later scan moves to new steps
 while the old mapping stays (an import never deletes), so its flow is drawn twice, which impact analysis tolerates
 as it visits a column once.
+
+## 16. Columns and API attributes
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Entitix harvest of OpenAPI and Avro documents | An OpenAPI schema is a `REST_API` entity whose columns are its top-level properties, an Avro record a `KAFKA_TOPIC` entity whose columns are its fields. Types: `date` / `timestamp` for a `date` / `date-time` string, `bigint` for an `int64` integer, `integer`, `decimal` for a number, `boolean`, `array`, `object`, `varchar(n)` for a string of `maxLength` n, the schema's name for a `$ref`; Avro logical types `timestamp`, `date`, `decimal(p,s)`, `uuid`. A column is nullable unless the property is required (Avro: unless the type is a union with `null`). |
+| Entitix columns | `data_type` (100 characters), `is_nullable`, `is_primary_key`, `is_unique`, `description`; the import creates a column once per entity and name and skips it afterwards, so a later scan does not change the type of a column already imported. |
+| [OpenAPI 3.0 / 3.1](https://spec.openapis.org/oas/v3.1.0) | Payloads are the `schema` of a media type in `requestBody.content` and `responses.<code>.content`; request bodies, responses and parameters may be `$ref`s into `components`. `nullable: true` (3.0) became `type: [..., "null"]` (3.1). |
+| [Swagger 2.0](https://swagger.io/specification/v2/) | The request payload is the `schema` of the one `in: body` parameter (operation or path level, or a `$ref` into `parameters`), a response payload the response's `schema`; schemas live in `definitions`. |
+| [JSON Schema](https://json-schema.org/understanding-json-schema/reference/combining) | `allOf` - all subschemas apply (their properties add up, `required` too); `oneOf` / `anyOf` - one or some apply, so a property of one alternative is never required by the payload as a whole. |
+| [AsyncAPI 2.6](https://v2.asyncapi.com/docs/reference/specification/v2.6.0) and [3.0](https://www.asyncapi.com/docs/reference/specification/v3.0.0) | 2.x: a channel's `publish` / `subscribe` operation has a `message` (or `oneOf` messages) with a `payload` and a `schemaFormat` (JSON Schema by default, or Avro). 3.0: a channel has `messages`; a payload may be a Multi Format Schema Object (`schemaFormat` + `schema`). |
+| [Avro 1.11](https://avro.apache.org/docs/1.11.1/specification/) | A record has `fields` with `name`, `type`, `doc`; logical types annotate primitive types; a union lists types, `null` among them for an optional field. |
+| [dbt](https://docs.getdbt.com/reference/resource-properties/constraints) properties, `manifest.json`, `catalog.json` | Columns have `data_type` (required by model contracts), `description`, `constraints` (`not_null`, `primary_key`, `unique`, `check`, ...) and `data_tests` / `tests` (`not_null`, written as a name or as `{not_null: {...}}`). The catalog has the warehouse's `type`, `comment` and `index` of each column. |
+| sqlglot `ColumnDef` | A column definition holds its `kind` (a `DataType`, written in the dialect), and constraints: `NotNullColumnConstraint` (`allow_null` for an explicit `NULL`), `PrimaryKeyColumnConstraint`, `CommentColumnConstraint`; a table-level `PRIMARY KEY (a, b)` (possibly named by `CONSTRAINT`) lists the key columns. |
+| Infrastructure schemas | Glue `Column` (`Name`, `Type`, `Comment`), S3 Tables `SchemaField` (`Name`, `Type`, `Required`), BigQuery fields (`name`, `type`, `mode` `NULLABLE` / `REQUIRED` / `REPEATED`, `description`), Terraform `snowflake_table` and `databricks_sql_table` `column` blocks (`name`, `type`, `nullable`, `comment`), Athena view metadata (`name`, `type`). |
+| `information_schema.columns` | `data_type`, `is_nullable` (`YES` / `NO`), `ordinal_position`; comments are vendor columns (`column_comment` in MySQL). |
+| [OpenLineage `SchemaDatasetFacet`](https://openlineage.io/docs/spec/facets/dataset-facets/schema) | `fields` of `name`, `type` and `description` (and nested `fields`), for inputs and outputs alike. |
+
+Measured on the sample repository: of 98 entities, 7 get declared columns - 5 tables (DDL, Terraform BigQuery and
+Glue, dbt documentation of a model) and the 2 OpenAPI endpoints, whose payload fields were not in the export
+before - giving 137 columns (123 before), 21 of them typed and 10 not null. Imported through Entitix's own API into
+an empty organization, every row is created without an error (98 entities, 137 columns, 51 steps, 93 mappings, 80
+column flows), and the columns hold the types and nullability of their sources: `mart.daily_pnl.pnl`
+`DECIMAL(18, 2)`, `research_prod.signals.score` `FLOAT64`, `fct_positions.account` `varchar` not null (a dbt
+`not_null` test), the `REST_API` attribute `.../positions/{account}.quantity` `bigint` not null,
+`.../orders.accepted_at` `timestamp`. The import file grows from 129 KB to 135 KB, `lineage.json` from 124 KB to
+130 KB.
+
+### ADR-37: Fields of a dataset, completed across their sources
+*Context:* the catalog knew column names - all SQL lineage needs - and Entitix columns were `UNKNOWN`, though DDL,
+dbt, warehouse catalogs and infrastructure say much more, each a part: DDL types and keys, dbt descriptions and
+tests, catalog comments. *Decision:* `SchemaField` (name, data type, nullable or unknown, primary key, description)
+and `DatasetSchema` in the domain. A catalog relation carries its fields next to its column names; the most
+trusted source still decides the columns, and a less trusted one completes their details instead of being
+dropped. Details are kept as each source writes them (no normalisation of types across dialects), stay out of the
+catalog's fingerprint (they change no lineage, so no cached result) and reach the graph after the scan, for tables
+of the graph the catalog knows. Inferred views keep names only. *Consequences:* `lineage.json` gets `schemas`
+(report schema 1.2; 1.1 documents still load), OpenLineage `schema` facets get types and descriptions on inputs
+and outputs, Entitix entities get their columns in declared order with types, nullability and keys; a column no
+source types stays `UNKNOWN`.
+
+### ADR-38: Payload fields of API endpoints and messages, as Entitix harvests them
+*Context:* an endpoint or a topic was a dataset without attributes, while Entitix's own harvest of the same
+OpenAPI or Avro document gives it columns. *Decision:* the fields of an endpoint are the top-level properties of
+its payloads (what `GET` returns, then what the other operations are sent and return, successful responses only),
+and those of a channel the payloads of its messages, read through local `$ref`s, `allOf` (merged), `oneOf` /
+`anyOf` (united, never required) and arrays (their items); types follow Entitix's harvest, and so does
+nullability, except where the schema says more than `required`: a required property declared `nullable: true` or
+`type: [..., "null"]` (OpenAPI 3.1) is nullable, as its value may be null, where the harvest marks it not null.
+Rejected: an entity per component schema (that is what the harvest already does, and it does not say which
+endpoint carries it), nested fields as dotted columns (a payload's shape, not a flat table; the harvest keeps them
+as one field typed by its schema), and following `$ref`s into other files (reading files outside the document
+being extracted would make results depend on other files without the cache knowing). *Consequences:* endpoints
+and topics found in a repository import with the attributes Entitix would harvest, so the two meet on the same
+entity and column names; error responses and request parameters other than bodies are not fields.

@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Final, Protocol
 
+from lineage_scanner.domain.models import Dataset, DatasetKind, DatasetSchema, SchemaField, merge_fields
 from lineage_scanner.domain.naming import normalize_table_name
 
 PLACEHOLDER: Final = "__lineage_scanner__"
@@ -42,12 +43,20 @@ class SchemaOrigin(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class RelationSchema:
-    """The ordered column names of one relation."""
+    """The ordered column names of one relation, and what its schema says about them."""
 
     name: str
     columns: tuple[str, ...]
     origin: SchemaOrigin = SchemaOrigin.DECLARED
     source: str = ""
+    fields: tuple[SchemaField, ...] = ()
+    """Types, nullability, keys and descriptions of (some of) the columns, by column name."""
+
+    def schema_of(self, dataset: Dataset) -> DatasetSchema:
+        """Every column as a field of ``dataset``, with the details the schema gives."""
+        details = {f.name: f for f in self.fields}
+        fields = tuple(details.get(column) or SchemaField(column) for column in self.columns)
+        return DatasetSchema(dataset, fields, self.source, f"schema.{self.origin.name.lower()}")
 
 
 class SchemaLookup(Protocol):
@@ -66,16 +75,20 @@ class _Index:
         self.by_last: dict[str, list[str]] = defaultdict(list)
 
     def add(self, relation: RelationSchema) -> bool:
+        """Add or upgrade; a schema that is not more trustworthy only completes the details of the known one."""
         name = normalize_table_name(relation.name)
         columns = tuple(dict.fromkeys(c.strip().lower() for c in relation.columns if c and c.strip()))
         if not name or not columns:
             return False
+        fields = tuple(replace(f, name=f.name.strip().lower()) for f in relation.fields)
         current = self.relations.get(name)
         if current is not None and current.origin >= relation.origin:
+            self.relations[name] = replace(current, fields=_details(current.columns, current.fields, fields))
             return False
         if current is None:
             self.by_last[name.rsplit(".", 1)[-1]].append(name)
-        self.relations[name] = replace(relation, name=name, columns=columns)
+        known = current.fields if current is not None else ()
+        self.relations[name] = replace(relation, name=name, columns=columns, fields=_details(columns, fields, known))
         return True
 
     def lookup(self, name: str) -> RelationSchema | None:
@@ -118,6 +131,14 @@ class SchemaCatalog:
 
     def __contains__(self, name: object) -> bool:
         return isinstance(name, str) and self.lookup(name) is not None
+
+    def dataset_schemas(self, datasets: Iterable[Dataset]) -> Iterator[DatasetSchema]:
+        """The columns of the tables among ``datasets`` that the catalog knows (by name, as SQL looks them up)."""
+        for dataset in datasets:
+            if dataset.kind is DatasetKind.TABLE and "{" not in dataset.name:
+                relation = self.lookup(dataset.name)
+                if relation is not None:
+                    yield relation.schema_of(dataset)
 
     def __getstate__(self) -> tuple[RelationSchema, ...]:
         return tuple(self)
@@ -188,6 +209,14 @@ def sqlglot_mapping(
         catalog_part, db_part, table_part = (PLACEHOLDER,) * (_DEPTH - len(parts)) + tuple(parts)
         mapping.setdefault(catalog_part, {}).setdefault(db_part, {})[table_part] = columns
     return mapping
+
+
+def _details(
+    columns: tuple[str, ...], fields: Iterable[SchemaField], others: Iterable[SchemaField]
+) -> tuple[SchemaField, ...]:
+    """Details of ``columns``: those of ``fields``, completed by those of ``others`` (in column order)."""
+    merged = {f.name: f for f in merge_fields(fields, others)}
+    return tuple(merged[c] for c in columns if c in merged)
 
 
 def _suffix_compatible(left: list[str], right: list[str]) -> bool:

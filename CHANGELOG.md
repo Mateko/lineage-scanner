@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Columns and API attributes: column types, nullability, primary keys and descriptions are kept from DDL, dbt
+  `catalog.json`, properties YAML and `manifest.json` (`data_type`, `description`, `not_null` / `primary_key`
+  constraints, `not_null` tests), `--schema` mapping files, `information_schema` CSV and tables declared as
+  infrastructure (Glue, Athena views, BigQuery, Snowflake, Databricks, S3 Tables), and completed across sources.
+- OpenAPI 3 / Swagger 2 endpoints get the fields of their request and response bodies, AsyncAPI 2 / 3 channels
+  those of their message payloads (JSON Schema or Avro), typed as Entitix harvests OpenAPI and Avro documents.
+- `lineage.json` lists the fields of datasets under `schemas` (report schema 1.2); OpenLineage `schema` facets
+  carry field types and descriptions, on inputs too; the Entitix import file gives entities their declared
+  columns with types, nullability, primary keys and descriptions, API endpoints and topics their attributes.
+
 ## 0.2.0 - 2026-12-16
 
 ### Added

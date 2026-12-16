@@ -10,10 +10,14 @@ from lineage_scanner.domain.models import (
     Confidence,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     SourceLocation,
+    merge_fields,
+    unique_fields,
 )
 from lineage_scanner.domain.naming import DatasetResolver, normalize_path, templatize_url_path
 from lineage_scanner.domain.redaction import evidence, redact
@@ -152,6 +156,41 @@ def test_graph_filtering_and_errors() -> None:
     assert graph.filtered(0.5).flows == []
     with pytest.raises(KeyError):
         graph.upstream("missing://x")
+
+
+def test_fields_complete_one_another_by_name() -> None:
+    typed = (SchemaField("id", "BIGINT", False, True), SchemaField("px", "DECIMAL"))
+    documented = (SchemaField("px", "NUMBER", True, description="Price"), SchemaField("qty"))
+    assert merge_fields(typed, documented) == (
+        SchemaField("id", "BIGINT", False, True),
+        SchemaField("px", "DECIMAL", True, description="Price"),
+        SchemaField("qty"),
+    )
+    assert [f.name for f in merge_fields(typed, documented, add=False)] == ["id", "px"]
+    assert unique_fields([SchemaField("a", "INT"), SchemaField(""), SchemaField("a", description="A")]) == (
+        SchemaField("a", "INT", description="A"),
+    )
+
+
+def test_graph_schemas_merge_follow_the_datasets_and_survive_filtering() -> None:
+    job = Job("p", "a.py")
+    a, b = Dataset("warehouse", "a", DatasetKind.TABLE), Dataset("api", "b", DatasetKind.API)
+    flows = [
+        Flow(a, b, job, SourceLocation("a.py"), "x", 0.9),
+        Flow(b, Dataset("file", "c"), job, SourceLocation("a.py"), "x", 0.2),
+    ]
+    declared = DatasetSchema(Dataset("warehouse", "a"), (SchemaField("id", "INT"),), "ddl.sql", "schema.declared")
+    result = ExtractionResult("a.py", "python", [job], [], flows, schemas=[
+        DatasetSchema(b, (SchemaField("qty", "integer"),), "api.yaml", "openapi.schema"),
+        DatasetSchema(b, (SchemaField("qty", description="Quantity"), SchemaField("px")), "api.yaml", "openapi.schema"),
+    ])  # fmt: skip
+    graph = LineageGraphBuilder(infer_cooccurrence=False).add(result).build()
+    assert graph.schemas[b.id].fields == (SchemaField("qty", "integer", description="Quantity"), SchemaField("px"))
+    graph = graph.with_schemas([declared, DatasetSchema(Dataset("warehouse", "elsewhere"), (SchemaField("x"),))])
+    assert list(graph.schemas) == [b.id, a.id], "schemas of datasets the graph does not hold are left out"
+    assert graph.schemas[a.id].dataset.kind is DatasetKind.TABLE, "the graph's dataset, with its kind"
+    assert graph.filtered(0.5).schemas == graph.schemas
+    assert set(graph.filtered(0.95).schemas) == set()
 
 
 def test_dataset_identity_ignores_kind() -> None:

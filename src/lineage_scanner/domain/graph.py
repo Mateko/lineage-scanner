@@ -16,6 +16,7 @@ from lineage_scanner.domain.models import (
     Confidence,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     Diagnostic,
     ExtractionResult,
     Flow,
@@ -49,6 +50,8 @@ class LineageGraph:
     flows: list[Flow] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
     files_scanned: int = 0
+    schemas: dict[str, DatasetSchema] = field(default_factory=dict)
+    """The fields of datasets, by dataset id, where a schema declares them."""
 
     # -------------------------------------------------------------- queries
     @cached_property
@@ -112,7 +115,18 @@ class LineageGraph:
             flows=flows,
             diagnostics=list(self.diagnostics),
             files_scanned=self.files_scanned,
+            schemas={k: v for k, v in self.schemas.items() if k in used},
         )
+
+    def with_schemas(self, schemas: Iterable[DatasetSchema]) -> LineageGraph:
+        """A copy that also knows ``schemas`` (of its datasets; the fields it knows already come first)."""
+        known = dict(self.schemas)
+        for schema in schemas:
+            dataset = self.datasets.get(schema.dataset.id)
+            if dataset is not None:
+                current = known.get(dataset.id)
+                known[dataset.id] = current.merged(schema) if current else replace(schema, dataset=dataset)
+        return replace(self, schemas=dict(sorted(known.items())))
 
     def stats(self) -> GraphStats:
         by_kind: dict[str, int] = defaultdict(int)
@@ -147,6 +161,7 @@ class LineageGraphBuilder:
         self._accesses: dict[Access, None] = {}
         self._flows: dict[tuple[str, str, str], Flow] = {}
         self._diagnostics: list[Diagnostic] = []
+        self._schemas: list[DatasetSchema] = []
         self._files = 0
 
     def add(self, result: ExtractionResult) -> LineageGraphBuilder:
@@ -163,6 +178,9 @@ class LineageGraphBuilder:
             self._accesses.setdefault(access, None)
         for flow in result.flows:
             self._add_flow(flow)
+        for schema in result.schemas:
+            self._register(schema.dataset)
+            self._schemas.append(schema)
         self._diagnostics.extend(result.diagnostics)
         return self
 
@@ -190,7 +208,7 @@ class LineageGraphBuilder:
             flows=sorted(flows, key=lambda f: (f.source.id, f.target.id, f.job.id)),
             diagnostics=self._diagnostics,
             files_scanned=self._files,
-        )
+        ).with_schemas(sorted(self._schemas, key=lambda s: (s.dataset.id, s.source)))
 
     # ------------------------------------------------------------ internals
     def _register(self, dataset: Dataset) -> None:

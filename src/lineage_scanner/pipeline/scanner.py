@@ -89,6 +89,7 @@ class Scanner:
         graph = builder.add_all(results).add_derived(linked).add_diagnostics(schemas.diagnostics).build()
         if self._config.min_confidence > 0:
             graph = graph.filtered(self._config.min_confidence)
+        graph = graph.with_schemas(schemas.catalog.dataset_schemas(graph.datasets.values()))
         if cache is not None:
             cache.save(files)
         return ScanResult(

@@ -19,7 +19,7 @@ from typing import Any, Final
 
 from lineage_scanner import HOMEPAGE, __version__
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.domain.models import DATASET_LEVEL, Dataset, Flow, Job
+from lineage_scanner.domain.models import DATASET_LEVEL, Dataset, DatasetSchema, Flow, Job
 from lineage_scanner.exporters.base import ExportContext, Exporter
 
 PRODUCER: Final = f"{HOMEPAGE}/lineage-scanner/{__version__}"
@@ -83,9 +83,11 @@ class OpenLineageExporter(Exporter):
                         "name": job.name,
                         "facets": self._job_facets(job, context, is_parent=is_parent),
                     },
-                    "inputs": [_dataset(d) for d in inputs.get(job_id, {}).values()],
+                    "inputs": [
+                        _dataset(d, _schema_facets(graph.schemas.get(d.id))) for d in inputs.get(job_id, {}).values()
+                    ],
                     "outputs": [
-                        _dataset(d, self._output_facets(d, flows_by_job[job_id]))
+                        _dataset(d, self._output_facets(d, flows_by_job[job_id], graph.schemas.get(d.id)))
                         for d in outputs.get(job_id, {}).values()
                     ],
                 }
@@ -139,12 +141,13 @@ class OpenLineageExporter(Exporter):
         }
 
     @staticmethod
-    def _output_facets(dataset: Dataset, flows: Iterable[Flow]) -> dict[str, Any]:
+    def _output_facets(dataset: Dataset, flows: Iterable[Flow], schema: DatasetSchema | None = None) -> dict[str, Any]:
         """``schema`` + ``columnLineage`` facets of an output dataset.
 
         Per-column dependencies go to ``fields``; dataset-wide INDIRECT ones (filters, joins, grouping,
         sorting) to the facet's ``dataset`` list, as the spec recommends over repeating them for every field.
-        Each input field appears once per output field with all of its transformations.
+        Each input field appears once per output field with all of its transformations. The ``schema`` facet
+        lists the fields a schema declares (with their types and descriptions), then the other output fields.
         """
         fields: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = defaultdict(dict)
         for flow in flows:
@@ -162,7 +165,7 @@ class OpenLineageExporter(Exporter):
                 if transformation not in transformations:
                     transformations.append(transformation)
         if not fields:
-            return {}
+            return _schema_facets(schema)
         dataset_level = fields.pop(DATASET_LEVEL, {})
         facet: dict[str, Any] = {
             "_producer": PRODUCER,
@@ -171,14 +174,21 @@ class OpenLineageExporter(Exporter):
         }
         if dataset_level:
             facet["dataset"] = _input_fields(dataset_level)
-        facets: dict[str, Any] = {"columnLineage": facet}
-        if fields:
-            facets["schema"] = {
-                "_producer": PRODUCER,
-                "_schemaURL": _SCHEMA,
-                "fields": [{"name": name} for name in fields],
-            }
-        return facets
+        return {"columnLineage": facet, **_schema_facets(schema, fields)}
+
+
+def _schema_facets(schema: DatasetSchema | None, others: Iterable[str] = ()) -> dict[str, Any]:
+    """The ``schema`` facet: the fields ``schema`` declares, then ``others`` (``{}`` when there are none)."""
+    fields: dict[str, dict[str, str]] = {}
+    for item in schema.fields if schema is not None else ():
+        fields[item.name] = {"name": item.name} | {
+            key: value for key, value in (("type", item.data_type), ("description", item.description)) if value
+        }
+    for name in others:
+        fields.setdefault(name, {"name": name})
+    if not fields:
+        return {}
+    return {"schema": {"_producer": PRODUCER, "_schemaURL": _SCHEMA, "fields": list(fields.values())}}
 
 
 def _input_fields(inputs: dict[tuple[str, str, str], list[dict[str, Any]]]) -> list[dict[str, Any]]:

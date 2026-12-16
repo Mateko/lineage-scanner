@@ -78,7 +78,9 @@ class InfrastructureSchemaProvider(SchemaProvider):
             if not name:
                 continue
             if table.columns:
-                facts.relations.append(RelationSchema(name, table.columns, SchemaOrigin.DECLARED, file.relative_path))
+                facts.relations.append(
+                    RelationSchema(name, table.columns, SchemaOrigin.DECLARED, file.relative_path, table.fields)
+                )
             elif table.query:
                 definition = self._analyzer.preferring(table.dialect).query_definition(name, table.query)
                 if definition is not None:
