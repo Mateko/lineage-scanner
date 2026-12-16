@@ -9,7 +9,12 @@ def daily_prices() -> pd.DataFrame:
     return pd.read_parquet("s3://quant-lake/prices/latest.parquet")
 
 
-@asset(group_name="research", ins={"prices": AssetIn(key=["curated", "daily_prices"])})
+@asset(
+    group_name="research",
+    ins={"prices": AssetIn(key=["curated", "daily_prices"])},
+    io_manager_key="warehouse",
+    metadata={"schema": "signals"},
+)
 def momentum(prices: pd.DataFrame) -> pd.DataFrame:
     signal = prices.pct_change(20)
     signal.to_parquet("s3://quant-lake/signals/momentum_dagster.parquet")

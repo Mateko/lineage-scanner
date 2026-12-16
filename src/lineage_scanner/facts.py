@@ -5,7 +5,8 @@ They are computed before extraction, from every discovered file, and shipped to 
 * ``catalog`` - known table schemas (``SELECT *`` expansion, column lineage),
 * ``modules`` - Python modules of the project (cross-module calls),
 * ``terraform`` - evaluated symbols of every Terraform module (references across a module's files),
-* ``files`` - the repository's files, for documents that name others (``DefinitionUri: statemachine/x.json``).
+* ``files`` - the repository's files, for documents that name others (``DefinitionUri: statemachine/x.json``),
+* ``dagster`` - where the IO managers of Dagster code locations store each asset.
 
 Each is optional: without it a file is analysed in isolation. The incremental cache records which questions a
 file asked of them (:mod:`lineage_scanner.cache.trace`).
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from lineage_scanner.analysis.code.dagster_io import DagsterStorage
     from lineage_scanner.analysis.code.modules import ModuleResolver
     from lineage_scanner.analysis.iac.terraform import TerraformSymbols
     from lineage_scanner.analysis.sql.catalog import SchemaLookup
@@ -36,3 +38,4 @@ class RepositoryFacts:
     modules: ModuleResolver | None = None
     terraform: TerraformSymbols | None = None
     files: RepositoryFiles | None = None
+    dagster: DagsterStorage | None = None

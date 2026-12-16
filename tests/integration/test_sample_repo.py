@@ -27,7 +27,7 @@ def _edges(result: ScanResult) -> set[tuple[str, str]]:
 
 
 def test_every_file_is_handled(result: ScanResult) -> None:
-    assert result.graph.files_scanned == len(result.files) == 27
+    assert result.graph.files_scanned == len(result.files) == 28
     assert not [d for d in result.graph.diagnostics if d.severity.value == "error"]
 
 
@@ -93,7 +93,7 @@ def test_data_sources_from_every_ecosystem(result: ScanResult, dataset: str) -> 
         ("bigquery://research_prod.signals", "bigquery://research_prod.top_signals"),  # terraform view
         ("glue://market.vwap", "glue://market.vwap_daily"),  # step functions athena task
         ("warehouse://oms.fills", "s3://quant-lake/dms/oms/fills"),  # dms replication task
-        ("dagster://curated/daily_prices", "dagster://momentum"),  # dagster asset dependency
+        ("s3://quant-lake/dagster/curated/daily_prices", "snowflake://analytics.signals.momentum"),  # io managers
         ("s3://quant-features/momentum", "glue://features.momentum"),  # terraform module call
     ],
 )
@@ -174,7 +174,7 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
     report = tmp_path / "lineage.json"
-    assert json.loads(report.read_text())["stats"]["files"] == 27
+    assert json.loads(report.read_text())["stats"]["files"] == 28
 
     impact = runner.invoke(app, ["impact", str(report), "raw.eod_prices"])
     assert impact.exit_code == 0 and "mart.daily_prices" in impact.output

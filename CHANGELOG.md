@@ -77,6 +77,14 @@
   (`optional()` attribute defaults, `nullable = false`), `module.<name>.<output>` evaluates the child's outputs,
   `path.root` names the root module. Findings carry `module.<name>...` addresses and `terraform_root_module`;
   `TerraformSymbols.instances`, `ModuleInstance`; the cache traces a module's instances.
+- Dagster IO managers: an asset is named where its IO manager stores it - S3, GCS and ADLS2 pickles, filesystem,
+  Polars Parquet / Delta, project `UPathIOManager` subclasses (`<base>/<key>`), Snowflake, BigQuery, DuckDB, Delta
+  Lake and Iceberg (table `key[-1]` in `metadata["schema"]` / the configured schema / `key[-2]`). Resources of
+  `Definitions` / `with_resources` are evaluated with module constants, imports from project modules, `EnvVar` /
+  `os.getenv` and `.configured(...)`; a code location covers its directory and the modules it imports, test files
+  bind nothing. Environment-selected resources give every deployment (`deployment` attribute) and flows stay within
+  one. Assets returning nothing stay `dagster://<key>`. `DagsterIndex` (`RepositoryFacts.dagster`, traced by the
+  cache), `asset_outputs`, `AssetRef.dataset` / `attributes` / `variants`.
 - `SchemaProvider.prepare(files)`: an optional hook called with every file the provider supports before
   `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
 

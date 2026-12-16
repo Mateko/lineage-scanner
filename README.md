@@ -156,7 +156,7 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Infrastructure | Terraform (HCL evaluated per module: variables, `tfvars`, locals, cross-file references, `for_each` / `count`, `file()` / `templatefile()`; local module calls instantiated with their arguments, `optional()` defaults and outputs): S3, RDS/Aurora, Redshift, DynamoDB, Kinesis, MSK, SQS, SNS, Glue, Athena, BigQuery, GCS, Pub/Sub, Cloud SQL, Azure storage/SQL/Event Hubs, Snowflake, Databricks, Confluent; view SQL and table schemas (Glue, BigQuery, Snowflake, Databricks, S3 Tables), external tables, BigQuery jobs and scheduled queries, Athena named queries, Snowflake tasks / pipes, Redshift Data statements. CloudFormation / SAM (YAML or JSON): ~25 data stores, Firehose delivery streams, event source mappings, SNS subscriptions, S3 notifications, EventBridge rules and Pipes, Glue tables (columns, Athena views) and crawlers, S3 Tables, Athena named queries, Lambda environment variables, SAM events and policies, IAM grants. AWS DMS endpoints and replication tasks / configs (CloudFormation and Terraform): selection and transformation rules, S3 / Kinesis / Kafka / DynamoDB / Redshift / OpenSearch / DocumentDB targets |
 | Kubernetes | Strimzi `KafkaTopic` / `KafkaConnector`; AWS Controllers for Kubernetes, Crossplane (AWS, GCP, Azure) and Config Connector resources: buckets, tables, queues, topics, streams, databases, Pub/Sub subscriptions with BigQuery / Cloud Storage / push delivery, BigQuery tables (schema, views, external data) and jobs (SQL, load, extract, copy), Glue `CatalogTable`s, Lambda event source mappings, EventBridge Pipes, SNS subscriptions; CloudNativePG and Zalando Postgres clusters |
 | Kafka Connect | REST JSON, `.properties` and Strimzi connectors. Sources: Debezium (PostgreSQL, MySQL, SQL Server, Oracle, Db2, MongoDB, ...), JDBC (table / query mode), MongoDB, MirrorMaker 2, FileStream. Sinks: JDBC / Debezium JDBC, S3, GCS, BigQuery, Snowflake, Elasticsearch / OpenSearch, MongoDB, HTTP, FileStream. Topic routing (`RegexRouter`, `ByLogicalTableRouter`) is applied |
-| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators; DAG factories (loops and factory functions are unrolled) and [dag-factory](https://github.com/astronomer/dag-factory) YAML. Dagster: `@asset` / `@multi_asset` (keys, groups, upstream via parameters, `ins` and `deps`; assets are datasets `dagster://<key>`) and op `@job` / `@graph`. Prefect: `@flow` / `@task` (ordering from passed results and `wait_for`). AWS Step Functions (`*.asl.json` / `.asl.yaml`, CloudFormation, SAM `DefinitionUri` + `DefinitionSubstitutions`, Terraform): task states become jobs `<state machine>.<state>` with upstream states; Athena / Redshift Data SQL, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map `ItemReader` / `ResultWriter` |
+| Orchestration | Airflow: operators, `@task` functions and `python_callable`s become task jobs `<dag_id>.<task_id>` with parent DAG and upstream tasks (`>>`, `<<`, `chain`, `cross_downstream`, `set_upstream`, TaskFlow arguments, `TaskGroup`); `inlets` / `outlets` assets, asset `schedule`s, `@asset` (Airflow 3); SQL / transfer / HTTP operators; DAG factories (loops and factory functions are unrolled) and [dag-factory](https://github.com/astronomer/dag-factory) YAML. Dagster: `@asset` / `@multi_asset` (keys, groups, upstream via parameters, `ins` and `deps`) named where their IO managers store them - S3 / GCS / ADLS2 pickles, filesystem, Polars, Snowflake, BigQuery, DuckDB, Delta Lake, Iceberg and project `UPathIOManager` subclasses bound in `Definitions` / `with_resources` - else `dagster://<key>`; op `@job` / `@graph`. Prefect: `@flow` / `@task` (ordering from passed results and `wait_for`). AWS Step Functions (`*.asl.json` / `.asl.yaml`, CloudFormation, SAM `DefinitionUri` + `DefinitionSubstitutions`, Terraform): task states become jobs `<state machine>.<state>` with upstream states; Athena / Redshift Data SQL, S3, DynamoDB, SQS, SNS, EventBridge, Kinesis, Firehose and HTTP integrations, Distributed Map `ItemReader` / `ResultWriter` |
 | Shell | `aws s3 cp/sync`, `gsutil`, `azcopy`, `rclone`, `hdfs dfs`, `curl`/`wget`, `psql -c`, `mysql -e`, `bq query/load/extract`, `snowsql`, `beeline`, `kafka-console-*` |
 
 Anything else is still caught by low-priority heuristics: any call receiving SQL text, an absolute URL or a
@@ -307,9 +307,38 @@ OmsToLake:                    # warehouse://oms.fills -> s3://quant-lake/dms/oms
 ```
 
 Dagster and Prefect are handled the same way. A Dagster asset is a task of its group (`<group>.<asset key>`)
-that writes the dataset `dagster://<asset key>` and reads its upstream assets, so asset dependencies are lineage;
-ops of a `@job` / `@graph` and tasks of a Prefect `@flow` are ordered by the results passed between them. Code in
-an asset, op or task function belongs to that job.
+that writes its asset and reads its upstream assets, so asset dependencies are lineage; ops of a `@job` / `@graph`
+and tasks of a Prefect `@flow` are ordered by the results passed between them. Code in an asset, op or task
+function belongs to that job.
+
+An asset is named where Dagster stores it. The value an asset returns goes to the IO manager its
+`io_manager_key` names among the resources of its code location, so the scanner evaluates the `resources` of every
+`Definitions(...)` / `with_resources(...)` - module constants and dictionaries imported from other modules included
+- and names the asset the way the IO manager does: `<base>/<key>` for S3, GCS, ADLS2, filesystem and Polars
+managers, the table `key[-1]` in the schema `metadata["schema"]`, else the manager's `schema`, else `key[-2]` for
+Snowflake, BigQuery, DuckDB, Delta Lake and Iceberg. Downstream assets read the same dataset, through parameters or
+`deps`, and other code reading the same object or table meets them in the graph:
+
+```python
+@asset(key_prefix="curated")                               # writes s3://quant-lake/dagster/curated/daily_prices
+def daily_prices() -> pd.DataFrame: ...
+
+@asset(io_manager_key="warehouse", metadata={"schema": "signals"})
+def momentum(daily_prices: pd.DataFrame) -> pd.DataFrame: ...  # writes snowflake://analytics.signals.momentum
+
+defs = Definitions(assets=[daily_prices, momentum], resources={
+    "io_manager": S3PickleIOManager(s3_resource=S3Resource(), s3_bucket="quant-lake"),
+    "warehouse": SnowflakePandasIOManager(database="ANALYTICS", account=EnvVar("SNOWFLAKE_ACCOUNT")),
+})
+```
+
+A code location covers the directory of the file binding the resources and the project modules it imports; for
+each resource key the nearest binding wins, and test files bind nothing. Resources selected by the environment
+(`RESOURCES[os.getenv("DAGSTER_DEPLOYMENT", "local")]`) give every deployment: the accesses carry `deployment`
+(`prod`, `local`) and a task's inputs flow only into outputs of the same deployment. Accesses also carry
+`asset_key`, `io_manager` and `io_manager_key`. Assets that return nothing (`-> None`, `MaterializeResult`)
+never reach an IO manager and stay `dagster://<key>`, as do assets without a configured IO manager - the implicit
+default depends on the deployment.
 
 In Airflow DAG files, each finding is attributed to the task whose code produced it - the operator call, its
 `python_callable` or the `@task` body - and becomes part of the job `<dag_id>.<task_id>` (task groups prefix
@@ -516,8 +545,11 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - Airflow: DAG factories are unrolled when their inputs are literals or module constants - DAGs generated from
   a file read at import time, or from an API, are not; SQL inside an unrolled task keeps the loop variable as a
   placeholder (`mart.{name}`), only ids are evaluated. Dynamic task mapping is one task.
-- Dagster: asset keys are logical datasets (`dagster://...`); where an IO manager stores an asset is not
-  resolved. Prefect: subflows are flows of their own, not tasks of the calling flow.
+- Dagster: custom IO managers (a `handle_output` of their own) and resources built by functions or configured in
+  run config / YAML leave assets logical (`dagster://...`); conditionals (`a if prod else b`) give both branches
+  without telling deployments apart, only dictionaries selected by the environment do. Op outputs, partitions,
+  `input_manager_key` and dbt / other integration assets are not resolved. Prefect: subflows are flows of their
+  own, not tasks of the calling flow.
 - Step Functions: a definition with `${Name}` placeholders is analysed where it is deployed (SAM / CloudFormation
   `DefinitionUri`, Terraform `templatefile`) - one deployed only by the CDK or the CLI has no lineage; a final
   definition that a template also deploys is reported under both names. Lambda invocations are compute, not

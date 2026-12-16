@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from lineage_scanner.analysis.code.dagster_io import DagsterIndex
 from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
 from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.iac.terraform import FileReader, TerraformIndex, is_terraform_file
@@ -80,7 +81,8 @@ class Scanner:
             cache.index(files)
         terraform = self.index_terraform(root, files)
         schemas = self.collect_schemas(files, cache)
-        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)))
+        dagster = self.index_dagster(files, FileReader(str(root)).read)
+        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)), dagster)
         results = self._results(files, project, facts, cache, progress)
         linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
@@ -121,6 +123,15 @@ class Scanner:
         """Evaluated symbols of the Terraform modules (directories of ``.tf`` files) of the repository."""
         sources = [(f.relative_path, f.read_text()) for f in files if is_terraform_file(f.relative_path)]
         return TerraformIndex.build(root, sources) if sources else None
+
+    @staticmethod
+    def index_dagster(files: list[SourceFile], read: Callable[[str], str | None] | None = None) -> DagsterIndex | None:
+        """Where the IO managers of the repository's Dagster code locations store each asset."""
+        python = [f for f in files if f.language is Language.PYTHON]
+        sources = [(f.relative_path, text) for f in python if "dagster" in (text := f.read_text())]
+        if not sources:
+            return None
+        return DagsterIndex.build(sources, (f.relative_path for f in python), read)
 
     def index_modules(self, files: list[SourceFile]) -> ModuleIndex | None:
         """Python modules of the project, so imports of project code can be followed (``cross_module``)."""

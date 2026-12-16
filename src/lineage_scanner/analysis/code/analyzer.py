@@ -7,7 +7,9 @@ Pipeline (each step is a separate collaborator, injected for testability):
 3. unconsumed string literals are classified by :class:`LiteralClassifier`,
 4. :class:`DataflowAnalyzer` derives dataset -> dataset flows and, for modules of the scanned project, a
    symbolic :class:`~lineage_scanner.domain.linkage.ModuleLinkage` (calls into other project modules,
-   accesses whose dataset is named by a parameter) that the cross-module linker resolves later.
+   accesses whose dataset is named by a parameter) that the cross-module linker resolves later,
+5. workflows (Airflow, Dagster, Prefect) move findings into their task jobs; Dagster assets are named where
+   their IO managers store them, when the repository says so (:mod:`~lineage_scanner.analysis.code.dagster_io`).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Final
 
+from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
 from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
@@ -60,6 +63,7 @@ class CodeAnalyzer:
         dataflow: DataflowAnalyzer | None = None,
         options: CodeAnalysisOptions | None = None,
         modules: ModuleResolver | None = None,
+        dagster: DagsterStorage | None = None,
     ) -> None:
         self._rules = rules
         self._sql = sql
@@ -68,6 +72,7 @@ class CodeAnalyzer:
         self._dataflow = dataflow or DataflowAnalyzer()
         self._options = options or CodeAnalysisOptions()
         self._modules = modules
+        self._dagster = dagster
 
     def analyze(self, model: CodeModel, job: Job, path: str) -> ExtractionResult:
         result = ExtractionResult(path=path, language=model.language, jobs=[job])
@@ -118,7 +123,8 @@ class CodeAnalyzer:
             linkage = replace(dataflow.linkage, exports=exports)
             result.linkage = None if linkage.is_empty else linkage
         if model.dags:
-            result = attribute_tasks(result, model.dags, job, self._resolver)
+            dags = with_storage(model.dags, self._dagster, path) if self._dagster is not None else model.dags
+            result = attribute_tasks(result, dags, job, self._resolver)
         return result.deduplicated()
 
     def _module_of(self, model: CodeModel, path: str) -> str | None:

@@ -13,7 +13,7 @@ flowchart TB
   subgraph App["Application"]
     SC[pipeline.Scanner<br/>facade + process pool]
     COL[schemas.SchemaCollector<br/>pre-pass]
-    MI[ModuleIndex<br/>TerraformIndex<br/>pre-pass]
+    MI[ModuleIndex<br/>TerraformIndex<br/>DagsterIndex<br/>pre-pass]
     REG[extractors.registry<br/>composition root]
     LNK[CrossModuleLinker<br/>post-pass]
     CA[cache.ScanCache<br/>incremental]
@@ -80,7 +80,7 @@ flowchart TB
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
-| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform` | Record the repository facts each file consults (relations, imports, Terraform symbols and module instances) without the analyzers knowing |
+| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster` | Record the repository facts each file consults (relations, imports, Terraform symbols and module instances, Dagster asset storage) without the analyzers knowing |
 | Parameter object | `facts.RepositoryFacts` | The facts computed before extraction travel together (composition root, worker pool, cache verification) |
 | Interpreter (language) | `analysis/iac/hcl.py` + `terraform.Evaluator` | A tolerant recursive-descent parser builds an AST; evaluation is a separate, total function (unknown values never raise) |
 | Repository | `cache.store.CacheStore` | Persistence behind a small interface; failures degrade to "no cache" |
@@ -165,6 +165,16 @@ source spans, upstream tasks and declared input / output assets. After code anal
 access and flow to the innermost task span containing its line (else the workflow, else the file) and records the
 declared assets; jobs are `<workflow>.<task>` with the workflow as parent. Factories (loops, DAG-building
 functions) are unrolled by a small evaluator before tasks are collected.
+
+Where a Dagster asset is stored is a repository fact (`dagster_io.DagsterIndex`, built in the pre-pass from the
+Python files mentioning `dagster`): `asset_outputs` lists each asset key with its `io_manager_key`, metadata
+schema and whether it returns a value; a small total evaluator computes the `resources` of every `Definitions` /
+`with_resources` across modules (constants, imports of project modules read on demand, `EnvVar` / `os.getenv`,
+`.configured`), keeping the alternatives of environment-selected dictionaries as labelled variants. A table of IO
+managers (`UPathIOManager` and `DbIOManager` families, plus project subclasses) turns a bound resource and an asset
+key into a dataset. Before attribution, `with_storage` swaps the logical `dagster://<key>` references of a file's
+assets for the stored datasets (`AssetRef.dataset`, `variants`), so outlets, inlets and `deps` of every file name
+the same dataset; the index is queried per `(key, path)` and the cache traces the answers.
 
 ## Document interpreters
 
@@ -355,10 +365,10 @@ flowchart LR
   interpreter and sqlglot / tree-sitter versions, plugin entry points and versions, every configuration field
   that influences extraction, and the content of rule files. Discovery settings, `min_confidence`,
   `infer_cooccurrence` and `workers` are not part of it: they act before or after extraction.
-* **Verifying traces.** Extraction reads three repository-wide facts (`RepositoryFacts`). The registry is
-  built over proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`) that record each query - a relation
-  name, a `(callee, importer)` pair, a Terraform symbol `(module, var.env)`, a file `file()` read, a directory
-  `fileset()` listed - with a digest of the answer. A cached result is valid if the same queries give the same
+* **Verifying traces.** Extraction reads repository-wide facts (`RepositoryFacts`). The registry is built over
+  proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster`) that record each query - a
+  relation name, a `(callee, importer)` pair, a Terraform symbol `(module, var.env)`, a file `file()` read, a
+  directory `fileset()` listed, the storage of a Dagster asset `(key, path)` - with a digest of the answer. A cached result is valid if the same queries give the same
   answers today, which gives early cutoff per relation, import and symbol: a new column in `raw.trades`
   re-extracts the readers of `raw.trades` only, a new module re-extracts the files whose imports it changes, a
   changed `terraform.tfvars` re-extracts the `.tf` files that use the variables it sets.
@@ -376,8 +386,8 @@ flowchart LR
 
 `Scanner` uses a `ProcessPoolExecutor` once a repository has more than a couple of dozen files. Each worker
 builds its registry once (pool initializer), receiving the `RepositoryFacts` from the pre-pass (the
-`SchemaCatalog`, the `ModuleIndex`, and the `TerraformIndex` - module sources only, evaluated lazily in each
-worker); module summaries travel back with each result and are linked in the parent process. With the cache
+`SchemaCatalog`, the `ModuleIndex`, the `TerraformIndex` - module sources only, evaluated lazily in each
+worker - and the `DagsterIndex`, resolved storage only); module summaries travel back with each result and are linked in the parent process. With the cache
 enabled, only files that need extraction are sent to the pool, each worker owns a `Recorder`, and traces come
 back with the results. Results are plain
 picklable value objects; `Attributes` is a custom immutable mapping precisely because `MappingProxyType` cannot

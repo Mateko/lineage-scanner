@@ -7,6 +7,11 @@ or the one ``ins={"p": AssetIn(key=...)}`` maps it to; contexts, resources and c
 ``deps=[...]`` (asset functions, ``AssetKey``, ``AssetSpec`` / ``AssetDep``, strings). A ``@multi_asset`` writes
 every key of its ``outs`` / ``specs``. Ops called in a ``@job`` / ``@graph`` body are that job's tasks, ordered by
 the results passed between them. The code inside an asset or op function belongs to it.
+
+:func:`asset_outputs` lists what each asset hands to an IO manager - its ``io_manager_key`` (or inline
+``io_manager_def``), the ``schema`` of its metadata and whether it returns a value at all: an asset annotated
+``-> None`` or returning ``MaterializeResult`` never reaches its IO manager. ``SourceAsset`` s are loaded through
+theirs.
 """
 
 from __future__ import annotations
@@ -33,7 +38,23 @@ FRAMEWORK: Final = "dagster"
 NAMESPACE: Final = "dagster"
 _ASSETS: Final = ("asset", "multi_asset", "graph_asset")
 _NOT_INPUTS: Final = ("Context", "Resource", "Config", "ConfigurableResource")
+DEFAULT_IO_MANAGER_KEY: Final = "io_manager"
+_RESULTS: Final = ("MaterializeResult", "AssetCheckResult", "ObserveResult", "Nothing")
 type _Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+@dataclass(frozen=True, slots=True)
+class AssetOutput:
+    """An asset key and how Dagster stores it: the IO manager it names and the schema of its metadata."""
+
+    key: str
+    line: int
+    io_manager_key: str = DEFAULT_IO_MANAGER_KEY
+    schema: str = ""
+    stored: bool = True
+    """A value is returned for it (else no IO manager is called)."""
+    io_manager: ast.expr | None = None
+    """An inline ``io_manager_def=...``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +69,84 @@ def parse_definitions(tree: ast.Module) -> tuple[Dag, ...]:
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)}
     assets = {name: asset for name, f in functions.items() if (asset := _asset(f, functions)) is not None}
     return (*_groups(assets), *_jobs(functions))
+
+
+def asset_outputs(tree: ast.Module) -> Iterator[AssetOutput]:
+    """Every asset key the module defines (assets, multi-assets, source assets) and how it is stored."""
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield from _function_outputs(node)
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            source = _source_asset(node.value)
+            key = _key(source) if source is not None else ""
+            if key:
+                yield _output(key, source, node.lineno, stored=True)
+
+
+def _source_asset(node: ast.expr | None) -> ast.Call | None:
+    """``SourceAsset(key=..., io_manager_key=...)``: loaded through its IO manager by the assets reading it."""
+    is_source = isinstance(node, ast.Call) and dotted_name(node.func).rsplit(".", 1)[-1] == "SourceAsset"
+    return node if is_source and isinstance(node, ast.Call) else None
+
+
+def _function_outputs(function: _Function) -> Iterator[AssetOutput]:
+    decorator = decorator_of(function, *_ASSETS)
+    if decorator is None:
+        return
+    call = decorator if isinstance(decorator, ast.Call) else None
+    stored = _returns_value(function)
+    if dotted_name(decorator).rsplit(".", 1)[-1] != "multi_asset":
+        yield _output(_single_key(function, call), call, function.lineno, stored=stored)
+        return
+    outs = keyword(call, "outs") if call else None
+    if isinstance(outs, ast.Dict):
+        for name, out in zip(outs.keys, outs.values, strict=True):
+            asset_out = out if isinstance(out, ast.Call) else None
+            key = (_key(keyword(asset_out, "key")) if asset_out else "") or _prefixed(
+                keyword(asset_out, "key_prefix") if asset_out else None, string(name)
+            )
+            yield _output(key, asset_out, function.lineno, stored=stored)
+    for spec in _list(keyword(call, "specs") if call else None):  # AssetSpec outputs are of type Nothing
+        if key := _key(spec):
+            yield AssetOutput(key, function.lineno, stored=False)
+
+
+def _output(key: str, call: ast.Call | None, line: int, *, stored: bool) -> AssetOutput:
+    if call is None:
+        return AssetOutput(key, line, stored=stored)
+    metadata = keyword(call, "metadata")
+    schema = ""
+    if isinstance(metadata, ast.Dict):
+        schema = next((string(v) for k, v in zip(metadata.keys, metadata.values, strict=True)
+                       if k is not None and string(k) == "schema"), "")  # fmt: skip
+    return AssetOutput(
+        key, line, string(keyword(call, "io_manager_key")) or DEFAULT_IO_MANAGER_KEY, schema, stored,
+        keyword(call, "io_manager_def"),
+    )  # fmt: skip
+
+
+def _returns_value(function: _Function) -> bool:
+    """Whether the function produces a value for its IO manager (``return df``, ``yield Output(df)``)."""
+    annotation = function.returns
+    if isinstance(annotation, ast.Constant) and annotation.value is None:
+        return False
+    if annotation is not None and any(name in ast.unparse(annotation) for name in _RESULTS):
+        return False
+    pending: list[ast.AST] = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef):
+            continue
+        if isinstance(node, ast.Return | ast.Yield) and _is_value(node.value):
+            return True
+        pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _is_value(node: ast.expr | None) -> bool:
+    if node is None or (isinstance(node, ast.Constant) and node.value is None):
+        return False
+    return not (isinstance(node, ast.Call) and dotted_name(node.func).rsplit(".", 1)[-1] in _RESULTS)
 
 
 # ------------------------------------------------------------------ assets

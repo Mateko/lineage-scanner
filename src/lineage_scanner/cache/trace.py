@@ -8,7 +8,8 @@ one table or module changes. Instead the facts are wrapped in recording proxies;
 answer form the file's :class:`Trace`. A cached result is reused when re-asking the same queries of today's
 facts gives the same answers - *verifying traces*, the scheme of Shake and Ninja ("Build Systems a la Carte"),
 with early cutoff at the granularity of a single relation, import or Terraform symbol. The instances of a
-Terraform module are a fact too: a new call of a child module elsewhere adds an instance to evaluate.
+Terraform module are a fact too: a new call of a child module elsewhere adds an instance to evaluate. So is the
+storage of a Dagster asset: binding another IO manager re-extracts the files that name the asset.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import hashlib
 from collections.abc import Iterable
 from typing import Final
 
+from lineage_scanner.analysis.code.dagster_io import AssetStorage, DagsterStorage
 from lineage_scanner.analysis.code.modules import ModuleResolver
 from lineage_scanner.analysis.iac.terraform import ModuleInstance, TerraformSymbols, Value
 from lineage_scanner.analysis.iac.terraform import digest as value_digest
@@ -29,6 +31,7 @@ TERRAFORM: Final = "terraform"
 INSTANCES: Final = "terraform-instances"
 FILE: Final = "file"
 LISTING: Final = "listing"
+DAGSTER: Final = "dagster"
 
 type Trace = tuple[tuple[str, str, str], ...]
 """``(fact, query, answer digest)`` triples, sorted."""
@@ -132,6 +135,21 @@ class TracedTerraform:
         return names
 
 
+class TracedDagster:
+    """A :class:`DagsterStorage` that records the storage of every asset it is asked about."""
+
+    __slots__ = ("_recorder", "_storage")
+
+    def __init__(self, storage: DagsterStorage, recorder: Recorder) -> None:
+        self._storage = storage
+        self._recorder = recorder
+
+    def storage(self, key: str, path: str) -> tuple[AssetStorage, ...]:
+        found = self._storage.storage(key, path)
+        self._recorder.record(DAGSTER, f"{key}\x00{path}", _storage_digest(found))
+        return found
+
+
 def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
     """``facts`` behind recording proxies."""
     return RepositoryFacts(
@@ -139,6 +157,7 @@ def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
         modules=TracedModules(facts.modules, recorder) if facts.modules is not None else None,
         terraform=TracedTerraform(facts.terraform, recorder) if facts.terraform is not None else None,
         files=TracedFiles(facts.files, recorder) if facts.files is not None else None,
+        dagster=TracedDagster(facts.dagster, recorder) if facts.dagster is not None else None,
     )
 
 
@@ -167,12 +186,21 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
         return value_digest(facts.terraform.symbol(module, address))
     if fact == INSTANCES and facts.terraform is not None:
         return _instances_digest(facts.terraform.instances(query))
+    if fact == DAGSTER:  # without an index no file mentions Dagster: nothing is stored anywhere
+        key, _, path = query.partition("\x00")
+        return _storage_digest(facts.dagster.storage(key, path) if facts.dagster is not None else ())
     files = facts.files or facts.terraform
     if fact == FILE and files is not None:
         return _text_digest(files.read(query))
     if fact == LISTING and files is not None:
         return _text_digest("\n".join(files.files(query)))
     return None
+
+
+def _storage_digest(storage: Iterable[AssetStorage]) -> str:
+    return _text_digest("\n".join(
+        f"{s.dataset.id}\x1f{s.manager}\x1f{s.resource}\x1f{','.join(s.variants)}" for s in storage
+    ))  # fmt: skip
 
 
 def _instances_digest(instances: Iterable[ModuleInstance]) -> str:

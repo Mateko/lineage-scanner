@@ -89,8 +89,9 @@ and transferable between worker processes.
   ~~Glue / BigQuery table definitions as a schema provider~~ (0.2, see section 9: tables and views of Glue,
   BigQuery, Snowflake, Databricks and S3 Tables across Terraform, CloudFormation and Kubernetes, with a Terraform
   evaluator). ~~Step Functions state machines, AWS DMS tasks~~ (0.2, see section 10). ~~DAG factories~~ (0.2, see
-  section 11). ~~Dagster / Prefect~~ (0.2, see section 12).
-  Remaining: Terraform module instantiation, Dagster IO managers, JVM cross-module calls.
+  section 11). ~~Dagster / Prefect~~ (0.2, see section 12). ~~Terraform module instantiation~~ (0.2, see section
+  13). ~~Dagster IO managers~~ (0.2, see section 14).
+  Remaining: JVM cross-module calls.
 * ~~Incremental scans with a content-hash cache.~~ (0.2, see section 7)
 
 ## 5. Schema-aware and indirect column lineage (0.2)
@@ -441,3 +442,62 @@ they agree, to the non-empty one when the other is empty (`""`, `null`, `[]`, `{
 after the condition's first operand (`{var.prefix}`, not `{expr}`). *Consequences:* consistent with an unknown
 `count`, which already declares one instance: the scanner reports what the configuration can deploy, and a
 placeholder names the variable a reader would look up.
+
+## 14. Dagster IO managers (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Dagster [IO managers](https://docs.dagster.io/guides/build/io-managers/), `Definitions` and `DEFAULT_IO_MANAGER_KEY` (dagster 1.13.34) | The value an asset returns is handed to the resource its `io_manager_key` names (`io_manager` by default) among the resources of its code location (`Definitions(resources=...)`, `with_resources`); downstream assets load it from there when they take it as a parameter, `deps` load nothing. `io_manager_def=` binds one inline, `SourceAsset(io_manager_key=...)` loads an external asset through one. |
+| `UPathIOManager` (`_core/storage/upath_io_manager.py`), `FilesystemIOManager` | An asset is stored at `<base path>/<asset key parts>` plus the manager's `extension`; the filesystem base is `base_dir`, else `$DAGSTER_HOME/storage` - a property of the instance, not of the code. |
+| `DbIOManager._get_table_slice` (`_core/storage/db_io_manager.py`) | The table is `key[-1]`; the schema is, in order, the output metadata `schema`, the manager's `schema` configuration, `key[-2]`, `public`. Snowflake, BigQuery (`project`, `dataset` as the schema), DuckDB, Delta Lake (`<root_uri>/<schema>/<table>`) and Iceberg (`name`, `namespace`) all build on it. |
+| dagster-aws, dagster-gcp, dagster-azure 0.29.34 | `s3://<s3_bucket>/<s3_prefix>/<key>`, `gs://<gcs_bucket>/<gcs_prefix>/<key>`, `abfss://<file system>@<account>.dfs.core.windows.net/<adls2_prefix>/<key>`, every prefix defaulting to `dagster`; function-style resources (`s3_pickle_io_manager.configured({...})`) take the same fields. |
+| dagster-polars 0.27.12, dagster-iceberg 0.3.14 | Polars managers are `UPathIOManager`s with `.parquet` / `.delta` extensions; Iceberg managers are `DbIOManager`s over a catalog. |
+| `execute_step.py`, `decorator_assets_definition_builder.py`, `UPathIOManager.handle_output` | Outputs of type `Nothing` (multi-asset `specs`, `deps`), `MaterializeResult` / `AssetCheckResult` and assets annotated `-> None` never reach an IO manager. |
+| [examples/development_to_production](https://github.com/dagster-io/dagster/tree/master/examples/development_to_production), [project_fully_featured](https://github.com/dagster-io/dagster/tree/master/examples/project_fully_featured) | Resources are chosen per deployment from a dictionary keyed by `os.getenv("DAGSTER_DEPLOYMENT", "local")` - the documented pattern for moving from development to production. |
+
+Measured on the 40 example projects of dagster-io/dagster (commit 3460fd1, `docs_snippets` excluded): the index
+takes 0-12 ms per project and 60-100 ms for the 273 files of `docs_projects`, where 132 files mention Dagster - a
+first version walked every syntax tree for `Definitions` calls (150 ms); only files naming `Definitions` /
+`with_resources` are walked now, parsing is what remains. Where Dagster's own IO managers are
+configured, assets are resolved: `assets_smoke_test` 5/5 (Snowflake), `assets_dbt_python` 4/4 (DuckDB,
+filesystem), `development_to_production` 3/3 in three deployments (`snowflake://production.hacker_news.comments`,
+`staging...`, `local.${dev_snowflake_schema}...`), `project_analytics` 4/5 (BigQuery in `PROD`, DuckDB in
+`LOCAL`), `assets_dynamic_partitions` 3/5 (`build_duckdb_io_manager`), `with_openai` 2/3 (S3). Elsewhere assets stay
+logical because their IO managers are the project's own (`ConfigurableIOManager` subclasses writing CSV, Parquet or
+Postgres), built by factory functions, from W&B, or not configured. Two projects name their own classes like
+Dagster's - `project_fully_featured` a `SnowflakeIOManager`, `project_multi_tenant` a `DuckDBPandasIOManager` -
+and a first version matching callees by name took them for the integrations (8/9 assets "resolved" in
+`project_fully_featured`, five by coincidence of naming); callees are now looked up through the project's
+definitions and imports first (3/9, the S3 pickles).
+
+### ADR-32: An asset is one dataset, named where its IO manager stores it
+*Context:* `dagster://<key>` connects assets to each other, but not to the dbt models, notebooks and SQL that read
+the same tables and files, and where an asset is stored is decided by resources bound in another file
+(`definitions.py`, `defs/resources.py`). *Decision:* a repository fact, `DagsterIndex`, built in the pre-pass from
+the Python files mentioning `dagster`, evaluates the resources of every `Definitions` / `with_resources` with a
+small total evaluator (module constants, names and attributes of project modules read on demand, `EnvVar` /
+`os.getenv` - the default names the value, as in the Python frontend - `.configured`, `**` merges, keyword
+unpacking) and resolves every asset output it can: a value handed to an IO manager (not `-> None`,
+`MaterializeResult` or a `Nothing` spec) whose resource is one of Dagster's IO managers, or a project subclass of
+one (its own `extension` included). Callees are looked up where Python finds them - a project class names storage
+as its nearest known base does, or not at all. Extraction asks the index per `(key, path)` (the definition closest
+to the file when a key is defined twice) and replaces the logical references of outlets, inlets and `deps` with the
+stored datasets, recording `asset_key`, `io_manager` and `io_manager_key`; the cache traces the answers. The
+implicit default IO manager is not assumed. *Consequences:* Dagster assets join the rest of the lineage by their
+physical names; a change of resources re-extracts only the files naming the assets it moves; IO managers with
+their own `handle_output`, resources built by functions or run config, op outputs and partitions stay logical.
+
+### ADR-33: Code locations by directory and imports, deployments as variants
+*Context:* nothing in the code says which `Definitions` governs an asset - `workspace.yaml` and `[tool.dagster]`
+are optional, components load whole folders, tests build `Definitions` of their own - and resources are often
+selected by the environment, so one asset is stored in a different place per deployment. *Decision:* a file binding
+resources covers its directory and the project modules it imports; for each resource key an asset takes the
+nearest binding (an importing file first, then the deepest directory above it); test files bind nothing. A
+dictionary selected by a value the environment sets yields every entry, labelled by its key (`prod`, `local`);
+the storage of an asset records the labels it holds in (`AssetStorage.variants`, attribute `deployment`), and a
+task's input flows into an output only when their labels meet or come from unrelated choices. Conditionals yield
+both branches unlabelled. *Consequences:* the documented development-to-production pattern gives one lineage per
+deployment without cross-deployment edges (`s3://dev-lake/...` never feeds `snowflake://analytics...`); a
+configuration with environment-dependent conditionals may still pair branches that never run together.

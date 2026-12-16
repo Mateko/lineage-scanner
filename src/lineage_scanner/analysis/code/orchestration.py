@@ -34,11 +34,20 @@ type Span = tuple[int, int]
 
 @dataclass(frozen=True, slots=True)
 class AssetRef:
-    """A declared input / output: a URI or name (resolved like any dataset), or a name within ``namespace``."""
+    """A declared input / output: a URI or name (resolved like any dataset), or a name within ``namespace``.
+
+    ``dataset`` names it outright when the framework says where the asset is stored (a Dagster IO manager);
+    ``attributes`` are recorded on its access. ``variants`` are the deployments the reference holds in when the
+    environment selects the storage (empty: every one) - a task's inputs flow only into outputs of the same
+    deployment.
+    """
 
     value: str
     line: int
     namespace: str = ""
+    dataset: Dataset | None = None
+    attributes: tuple[tuple[str, str], ...] = ()
+    variants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,11 +156,14 @@ def _declared(
     flows: list[Flow],
 ) -> None:  # fmt: skip
     def access(ref: AssetRef, mode: AccessMode, owner: Job, detector: str) -> Access | None:
-        dataset = Dataset(ref.namespace, ref.value, DatasetKind.TABLE) if ref.namespace else resolver.resolve(ref.value)
+        dataset = ref.dataset or (
+            Dataset(ref.namespace, ref.value, DatasetKind.TABLE) if ref.namespace else resolver.resolve(ref.value)
+        )
         if dataset is None:
             return None
+        attributes = freeze_attributes({"dag": dag.dag_id, **dict(ref.attributes)})
         found = Access(dataset, mode, owner, SourceLocation(path, ref.line), f"{dag.framework}.{detector}",
-                       Confidence.HIGH, ref.value, freeze_attributes({"dag": dag.dag_id}))  # fmt: skip
+                       Confidence.HIGH, ref.value, attributes)  # fmt: skip
         accesses.append(found)
         return found
 
@@ -159,17 +171,31 @@ def _declared(
         access(ref, AccessMode.READ, jobs[dag.dag_id], "schedule")
     for task in dag.tasks:
         owner = jobs[f"{dag.dag_id}.{task.task_id}"]
-        inputs = [a for a in (access(r, AccessMode.READ, owner, "inlet") for r in task.inlets) if a]
-        outputs = [a for a in (access(r, AccessMode.WRITE, owner, "outlet") for r in task.outlets) if a]
-        grouped: dict[str, list[Access]] = defaultdict(list)
-        for output in outputs:
-            grouped[output.dataset.id].append(output)
-        for output in (group[0] for group in grouped.values()):
+        inputs = [(r, a) for r in task.inlets if (a := access(r, AccessMode.READ, owner, "inlet"))]
+        outputs = [(r, a) for r in task.outlets if (a := access(r, AccessMode.WRITE, owner, "outlet"))]
+        grouped: dict[str, list[tuple[AssetRef, Access]]] = defaultdict(list)
+        for pair in outputs:
+            grouped[pair[1].dataset.id].append(pair)
+        same = _same_deployment([r for r, _ in inputs], [r for r, _ in outputs])
+        for target_ref, output in (group[0] for group in grouped.values()):
             flows.extend(
                 Flow(i.dataset, output.dataset, owner, output.location, f"{dag.framework}.lineage", Confidence.MEDIUM)
-                for i in inputs
-                if i.dataset != output.dataset
+                for source_ref, i in inputs
+                if i.dataset != output.dataset and same(source_ref, target_ref)
             )
+
+
+def _same_deployment(inputs: list[AssetRef], outputs: list[AssetRef]) -> Callable[[AssetRef, AssetRef], bool]:
+    """Whether an input may flow into an output: their deployments meet, or are named apart (unrelated choices)."""
+    read = {v for ref in inputs for v in ref.variants}
+    written = {v for ref in outputs for v in ref.variants}
+
+    def same(source: AssetRef, target: AssetRef) -> bool:
+        if not source.variants or not target.variants or set(source.variants) & set(target.variants):
+            return True
+        return not (set(source.variants) & written) or not (set(target.variants) & read)
+
+    return same
 
 
 def _relinked(linkage: ModuleLinkage | None, owners: _Owners) -> ModuleLinkage | None:
