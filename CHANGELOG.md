@@ -87,14 +87,19 @@
   cached like the schema catalog), `asset_outputs`, `AssetRef.dataset` / `attributes` / `variants`.
 - `SchemaProvider.prepare(files)`: an optional hook called with every file the provider supports before
   `inputs` / `collect`; the infrastructure provider uses it to see Terraform module calls.
+- `entitix` output format, written by default: `lineage.entitix.json` imports into [Entitix](https://entitix.tech)
+  (*Import*, format JSON) as a data model of entities, columns and data stores, a process per job (the tasks of a
+  workflow as its steps in dependency order) and step-column mappings carrying every column-to-column flow. A column
+  a step maps to several targets gets a step per target (`<step> → <target>`), since Entitix keeps one target per
+  column, step and usage. Checked against Entitix's import (`tests/entitix_import.py`).
 
 ### Changed
 - lineage-scanner is developed by [Entitix](https://entitix.tech). OpenLineage events and facets name their
   producer `https://entitix.tech/lineage-scanner/<version>` (was `urn:lineage-scanner:<version>`). The HTTP user
   agent, `--version`, the HTML and Markdown reports and the package metadata (authors, `[project.urls]`) refer to
   Entitix.
-- The JSON report and the CSV inventory import into Entitix. README: "Use the results in Entitix". `formats`
-  marks both formats, and a scan that writes them says so on stderr (`Exporter.imports_into_entitix`).
+- README: "Use the results in Entitix". `formats` marks the formats Entitix imports, and a scan that writes the
+  Entitix import file says how to import it on stderr (`Exporter.imports_into_entitix`).
 - Terraform: a conditional whose condition is unknown takes its non-empty branch when the other is empty
   (`local.enabled ? x : ""`), and unknowns from operators are named by their operand (`{var.prefix}` instead of
   `{expr}`). In a called module, a `for_each` / `count` known to be empty creates no instance.

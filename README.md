@@ -7,7 +7,8 @@
 
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
 Developed by [Entitix](https://entitix.tech) - self-hosted data governance, column-level lineage and data modeling.
-The JSON report and the CSV inventory [import into Entitix](#use-the-results-in-entitix).
+Every scan writes `lineage.entitix.json`, which [imports into Entitix](#use-the-results-in-entitix) as data models,
+processes and column-level data lineage.
 
 `lineage-scanner` reads a repository - Python, SQL/dbt, notebooks, JVM, JS/TS, Go, .NET, Rust, Ruby, PHP, R,
 Julia, MATLAB, shell, YAML/JSON/TOML/XML configs, OpenAPI/AsyncAPI specs and Terraform - and answers two
@@ -81,8 +82,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
   Marquez, DataHub, OpenMetadata, Atlan or Dataplex; the producer is
-  `https://entitix.tech/lineage-scanner/<version>`), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
-  The JSON report and the CSV inventory import into [Entitix](https://entitix.tech).
+  `https://entitix.tech/lineage-scanner/<version>`), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown,
+  and an import file for [Entitix](https://entitix.tech): data models, processes and column-level data flows.
 - **Fast, and incremental.** Parallel extraction across processes (~900 files/2s on a laptop); with `--cache`,
   re-scans only extract files whose content - or whose consulted table schemas and imports - changed
   (about 8x faster warm scans).
@@ -108,7 +109,7 @@ the universal lexer is used - it is less precise but covers every language.
 ## Usage
 
 ```bash
-# Scan and write reports (default: lineage.json + lineage.html) into ./lineage-report
+# Scan and write reports (default: lineage.json, lineage.html, lineage.entitix.json) into ./lineage-report
 lineage-scan scan path/to/repo
 
 # Pick formats, SQL dialect and confidence threshold
@@ -456,13 +457,14 @@ Every access and flow carries a confidence score so consumers can choose precisi
 
 | Format | File | Use |
 |---|---|---|
-| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit`; imports into [Entitix](https://entitix.tech) |
+| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, diagnostics); input for `impact` and `emit` |
 | `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` + `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
-| `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools; imports into [Entitix](https://entitix.tech) |
+| `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools |
 | `markdown` | `lineage.md` | Summary for pull-request comments |
+| `entitix` | `lineage.entitix.json` | Import file for [Entitix](https://entitix.tech) (*Import*, format JSON): entities, columns and data stores, processes with their steps, column-level data flows |
 
 Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.daily_pnl`,
 `postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
@@ -474,17 +476,26 @@ An example generated from the bundled sample repository is in [docs/example-line
 
 lineage-scanner is developed by [Entitix](https://entitix.tech), self-hosted metadata management aligned with
 DAMA-DMBOK: data models, the processes that move data between them and the business glossary in one graph, on your
-own servers. Entitix imports both reports of a scan:
+own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own import format: on an organization's
+*Import* page choose format *JSON* and upload it. It becomes:
 
-- `lineage.json` - datasets, the jobs that read and write them and the flows between them with column lineage:
-  the processes of a code base, for [column-level data lineage](https://entitix.tech/guides/data-lineage/) and
-  [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across data models and reports.
-- `lineage.csv` - the inventory of data sources, one row per database, table, file, bucket, API, topic or
-  market-data feed, with the files that use it.
+- a data model named after the repository, with an entity per dataset - tables by their SQL name, files, buckets,
+  APIs, Kafka topics and queues by their URI - and the columns their lineage names (`*` stands for a whole dataset);
+- a data store per database, bucket, broker or API host;
+- a process per job; the tasks of a workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state
+  machine) are its steps;
+- what each step reads, writes and updates, with every column-to-column flow, for
+  [column-level data lineage](https://entitix.tech/guides/data-lineage/) and
+  [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across code, SQL, dbt and infrastructure.
 
 ```bash
-lineage-scan scan path/to/repo -f json -f csv -o lineage-report   # then import both files into Entitix
+lineage-scan scan path/to/repo -o lineage-report       # writes lineage-report/lineage.entitix.json
+lineage-scan scan path/to/repo -f entitix -o out/      # only the Entitix import file
 ```
+
+Entitix keeps what it already holds, so importing the file of a later scan adds only what is new. Entitix keeps
+one target column for each column a step reads, so a step whose column feeds several targets becomes one step per
+target (`<step> → <target>`), and no flow is lost.
 
 A scan reads code only. Like Entitix, which keeps metadata only, the reports hold names, locations and redacted
 evidence and never data records, so an inventory of a whole code base can be kept current in Entitix without

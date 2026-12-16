@@ -6,6 +6,7 @@ import logging
 from importlib.metadata import entry_points
 
 from lineage_scanner.exporters.base import ExportContext, Exporter, InventoryRow, inventory
+from lineage_scanner.exporters.entitix import EntitixExporter
 from lineage_scanner.exporters.formats import CsvExporter, DotExporter, JsonExporter, MarkdownExporter, MermaidExporter
 from lineage_scanner.exporters.html import HtmlExporter
 from lineage_scanner.exporters.openlineage import OpenLineageExporter, emit_events
@@ -25,6 +26,7 @@ def available_exporters() -> dict[str, type[Exporter]]:
             DotExporter,
             CsvExporter,
             MarkdownExporter,
+            EntitixExporter,
         )
     }
     for entry in entry_points(group=PLUGIN_GROUP):
@@ -49,6 +51,7 @@ def get_exporter(name: str) -> Exporter:
 __all__ = [
     "CsvExporter",
     "DotExporter",
+    "EntitixExporter",
     "ExportContext",
     "Exporter",
     "HtmlExporter",

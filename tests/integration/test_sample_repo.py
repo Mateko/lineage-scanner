@@ -12,7 +12,10 @@ from typer.testing import CliRunner
 from lineage_scanner import scan
 from lineage_scanner.cli.app import app
 from lineage_scanner.config import ScanConfig
+from lineage_scanner.exporters import ExportContext
+from lineage_scanner.exporters.entitix import entitix_document
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
+from tests.entitix_import import import_document
 
 SECRETS = ("SuperSecret123", "TopSecretPwd", "password=pw&", "password=secret")
 
@@ -143,13 +146,32 @@ def test_column_lineage_survives_end_to_end(result: ScanResult) -> None:
     }
 
 
+def test_the_entitix_export_imports_without_losing_a_flow(result: ScanResult) -> None:
+    document = entitix_document(result.graph, ExportContext(project="sample_repo"))
+    imported = import_document(document)
+    assert imported.errors == []
+    assert not imported.skipped
+    written = {(f"{m['source_table']}.{m['source_column']}", f"{m['target_table']}.{m['target_column']}")
+               for m in document["mappings"] if m["target_table"]}  # fmt: skip
+    assert imported.flows == written
+    assert imported.flows >= {
+        ("raw.trades.qty", "mart.daily_pnl.pnl"),
+        ("ref.desks.name", "mart.daily_pnl.desk"),  # also a join key of the query
+        ("mart.daily_pnl.desk", "mart.v_desk_pnl.desk"),
+        ("stg_fills.qty", "fct_positions.position"),  # one column, two targets
+        ("stg_fills.qty", "fct_positions.cost_basis"),
+        ("mart.daily_prices.*", "risk.exposures.*"),
+        ("mart.daily_prices.*", "exposures_v.*"),
+    }
+
+
 def test_no_secret_leaks_in_any_format(sample_repo: Path, tmp_path: Path) -> None:
     runner = CliRunner()
     outcome = runner.invoke(
         app,
         [
             "scan", str(sample_repo), "-o", str(tmp_path), "-q", "--workers", "1",
-            *[arg for name in ("json", "html", "csv", "markdown", "openlineage", "mermaid", "dot") for arg in ("-f", name)],
+            *[arg for name in ("json", "html", "csv", "markdown", "openlineage", "mermaid", "dot", "entitix") for arg in ("-f", name)],
         ],
     )  # fmt: skip
     assert outcome.exit_code == 0, outcome.output
@@ -193,9 +215,10 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     assert "imports into Entitix" in " ".join(runner.invoke(app, ["formats"]).output.split())
 
     assert "Entitix" not in scanned.output  # quiet
-    hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e"), "-f", "csv", "-f", "mermaid"])
+    hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e")])  # the default formats
     assert hinted.exit_code == 0, hinted.output
-    assert "Import lineage.csv into Entitix" in " ".join(hinted.stderr.split())
+    assert {p.name for p in (tmp_path / "e").iterdir()} == {"lineage.json", "lineage.html", "lineage.entitix.json"}
+    assert "Import lineage.entitix.json into Entitix" in " ".join(hinted.stderr.split())
     assert "Entitix" not in hinted.stdout  # stdout lists the files written
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
 

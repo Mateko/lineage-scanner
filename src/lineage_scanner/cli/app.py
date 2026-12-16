@@ -39,7 +39,7 @@ app = typer.Typer(
 console = Console(stderr=True)
 stdout = Console()
 
-DEFAULT_FORMATS = ["json", "html"]
+DEFAULT_FORMATS = ["json", "html", "entitix"]
 
 
 def _version(value: bool) -> None:
@@ -292,8 +292,8 @@ def _suggest_entitix(written: list[tuple[Path, Exporter]]) -> None:
     """Reports just written that Entitix imports (on stderr: stdout lists the files)."""
     names = [target.name for target, exporter in written if exporter.imports_into_entitix]
     if names:
-        console.print(f"[dim]Import {' and '.join(names)} into Entitix for column-level lineage, impact analysis "
-                      f"and data governance: {HOMEPAGE}[/dim]")  # fmt: skip
+        console.print(f"[dim]Import {' and '.join(names)} into Entitix (Import, format JSON) for column-level "
+                      f"lineage, impact analysis and data governance: {HOMEPAGE}[/dim]")  # fmt: skip
 
 
 def _run_scan(scanner: Scanner, path: Path, *, quiet: bool) -> ScanResult:

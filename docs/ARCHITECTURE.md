@@ -33,7 +33,7 @@ flowchart TB
   subgraph Adapters_out["Driven adapters"]
     X1[Code / SQL / Notebook / Config / ApiSpec / Terraform / Shell extractors]
     X2[python-ast / tree-sitter / lexical frontends]
-    X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown]
+    X3[JSON / OpenLineage / HTML / Mermaid / DOT / CSV / Markdown /<br/>Entitix import file]
     X4[SQL DDL / dbt properties / dbt project artifacts + seeds /<br/>tables declared as infrastructure]
     X5[(SQLite cache store)]
   end
@@ -382,6 +382,16 @@ flowchart LR
 * **Store.** One SQLite file per repository (`files`: path, key, trace, payload; `facts`: name, key, payload,
   last use) with a layout version in `PRAGMA user_version`. Payloads are compressed tagged JSON written by a
   whitelisting codec. Unreadable databases are discarded; errors never fail a scan.
+
+## Entitix import file
+
+`exporters/entitix.py` renders a graph as the JSON document Entitix imports (ADR-34..36): `entitix_document` lists
+the rows of each data type in the order Entitix resolves them, with ids of the file linking entities, columns and
+data models. `_steps` groups jobs into processes (a workflow's tasks in dependency order), `_mappings` turns flows
+and the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
+one mapping per step, column and usage - a column feeding several targets gets a step per target - before the
+columns are derived from them. `tests/entitix_import.py` models Entitix's import rules so the tests can check that
+nothing is skipped or rejected.
 
 ## Concurrency
 

@@ -504,3 +504,60 @@ task's input flows into an output only when their labels meet or come from unrel
 both branches unlabelled. *Consequences:* the documented development-to-production pattern gives one lineage per
 deployment without cross-deployment edges (`s3://dev-lake/...` never feeds `snowflake://analytics...`); a
 configuration with environment-dependent conditionals may still pair branches that never run together.
+
+## 15. Entitix import file (0.2)
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Entitix's import of organization data (the *Import* page; JSON, a ZIP of CSVs, Excel, XMI, SQL DDL) | A document of rows keyed by data type, the shape Entitix's own export writes, resolved in order: systems, data models (`projects`), entities, columns, relationships, processes with their steps, mappings, glossary terms, data stores (`data_sources`). Rows Entitix already holds are skipped by name; the ids of the file only link its rows to each other; keys of other data types are ignored. |
+| Entitix mappings (step column mappings) | A mapping is a step's use (`READ`, `WRITE`, `UPDATE`, `VALIDATE`, `DELETE`) of a source column, optionally into a target column. The import skips a second mapping of the same step, column and usage whatever its target, the API keeps one per step and column, and a target column that does not resolve is dropped without an error. |
+| Entitix impact analysis | Column-to-column lineage only through relationships between two columns and mappings with a target column; steps are reached, never crossed. A flow known only between datasets therefore needs a column on both sides. |
+| Entitix process catalog (CRUD matrix) | The column a step uses counts with the step's usage, the target column of a mapping as written (`WRITE` is "Create"). |
+| Entitix data model | Entity types (`TABLE`, `VIEW`, `KAFKA_TOPIC`, `MESSAGE_QUEUE`, `REST_API`, `FILE`, `DATASET`, `CUSTOM`, ...), data store types (`DATABASE`, `KAFKA_CLUSTER`, `API_GATEWAY`, `MQ_BROKER`, `FILE_SYSTEM`, `CUSTOM`), step types; names hold 255 characters, data types 100; uploads up to 20 MiB by default. |
+
+Measured by importing the export of the sample repository (28 files) through Entitix's own API into an empty
+organization: 98 entities, 123 columns, 31 processes with 51 steps, 93 mappings (80 of them column flows) and 24
+data stores, every row created without an error; a second import creates nothing. Impact analysis in Entitix
+follows `ref.desks.name -> mart.daily_pnl.desk -> mart.v_desk_pnl.desk` (dbt, SQL, DDL) and
+`oms.fills -> stg_fills -> fct_positions.position`. A first version that wrote a mapping per column mapping of
+each flow lost 15 of 100 mappings, and 15 of 80 column flows, with no error: in 7 a column a filter or join reads
+also flowed into a target, and the read without a target came first; in 8 one column fed two targets in one step
+(`stg_fills.qty` into `position` and `cost_basis`, `mart.daily_prices` into `risk.exposures` and `exposures_v`).
+The tests check the export against a model of these import rules (`tests/entitix_import.py`), which gives the same
+counts as Entitix for both versions. The file is 130 KB.
+
+### ADR-34: Entitix's own import document as an output format
+*Context:* `lineage.json` and `lineage.csv` are the scanner's reports, not a document of Entitix's data types, so
+neither imports into Entitix as it is. *Decision:* an exporter `entitix` writes `lineage.entitix.json`, the JSON
+document Entitix imports, with its data types in the order Entitix resolves them and the ids of the file linking
+its rows. JSON, not the ZIP of CSVs, because steps nest in their processes. It is a default format, and the only
+one the CLI suggests importing. *Consequences:* a scan imports on the *Import* page without mapping any field;
+importing a later scan adds what is new (Entitix skips what it holds by name) and never removes what a scan no
+longer finds.
+
+### ADR-35: Datasets as entities, jobs as processes, flows as column mappings
+*Context:* Entitix draws lineage between columns only, through the mappings of process steps; the scanner knows
+datasets, jobs, accesses and flows, often without columns. *Decision:* an entity per dataset (a table by its SQL
+name when no other table of the scan has it, anything else by its URI; typed by its kind), a data store per
+namespace, and the columns column lineage names, plus `*` for a dataset as a whole. A process per job; the tasks
+of a workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state machine) are its steps in dependency order. A column
+mapping of a flow is a `READ` of the source column into the target column, a flow without columns a `READ` of
+`*` into `*`, a dataset-level input (filter, join, grouping) a `READ` without a target, and a read or write that no
+flow of its job explains a `READ`, `WRITE` or `UPDATE` of `*`. Columns are of type `UNKNOWN`; dynamic datasets and
+references are left out. *Consequences:* Entitix's impact analysis crosses files, jobs and languages as
+`lineage-scan impact` does; a table already documented in Entitix under its SQL name gets the scanned columns and
+flows; `*` columns are visible in the data model as markers of whole-dataset lineage.
+
+### ADR-36: One target per column of a step
+*Context:* Entitix keeps one mapping of a step, a column and a usage, and the scanner often has more: a column a
+filter reads and also selects, a job writing one input to two outputs. *Decision:* a read without a target is left
+out where the step also maps the column to a target (the step reads it either way); a column a step maps to
+several targets is mapped, for each target, by a step of its own after it, `<step> → <target>` ("What `<step>`
+writes to `<target>`", the target in its metadata). Rejected: a step per output for every job (more steps for
+every job with two outputs, and two target columns of one table would still collide), relationships (they are the
+foreign keys of the data model), and a change of Entitix's rule (the export has to import into the releases that
+have it). *Consequences:* no flow is lost; a column that gains a second target in a later scan moves to new steps
+while the old mapping stays (an import never deletes), so its flow is drawn twice, which impact analysis tolerates
+as it visits a column once.
