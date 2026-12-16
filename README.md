@@ -1,5 +1,10 @@
 # lineage-scanner
 
+[![CI](https://github.com/Mateko/lineage-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/Mateko/lineage-scanner/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lineage-scanner)](https://pypi.org/project/lineage-scanner/)
+[![Python](https://img.shields.io/pypi/pyversions/lineage-scanner)](https://pypi.org/project/lineage-scanner/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Mateko/lineage-scanner/blob/main/LICENSE)
+
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
 Developed by [Entitix](https://entitix.tech) - self-hosted data governance, column-level lineage and data modeling.
 The JSON report and the CSV inventory [import into Entitix](#use-the-results-in-entitix).
@@ -43,6 +48,7 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 - [Extending](#extending)
 - [Limitations](#limitations)
 - [Development](#development)
+- [License](#license)
 
 ## Highlights
 
@@ -88,11 +94,13 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
 Requires Python 3.12+.
 
 ```bash
-uv tool install "git+https://github.com/Mateko/lineage-scanner.git"              # CLI only
-uv tool install "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+uv tool install "lineage-scanner[treesitter]"   # or: pipx install "lineage-scanner[treesitter]"
+uv tool install lineage-scanner                 # without the tree-sitter parsers (JVM, JS/TS, Go, .NET ...)
 # or, inside a project
-uv add "lineage-scanner[treesitter] @ git+https://github.com/Mateko/lineage-scanner.git"
+uv add "lineage-scanner[treesitter]"            # or: pip install "lineage-scanner[treesitter]"
 ```
+
+The development version: `uv tool install "git+https://github.com/Mateko/lineage-scanner.git"`.
 
 The `treesitter` extra adds exact parsers for Java, Kotlin, Scala, JS/TS, Go, C#, Rust, Ruby and PHP. Without it
 the universal lexer is used - it is less precise but covers every language.
@@ -205,8 +213,8 @@ Before extraction, a **schema pre-pass** builds a catalog of table schemas (see
 modules; every worker process uses both. After extraction, the **cross-module linker** resolves what single
 files could not know (see [Cross-module data-flow](#cross-module-data-flow)).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
-[docs/RESEARCH.md](docs/RESEARCH.md) for the research and design decisions behind it.
+See [docs/ARCHITECTURE.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/ARCHITECTURE.md) for the design (hexagonal core, patterns, algorithms) and
+[docs/RESEARCH.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/RESEARCH.md) for the research and design decisions behind it.
 
 ### Schema-aware column lineage
 
@@ -460,7 +468,7 @@ Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.
 `postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
 `kafka://exec.reports.v1`, `bloomberg://SPX Index`, `dynamic://etl.py:42:path`.
 
-An example generated from the bundled sample repository is in [docs/example-lineage.md](docs/example-lineage.md).
+An example generated from the bundled sample repository is in [docs/example-lineage.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/example-lineage.md).
 
 ## Use the results in Entitix
 
@@ -509,11 +517,11 @@ cache_dir: .cache/lineage          # default: per-user cache directory (--cache-
 schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
 ```
 
-A complete example lives in [examples/.lineage-scanner.yml](examples/.lineage-scanner.yml).
+A complete example lives in [examples/.lineage-scanner.yml](https://github.com/Mateko/lineage-scanner/blob/main/examples/.lineage-scanner.yml).
 
 ## Extending
 
-**Add a library with YAML** - no code required ([docs/RULES.md](docs/RULES.md) documents the full syntax):
+**Add a library with YAML** - no code required ([docs/RULES.md](https://github.com/Mateko/lineage-scanner/blob/main/docs/RULES.md) documents the full syntax):
 
 ```yaml
 # lineage-rules.yml
@@ -606,4 +614,6 @@ src/lineage_scanner/
 tests/          unit + integration tests, polyglot sample repository fixture
 ```
 
-License: proprietary - private repository, all rights reserved.
+## License
+
+MIT © [Entitix](https://entitix.tech) - see [LICENSE](https://github.com/Mateko/lineage-scanner/blob/main/LICENSE).

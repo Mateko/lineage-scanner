@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-16
 
 ### Added
 - Schema-aware column lineage: a schema pre-pass learns table schemas from DDL, views/CTAS and dbt models
