@@ -11,7 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from lineage_scanner.analysis.code.application import ApplicationIndex
 from lineage_scanner.analysis.code.dagster_io import DagsterIndex
+from lineage_scanner.analysis.code.exchange import with_exchanged_columns
 from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
 from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.iac.terraform import FileReader, TerraformIndex, is_terraform_file
@@ -82,7 +84,10 @@ class Scanner:
         terraform = self.index_terraform(root, files)
         schemas = self.collect_schemas(files, cache)
         dagster = self.index_dagster(root, files, cache)
-        facts = RepositoryFacts(schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)), dagster)
+        application = self.index_application(files, cache)
+        facts = RepositoryFacts(
+            schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)), dagster, application
+        )
         results = self._results(files, project, facts, cache, progress)
         linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
@@ -90,6 +95,7 @@ class Scanner:
         if self._config.min_confidence > 0:
             graph = graph.filtered(self._config.min_confidence)
         graph = graph.with_schemas(schemas.catalog.dataset_schemas(graph.datasets.values()))
+        graph = with_exchanged_columns(graph, application.routes)
         if cache is not None:
             cache.save(files)
         return ScanResult(
@@ -129,13 +135,26 @@ class Scanner:
     def index_dagster(root: Path, files: list[SourceFile], cache: ScanCache | None = None) -> DagsterIndex:
         """Where the IO managers of the repository's Dagster code locations store each asset."""
         python = [f for f in files if f.language is Language.PYTHON]
-        key = cache.dagster_key(python) if cache is not None else ""
+        key = cache.python_key(python) if cache is not None else ""
         index = cache.dagster(key) if cache is not None else None
         if index is None:
             sources = [(f.relative_path, text) for f in python if "dagster" in (text := f.read_text())]
             index = DagsterIndex.build(sources, (f.relative_path for f in python), FileReader(str(root)).read)
             if cache is not None:
                 cache.remember_dagster(key, index)
+        return index
+
+    @staticmethod
+    def index_application(files: list[SourceFile], cache: ScanCache | None = None) -> ApplicationIndex:
+        """The ORM models and API routes the repository's Python modules declare."""
+        python = [f for f in files if f.language is Language.PYTHON]
+        paths = [f.relative_path for f in python]
+        key = cache.python_key(python) if cache is not None else ""
+        index = cache.application(key, paths) if cache is not None else None
+        if index is None:
+            index = ApplicationIndex.build(((f.relative_path, f.read_text()) for f in python), paths)
+            if cache is not None:
+                cache.remember_application(key, index)
         return index
 
     def index_modules(self, files: list[SourceFile]) -> ModuleIndex | None:

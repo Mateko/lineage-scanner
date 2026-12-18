@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from lineage_scanner import __version__
+from lineage_scanner.areas import AreaPlan
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import AccessMode, Dataset, DatasetKind
 
@@ -32,6 +33,8 @@ class ExportContext:
     generated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat(timespec="seconds"))
     version: str = __version__
     max_nodes: int = 400
+    areas: AreaPlan = field(default_factory=AreaPlan)
+    """What people decided on the areas of the code base."""
 
 
 class Exporter(ABC):

@@ -8,7 +8,7 @@ from pathlib import Path, PurePath
 import pytest
 
 from lineage_scanner.config import ConfigError, ScanConfig
-from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, is_test_path
+from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery, is_migration_path, is_test_path
 from lineage_scanner.discovery.languages import Language, detect_language
 from lineage_scanner.domain.graph import LineageGraph, LineageGraphBuilder
 from lineage_scanner.domain.models import (
@@ -82,6 +82,20 @@ def test_discovery_respects_gitignore_excludes_and_binaries(tmp_path: Path) -> N
 )  # fmt: skip
 def test_test_code_is_known_by_the_conventions_of_its_frameworks(path: str, test: bool) -> None:
     assert is_test_path(path) is test
+
+
+@pytest.mark.parametrize(
+    ("path", "migration"),
+    [
+        ("shop/orders/migrations/0007_tax.py", True), ("db/migrate/20240102030405_add_tax.rb", True),
+        ("src/main/resources/db/migration/V2__tax.sql", True), ("migrations/versions/3f2a9b1c7d4e_tax.py", True),
+        ("db/migrations/postgres/000012_tax.up.sql", True), ("db/revisions/tenant-migration.sql", True),
+        ("app/customer_migration/service.py", False), ("web/settings/migrations/review.tsx", False),
+        ("docs/versions/index.md", False), ("etl/2024_load.py", False),
+    ],
+)  # fmt: skip
+def test_migrations_are_known_by_the_conventions_of_their_tools(path: str, migration: bool) -> None:
+    assert is_migration_path(path) is migration
 
 
 def test_config_loading(tmp_path: Path) -> None:

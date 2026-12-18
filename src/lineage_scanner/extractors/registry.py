@@ -92,6 +92,7 @@ def build_context(config: ScanConfig, project: str, facts: RepositoryFacts | Non
         options=CodeAnalysisOptions(include_dynamic=config.include_dynamic, include_literals=config.include_literals),
         modules=modules if config.cross_module else None,
         dagster=facts.dagster,
+        application=facts.application,
     )
     return ExtractionContext(config, project, resolver, sql, engine, classifier, code, facts.terraform, facts.files)
 

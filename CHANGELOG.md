@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-19
 
 ### Added
 - Columns and API attributes: column types, nullability, primary keys and descriptions are kept from DDL, dbt
@@ -17,17 +17,41 @@
   typed as the database names them (`VARCHAR(255)`, `TIMESTAMP WITH TIME ZONE`), with nullability, primary keys,
   comments and foreign keys. Read with `ast`, nothing is imported; modules without models are no input of the
   schema catalog, so editing them keeps it cached.
+- The queries of SQLAlchemy models are reads and writes of their tables, with the columns the code names:
+  `session.query(...)` chains, `select` / `insert` / `update` / `delete` run by `execute`, `session.get`, new rows,
+  attributes set on rows, `session.delete`, Flask-SQLAlchemy's `Model.query` (detector `sqlalchemy.orm`).
+- The routes of FastAPI and Flask applications with the path they are served under, router and blueprint prefixes composed
+  across modules (detector `web.route`, `role=server`), and flows between an endpoint and the tables its handler uses,
+  through functions of other modules too.
+- The fields those endpoints return and are sent, from the Pydantic models and returned dictionaries of the code, typed as
+  in OpenAPI; and which column is which field: the flows between endpoints and tables have columns.
+- The revisions of an Alembic environment are the tasks of one workflow, in their order, titled with their messages.
+- Accesses found in SQL list the columns a statement writes, selects and filters by (`columns`, `condition_columns`);
+  flows in `lineage.json` have the function they are in (`scope`).
+- The Entitix import file is divided into areas, at most 40, a data model each, where a code base has more than 20 entities: by
+  what its processes change, the APIs they serve, foreign keys, the modules that declare the tables, the folders the code is
+  in and names. `lineage-scan areas` writes the proposal to `.lineage-areas.yml` (setting `areas_file`), where people
+  rename, merge and split areas and put them in other systems; scans follow it, and the command adds what it does not name
+  yet.
+- Schemas keep foreign keys (`references` in `lineage.json`), of SQLAlchemy models and of DDL.
+- TypeScript and JavaScript functions bound to names, members of objects and methods of classes are scopes of their own
+  (`usersApi.list`); text an interface shows (`placeholder`, `aria-label`) is no data path.
 
 ### Changed
 - The Entitix import file names entities as their systems name them, as Entitix's own data models do: topics and
   queues by name, files by path, market data by vendor and instrument; tables keep their SQL name, objects their
-  URI. An API is one entity, named by its host (`positions.quant.internal`, `<repository> API` for relative URLs),
-  whose columns are its endpoints (`/orders/{id}`), typed by the HTTP methods the code calls them with and
-  described with the fields of their payloads. Datasets of two systems with one name are named with their system
-  (`orders · warehouse`). The URI stays in the description. Processes are `<job> · <repository>`, a one-step
-  process's step is named after its file, and jobs that only name data stores (configuration files, CI workflows)
-  are no longer processes. A scan exported by 0.2.0 imports under the old names, so its entities stay next to the
-  new ones.
+  URI. Datasets of two systems with one name are named with their system (`orders · warehouse`). The URI stays in the
+  description. A scan exported by 0.2.0 imports under the old names, so its entities stay next to the new ones.
+- An API is an entity per resource in the Entitix import file (`users API`, `orders API`; with the host for the API of another
+  system), whose columns are the fields its endpoints return and are sent, or the parameters of its calls where nothing
+  declares them. Paths are in its description.
+- Processes in the Entitix import file say what is done: `Manage orders · <repository>` for the requests to an API the code
+  serves, with a step per request (`Create order`) that maps the fields it stores or returns; `Load prices ·
+  <repository>` for any other module, with its functions as steps. Permission checks, logs, the clients of the served API,
+  helper modules, database migrations (Alembic, Django, Rails, Flyway, golang-migrate), seeds and jobs that only name data
+  stores are no longer processes or steps.
+- What a step does in the Entitix import file is a create, read, update or delete of the columns the code names,
+  instead of a read or write of `*`, which is left for datasets that declare no column.
 - The Entitix import file documents what the code base does with data: the evidence of its tests is left out, and
   a dataset is an entity when the code reads, writes or calls it, or a schema declares it, and some evidence is
   sure of it (a URL or a connection string the code only mentions, a string that only looks like a path, a name
@@ -41,6 +65,7 @@
 ### Fixed
 - A scan no longer reads the reports of the last one: the output directory is skipped when it is inside the
   scanned repository, and `lineage-report/` always.
+- An empty string in double quotes (`name != ""` in BigQuery) is no longer a column without a name.
 
 ## 0.2.0 - 2026-12-16
 

@@ -70,7 +70,7 @@ def test_a_model_declares_the_columns_of_its_table_with_their_types() -> None:
         SchemaField("note", "VARCHAR", True),
         SchemaField("price", "NUMERIC(18, 4)", True),
         SchemaField("state", "ENUM(Status)", False),
-        SchemaField("desk_id", "INTEGER", True, description="References ref.desks.id."),
+        SchemaField("desk_id", "INTEGER", True, description="References ref.desks.id.", references="ref.desks.id"),
         SchemaField("created_at", "TIMESTAMP WITH TIME ZONE", True, description="When the row was written"),
     ], "its own columns, then those of its mixin; a relationship is no column"
     assert relations["columns"] == [SchemaField("id", "INTEGER", False, True)]
@@ -116,3 +116,23 @@ def test_a_scan_types_the_tables_of_its_models(tmp_path: Path) -> None:
     files = FileDiscovery(DiscoveryOptions()).discover(tmp_path)
     relevant, _ = SchemaCollector.create().inputs(files)
     assert [f.relative_path for f in relevant] == ["app/models.py"], "a module without models is no schema input"
+
+
+def test_a_scan_reads_models_written_only_in_the_style_of_sqlalchemy_2(tmp_path: Path) -> None:
+    (tmp_path / "coupon.py").write_text(
+        "from sqlalchemy import ForeignKey, String\nfrom sqlalchemy.orm import Mapped, mapped_column\n"
+        "from shop.kit import RecordModel\n\n\nclass Coupon(RecordModel):\n    __tablename__ = 'coupons'\n"
+        "    code: Mapped[str] = mapped_column(String(20))\n"
+        "    order_id: Mapped[int] = mapped_column(ForeignKey('orders.id'))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "gift.py").write_text(
+        "from sqlalchemy.orm import Mapped\nfrom shop.kit import RecordModel\n\n\n"
+        "class Gift(RecordModel):\n    __tablename__ = 'gifts'\n    amount: Mapped[int]\n",
+        encoding="utf-8",
+    )
+    scanner = Scanner(ScanConfig(load_plugins=False))
+    catalog = scanner.collect_schemas(scanner.discover(tmp_path)).catalog
+    coupons, gifts = catalog.lookup("coupons"), catalog.lookup("gifts")
+    assert coupons is not None and gifts is not None and gifts.columns == ("amount",)
+    assert {f.name: f.references for f in coupons.fields} == {"code": "", "order_id": "orders.id"}

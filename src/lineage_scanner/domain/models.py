@@ -205,6 +205,11 @@ class Job:
     """Job that schedules this one - the DAG of an Airflow task."""
     upstream: tuple[str, ...] = field(default=(), compare=False)
     """Jobs that must finish before this one starts (task dependencies)."""
+    title: str = field(default="", compare=False)
+    """What people call the job, where its code says: the message of a database migration, the title of a
+    workflow (``""``: its name)."""
+    entry_point: bool = field(default=False, compare=False)
+    """The code says it is run by itself (``if __name__ == "__main__"``), not only by the modules importing it."""
 
     @property
     def source_path(self) -> str:
@@ -218,6 +223,24 @@ class Job:
 UNIT_ATTRIBUTE: Final = "unit"
 """Access attribute naming the part of a job it belongs to - a template resource, a Kubernetes object, a
 connector. Unexplained writes are only paired with reads of the same unit when co-occurrence is inferred."""
+
+SERVER_ROLE: Final = "server"
+"""``role`` attribute of the access to an endpoint by the function that handles its requests."""
+
+SUMMARY_ATTRIBUTE: Final = "summary"
+"""Access attribute with what the code says the function does: the first line of its documentation."""
+
+PARAMETERS_ATTRIBUTE: Final = "parameters"
+"""Access attribute listing, comma-separated, the path and query parameters of an endpoint or a call of it."""
+
+COLUMNS_ATTRIBUTE: Final = "columns"
+"""Access attribute listing, comma-separated, the columns of the dataset the access reads or writes: what an SQL
+statement selects, filters by, inserts or sets, what an ORM query names. Absent: the access uses the whole dataset
+(or which columns is unknown)."""
+
+CONDITION_ATTRIBUTE: Final = "condition_columns"
+"""Access attribute listing, comma-separated, the columns of the dataset a write reads to choose its rows: the
+condition of an ``UPDATE`` / ``DELETE`` / ``MERGE``."""
 
 DATASET_LEVEL: Final = ""
 """``ColumnMapping.target_column`` of a mapping that affects the whole target dataset (filters, joins ...)."""
@@ -265,6 +288,8 @@ class Flow:
     detector: str
     confidence: float = Confidence.MEDIUM
     columns: tuple[ColumnMapping, ...] = ()
+    scope: str = field(default="", compare=False)
+    """The function of the job the data moves in (``""``: not known, or the job as a whole)."""
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -282,6 +307,8 @@ class SchemaField:
     """``None`` when the schema does not say."""
     primary_key: bool = False
     description: str = ""
+    references: str = ""
+    """The column a foreign key refers to (``users.id``), or only its table (``users``)."""
 
     def completed(self, other: SchemaField) -> SchemaField:
         """This field, with what it leaves unsaid taken from ``other`` (the description documentation gives)."""
@@ -291,6 +318,7 @@ class SchemaField:
             self.nullable if self.nullable is not None else other.nullable,
             self.primary_key or other.primary_key,
             self.description or other.description,
+            self.references or other.references,
         )
 
 

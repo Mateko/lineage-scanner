@@ -18,9 +18,11 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Final
 
 from lineage_scanner.analysis.code.airflow import parse_dags
+from lineage_scanner.analysis.code.alembic import parse_migrations
 from lineage_scanner.analysis.code.dagster import parse_definitions
 from lineage_scanner.analysis.code.model import (
     MODULE_SCOPE,
@@ -115,6 +117,7 @@ class PythonFrontend:
         model.imports = imports.aliases
         if isinstance(tree, ast.Module):
             model.dags = _workflows(tree, source, path, model.diagnostics)
+            model.entry_point = PurePosixPath(path).name == "__main__.py" or any(map(_is_main_guard, tree.body))
         return model
 
     @staticmethod
@@ -242,9 +245,11 @@ class _Visitor(ast.NodeVisitor):
         key = self._child_key(node.name)
         class_key = self._scope.key if self._scope.kind == "class" else None
         arguments = node.args
-        params = tuple(a.arg for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs))
+        declared = (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
+        params = tuple(a.arg for a in declared)
+        annotations = tuple((a.arg, source_text(a.annotation)) for a in declared if a.annotation is not None)
         self.model.functions.append(
-            FunctionDef(scope=key, name=node.name, params=params, line=node.lineno, class_name=class_key)
+            FunctionDef(key, node.name, params, node.lineno, class_name=class_key, annotations=annotations)
         )
         self._scopes.append(_Scope(key, "function"))
         self._seed_defaults(arguments)
@@ -710,7 +715,8 @@ _WORKFLOW_PARSERS: Final = (("airflow", parse_dags), ("dagster", parse_definitio
 
 
 def _workflows(tree: ast.Module, source: str, path: str, diagnostics: list[str]) -> tuple[Dag, ...]:
-    """Airflow DAGs, Dagster assets / jobs and Prefect flows the module defines (frameworks it mentions)."""
+    """Airflow DAGs, Dagster assets / jobs, Prefect flows and Alembic revisions the module defines (frameworks it
+    mentions)."""
     found: list[Dag] = []
     for framework, parse in _WORKFLOW_PARSERS:
         if framework in source:
@@ -718,4 +724,11 @@ def _workflows(tree: ast.Module, source: str, path: str, diagnostics: list[str])
                 found.extend(parse(tree))
             except RecursionError:
                 diagnostics.append(f"{path}: {framework} workflow structure too deeply nested")
+    if "alembic" in source:
+        found.extend(parse_migrations(tree, path))
     return tuple(found)
+
+
+def _is_main_guard(node: ast.stmt) -> bool:
+    """``if __name__ == "__main__":``"""
+    return isinstance(node, ast.If) and "__main__" in ast.dump(node.test) and "__name__" in ast.dump(node.test)

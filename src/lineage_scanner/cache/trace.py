@@ -9,7 +9,8 @@ answer form the file's :class:`Trace`. A cached result is reused when re-asking 
 facts gives the same answers - *verifying traces*, the scheme of Shake and Ninja ("Build Systems a la Carte"),
 with early cutoff at the granularity of a single relation, import or Terraform symbol. The instances of a
 Terraform module are a fact too: a new call of a child module elsewhere adds an instance to evaluate. So is the
-storage of a Dagster asset: binding another IO manager re-extracts the files that name the asset.
+storage of a Dagster asset: binding another IO manager re-extracts the files that name the asset. And so are the
+models and routes of an application: renaming a table re-extracts the files that query its model.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import hashlib
 from collections.abc import Iterable
 from typing import Final
 
+from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel, Route, application_digest
 from lineage_scanner.analysis.code.dagster_io import AssetStorage, DagsterStorage, storage_digest
 from lineage_scanner.analysis.code.modules import ModuleResolver
 from lineage_scanner.analysis.iac.terraform import ModuleInstance, TerraformSymbols, Value
@@ -32,6 +34,8 @@ INSTANCES: Final = "terraform-instances"
 FILE: Final = "file"
 LISTING: Final = "listing"
 DAGSTER: Final = "dagster"
+MODEL: Final = "orm-model"
+ROUTES: Final = "routes"
 
 type Trace = tuple[tuple[str, str, str], ...]
 """``(fact, query, answer digest)`` triples, sorted."""
@@ -150,6 +154,26 @@ class TracedDagster:
         return found
 
 
+class TracedApplication:
+    """:class:`ApplicationFacts` that record every model and the routes of every module they are asked about."""
+
+    __slots__ = ("_application", "_recorder")
+
+    def __init__(self, application: ApplicationFacts, recorder: Recorder) -> None:
+        self._application = application
+        self._recorder = recorder
+
+    def model(self, name: str, importer: str) -> OrmModel | None:
+        found = self._application.model(name, importer)
+        self._recorder.record(MODEL, _module_query(name, importer), application_digest(found))
+        return found
+
+    def routes(self, module: str) -> tuple[Route, ...]:
+        found = self._application.routes(module)
+        self._recorder.record(ROUTES, module, application_digest(found))
+        return found
+
+
 def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
     """``facts`` behind recording proxies."""
     return RepositoryFacts(
@@ -158,6 +182,7 @@ def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
         terraform=TracedTerraform(facts.terraform, recorder) if facts.terraform is not None else None,
         files=TracedFiles(facts.files, recorder) if facts.files is not None else None,
         dagster=TracedDagster(facts.dagster, recorder) if facts.dagster is not None else None,
+        application=TracedApplication(facts.application, recorder) if facts.application is not None else None,
     )
 
 
@@ -189,6 +214,11 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
     if fact == DAGSTER and facts.dagster is not None:
         key, _, path = query.partition("\x00")
         return storage_digest(facts.dagster.storage(key, path))
+    if fact == MODEL and facts.application is not None:
+        name, _, importer = query.partition("\x00")
+        return application_digest(facts.application.model(name, importer))
+    if fact == ROUTES and facts.application is not None:
+        return application_digest(facts.application.routes(query))
     files = facts.files or facts.terraform
     if fact == FILE and files is not None:
         return _text_digest(files.read(query))

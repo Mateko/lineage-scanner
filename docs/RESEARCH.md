@@ -97,7 +97,9 @@ and transferable between worker processes.
 * ~~Readable entity and process names in Entitix.~~ (see section 17)
 * ~~Columns of SQLAlchemy models; an API as one entity of its endpoints; only the data the code base uses in
   Entitix.~~ (see section 18)
-* The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; Django and SQLModel models.
+* ~~The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; routes linked to the tables
+  their handlers use; an API as an entity per resource.~~ (see section 19) Remaining: Django and SQLModel models,
+  Django and Express routes.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -742,3 +744,197 @@ API of a code base reads as one data model, impact analysis still names the endp
 PUT of one endpoint by one step are its read and its write; the payload fields of an endpoint are no columns of
 their own (their lineage is the endpoint's), unlike the demo data and the harvest, which document an operation or a
 schema with its fields.
+
+## 19. Applications end to end: APIs by resource, linked to their tables
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Import of section 18's file into Entitix, judged by the person it is made for | One entity holding every endpoint is as little use as one per endpoint: its resources (users, orders) are what one relates to data. Processes named by file paths say nothing. `*` and "delete `*`" say nothing, and Entitix draws lineage between columns, so it shows nothing for them. |
+| Entitix import and lineage graph | A mapping has a step, a usage (create, read, update, delete), a column and at most one target column; impact analysis goes from a column through the steps that read it to their targets. Only a mapping with a target links two entities. |
+| [FastAPI, Bigger Applications](https://fastapi.tiangolo.com/tutorial/bigger-applications/) | A router has a `prefix`, `include_router` adds one before it, and a router may be included several times under different prefixes. |
+| [Flask, Blueprints](https://flask.palletsprojects.com/en/stable/blueprints/) and [API](https://flask.palletsprojects.com/en/stable/api/) | What `register_blueprint` is given overrides the blueprint's own defaults; nested blueprints are prefixed with their parent's prefix. |
+| [SQLAlchemy 2.0, ORM-enabled INSERT, UPDATE and DELETE](https://docs.sqlalchemy.org/en/20/orm/queryguide/dml.html) and the [migration guide](https://docs.sqlalchemy.org/en/20/changelog/migration_20.html) | `select`, `insert`, `update` and `delete` of a model run by `Session.execute`; `Session.query` stays as a legacy interface, with `Query.update` and `Query.delete`. Both styles are in use, also side by side. |
+| [Alembic, Working with Branches](https://alembic.sqlalchemy.org/en/latest/branches.html) | A revision names the one it revises in `down_revision`, a merge names several in a tuple. |
+
+### Verified hands-on
+
+* Flask: `register_blueprint(bp, url_prefix="/given")` of a blueprint created with `/own` serves `/given/y`, also for
+  a blueprint nested in another; without it, a nested blueprint serves `/parent/child/x`. FastAPI's prefixes add up.
+* What a handler returns after a change is the row it changed. Read as a flow, every `POST` and `PUT` would make the table
+  a source of the endpoint that writes it, so every change would be a cycle.
+* Arguments of a filter choose rows. Passing their taint on made every endpoint that checks a permission first a
+  consumer of the tables the check reads.
+
+Measured on the scan of the Entitix repository, against section 18's: 43 APIs of a resource each instead of 4 entities
+for hosts; 747 flows instead of 76; 4101 mappings with a target instead of 10, between 362 pairs of entities instead of
+8; 68 of 69 tables and 40 of 43 APIs are linked (the others use no table); `*` on 3 entities, all of them files,
+instead of on tables and topics; 129 processes of 1046 steps instead of 42 of 46. The four tables and the topics of its
+demo content are gone. The file imports with every one of its rows created, a second import creates none, and impact analysis goes from a
+table to the endpoints that return it and on to the web client's functions that call them. The scan takes 2.24 s instead of
+1.87 s (median of five). On the sample repository, which has no such application: the same flows, 79 entities instead of 78,
+145 mappings instead of 93 (the writes and the columns statements name).
+
+A known limit is the size of the picture: Entitix's *Lineage Graph* of a whole application of this size is only an
+overview in its default layout; its search, a selected step and impact analysis show the part one asks about.
+
+### ADR-45: An API is an entity per resource
+*Context:* ADR-44 made an API one entity of all its endpoints; a code base's own API was one entity of 220 columns that
+could be related to nothing in particular. *Decision:* the endpoints of one resource are an entity, `<resource> API`:
+the first static segment of the path (`/users/{id}/roles` is of the `users API`), or the segment under the scope of
+another resource where the path goes on below it or the server has a module of its own for it
+(`/shops/{shopId}/orders/{id}` is of the `orders API`, the action `/shops/{shopId}/close` of the `shops API`). A common prefix such as `/api` or `/v1` is no resource. The API of another
+system has its host in the name. A call that matches a route the code base serves is a call of that route, whatever
+its parameters are called. Supersedes ADR-44; its columns were superseded in turn by ADR-49. *Consequences:* an API entity is about one
+thing and can be related to the tables of that thing; the client and the server of one endpoint meet in one column.
+
+### ADR-46: Processes are named for what they are, and their steps are functions
+*(For the API a code base serves, its clients and its migrations: superseded by ADR-51.)*
+*Context:* ADR-40 named processes by their job, `frontend/src/api/client.ts`, with one step of the same name, so every call
+of a client was made by one step. *Decision:* a process is titled after its module (`Load prices`), as a client of an
+API or as the handlers of one (`Users API handlers`), or by its workflow's title; where two would share a title, the
+one in the deeper directory gets more of its path. Its steps are the functions that use data. A module with several
+objects or classes that do is a process for each. Alembic's revisions are one workflow. The project stays in the name.
+Supersedes the naming of ADR-40. *Consequences:* a process reads as an activity and a step as an operation; more
+processes, each small; importing over a scan of an earlier version leaves the old names next to the new ones.
+
+### ADR-47: A use names its operation and its columns
+*Context:* a use of a table was a `READ` or a `WRITE` of `*`. *Decision:* SQL statements and ORM calls report the
+columns they set, select and filter by; a use is mapped to these, with the operation of the statement or the HTTP
+method. A use of a whole dataset is one of its declared columns; a delete, and a request that changes a table without
+saying which columns, is one of its primary key: the rows. `*` is left for datasets that declare nothing. *Consequences:* a
+column's uses say what would break without it; the primary key stands for "rows of this table" where the code
+says no more, so a use of a key is not always a use of its value.
+
+### ADR-48: Routes and ORM models are a repository fact, handlers are code that reads and writes their endpoint
+*Context:* the endpoint a client calls and the table behind it were two unrelated datasets: the route's path is
+composed in one module, the model declared in another, the query written in a third. *Decision:* an
+`ApplicationIndex` of models and routes is built in the pre-pass, like the `DagsterIndex`, and traced by the cache.
+`OrmInterpreter` turns queries into accesses. The data-flow analysis treats a handler's request parameters as read from
+its endpoint and what it returns as written to it - for `GET`, and for `POST` when the handler changes nothing.
+Filter arguments pass on only parameters and endpoints, and rows written through an ORM are no copies of rows read before
+them. *Consequences:* lineage goes from a table to the client through services in other modules; editing a model or a
+mount re-extracts only the files that use it; queries of a model given as an argument stay dynamic.
+
+## 20. Attributes instead of paths, and processes that say what is done
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Import of section 19's file into Entitix, judged by the person it is made for | Splitting an API by resource is right. A path is no attribute: an API has the fields it returns and is sent. A process is what is done, not everything the code around it touches. |
+| Entitix's own data models and its OpenAPI harvest | The columns of a `REST_API` entity are the fields of its payloads, typed `string`, `integer`, `timestamp`. Processes have a handful of steps named by an action, each with a few columns. |
+| Entitix's diagrams | The process diagram places steps at a fixed distance, so a long description covers the next step. A mapping without a target is drawn as a loop per column, one with a target as a single edge per pair of entities and operation. |
+| [FastAPI, Response Model](https://fastapi.tiangolo.com/tutorial/response-model/) | What an endpoint returns is declared by the return annotation or by `response_model`, which takes priority, and may be a list of models. |
+| [Pydantic, Fields](https://docs.pydantic.dev/latest/concepts/fields/) | Constraints and descriptions are arguments of `Field(...)`; annotated class variables are no fields. |
+
+### Verified hands-on
+
+* Of the 330 requests the Entitix repository handles, 275 declare what they return or are sent; most of the others delete
+  a row and return nothing. Between these fields and the columns of the tables data flow leads to, names agree: handlers copy by name
+  (`User(**data.model_dump())`, response models read from rows).
+* The table with most names in common is not always the one a request is about: a list of processes shares more names
+  with another table than with its own. The path names it.
+* In many updates the row is loaded by a helper and set in a loop (`setattr`), so no table is seen; the request that creates
+  the same resource shows it.
+
+Measured on the same repository, against section 19's: 45 APIs with their fields, typed, and not one path among 1796
+columns; 44 processes of 273 steps instead of 129 of 1046, half of them about two or three entities and none about more
+than 12; 1497 of 1586 mappings have a target; 66 of 69 tables and 42 of 45 APIs are linked; `*` on one entity, an API of
+another system the code says nothing about. The file imports without an error and a second import creates nothing. The scan
+takes 2.56 s instead of 1.78 s without the application model (median of five). The sample repository serves no API: 79
+entities, 145 mappings and 59 flows as before.
+
+### ADR-49: The attributes of an API are the fields of its payloads
+*Context:* ADR-44 and ADR-45 made endpoints the columns of an API. *Decision:* its columns are the fields its endpoints
+return and are sent, from a specification or from the code - Pydantic models with their bases, or the keys of returned
+dictionaries -, typed as in OpenAPI; a page of items is its items. Where nothing declares them, they are the parameters of
+its calls. Paths are in the description of the entity and the methods in the metadata of the steps. *Consequences:* an API
+can be compared with a table attribute by attribute; a field of one endpoint is not told apart from a field of the same name of
+another endpoint of the resource.
+
+### ADR-50: Names say which column is which field, where data flow says rows get there
+*Context:* data flow ends at `return rows`; the copying is done by a framework. *Decision:* the table the path names, or
+the one sharing most fields, gives the fields named as its columns; other tables give those named after them (`group_name`
+is `groups.name`), counts and lists of their rows (their key), and uncommon names only they have. A `PUT` or `DELETE` of one
+item whose handler shows no table changes the one its resource is created in, or else read from (`web.resource`, medium
+confidence). Tables that share nothing keep a flow without columns. *Consequences:* permission checks and logs fall away by
+themselves; a field renamed or computed in code is not mapped, which is a gap rather than a wrong claim.
+
+### ADR-51: A process is what is done
+*Context:* ADR-46 made a process of every module that touches data. *Decision:* where the code base serves an API, its
+requests are its activity: a process per resource (`Manage orders`, `View orders`), a step per request, with the fields it
+stores, or else those it returns, and the rows it deletes. The clients of that API, modules that only lend functions to
+handlers, migrations and seeds are left out; modules that run by themselves stay. Steps are named as actions and carry no
+description. Everything left out of the Entitix file is still in `lineage.json` and the HTML report. *Consequences:*
+Entitix shows no calls of the web client, and a request whose fields match no column is no step.
+
+## 21. Areas: a data model for each part of a code base
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| Import of section 20's file into Entitix, judged by the person it is made for | Data maps are made by areas and systems. 114 entities in one data model are not readable, however good each of them is. |
+| Entitix's import | Systems and data models are imported, subject areas (groups of data models) are not. An entity has one data model and may be shown in others. Data models are matched by name in the organization. |
+| [Blondel et al., Fast unfolding of communities in large networks](https://arxiv.org/abs/0803.0476) | The Louvain method: greedy modularity, level by level. Fast, and simple enough to need no dependency. |
+| [Fortunato and Barthelemy, Resolution limit in community detection](https://arxiv.org/abs/physics/0605036) | Modularity merges small groups in large graphs; a resolution parameter sets the scale. |
+
+### Verified hands-on
+
+On the same repository (69 tables, 45 APIs, 44 processes):
+
+* An area per process gives 45 areas, too many to be a map; a process and the tables only it changes are its core all the same.
+* Foreign keys alone join everything: a handful of tables (the tenant, the user) are referred to by most others.
+* Processes, changes, foreign keys without those tables, and modules together give 22 areas, and the data model of the
+  repository with the 5 entities linked to nothing. Entities used by several areas are shown in each, so a data model has
+  2 to 14 entities. A second import creates nothing.
+* An API whose handler only reads can end up alone with its process, where its tables are tied by keys and a module; it
+  belongs to the area it is linked with most.
+
+The same rules on nine public repositories, scanned at their heads of 2026-12-19, divided badly: they had been fitted to one
+application. With folders and names, without migrations, and with the smallest areas joined beyond 40 (ADR-53):
+
+| Repository | Entities | Data models | In the one of the rest |
+|---|---|---|---|
+| The application above (FastAPI, SQLAlchemy) | 114 | 23 → 23 | 5 → 5 |
+| dbt-labs/jaffle-shop (dbt) | 21 | 8 → 9 | 1 → 1 |
+| saleor/saleor (Django) | 101 | 21 → 10 | 6 → 19 |
+| Netflix/dispatch (FastAPI, a package per domain) | 202 | 16 → 34 | 75 → 15 |
+| polarsource/polar (FastAPI, a package per domain) | 298 | 25 → 35 | 151 → 26 |
+| apache/superset (Flask, React) | 186 | 25 → 30 | 75 → 48 |
+| mattermost/mattermost (Go, React) | 280 | 39 → 41 | 127 → 82 |
+| cal-itp/data-infra (a large dbt project) | 1157 | 285 → 41 | 153 → 6 |
+
+* Counts say little without names: saleor had 6 entities left over because every migration was an area (*0196 slug unique
+  constraint*); now its areas are *Account*, *Order*, *Product*, *Discount*, *Payment*. Those of data-infra are *GTFS*,
+  *Payments*, *NTD assets*, as its folders are; the largest has 158 entities, for people to split.
+* spring-petclinic (8 entities) and full-stack-fastapi-template (10) are one data model, as small scans are.
+* A folder says nothing when it is a layer (`models`, `staging`) or holds a good part of everything (`src/shop`).
+* mattermost keeps its SQL in one folder and its table names are single words (`channelmembers`): 82 of 280 entities stay
+  in the data model of the rest. There the plan of people has most to do.
+* Modules whose models are only in SQLAlchemy 2's style (`Mapped[...]`, `mapped_column`) were skipped by the hint that
+  saves parsing; in polar that were 118 of 124 modules with models.
+
+### ADR-52: The scanner proposes areas, people decide them
+*Context:* what belongs together can be read from code, what the business calls it and where it ends cannot. *Decision:* the Entitix
+exporter divides entities into the communities of a graph of processes, tables, APIs and modules, named after the process
+that does most in them. `lineage-scan areas` writes that to a file of the repository; a scan follows the file and places
+only what it does not name. Up to 20 entities are one data model. *Alternatives:* leaving it to people alone - every import
+would start with sorting a hundred entities by hand, and new tables would stay unsorted; only the automatic division - a
+change of the code could move entities people had placed. *Consequences:* areas are stable once the file is committed and reviewed
+like code; renaming an area after an import creates a new data model in Entitix, as it matches by name; areas of one
+name in two repositories share a data model.
+
+### ADR-53: Folders and names divide where processes do not
+*Context:* where the scanner does not see how a handler reaches its tables, nothing but foreign keys linked them, and most
+entities stayed undivided. *Decision:* an entity is linked with its topics - the folder most of its evidence is in, its
+name in the singular without the prefix of a layer, and the name its own begins with (`order_items`: `order`) - as weakly as
+with a process that uses it, so that processes still decide where there are any. Folders named after layers, or holding more
+than 30 entities and a sixth of them all, or half of them, are no topics. Migrations are the history of a schema: no processes, no areas,
+though the folder above them counts (`orders/migrations`). Beyond 40 areas the smallest joins the one it is linked with
+most, again and again; what is linked with none is left over. *Alternatives:* a lower resolution for large graphs - it
+merged the largest areas (336 entities) and left the small ones; the folder tree itself - it divides by layer where
+the code is organised so. *Consequences:* areas are called what the developers call them; a code base organised by
+layer, with names that share nothing, still depends on its processes.

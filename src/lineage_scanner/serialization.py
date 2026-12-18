@@ -75,6 +75,7 @@ def graph_to_dict(graph: LineageGraph, *, metadata: dict[str, Any] | None = None
                     }
                     for c in f.columns
                 ],
+                **({"scope": f.scope} if f.scope else {}),
             }
             for f in graph.flows
         ],
@@ -107,6 +108,8 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
             item.get("path", ""),
             item.get("parent", ""),
             tuple(item.get("upstream", ())),
+            item.get("title", ""),
+            bool(item.get("entry_point")),
         )
         for item in data.get("jobs", [])
     }
@@ -135,6 +138,7 @@ def graph_from_dict(data: dict[str, Any]) -> LineageGraph:
                 ColumnMapping(c.get("target") or DATASET_LEVEL, c["source"], TransformationType(c["transformation"]))
                 for c in item.get("columns", [])
             ),
+            scope=item.get("scope", ""),
         )
         for item in data.get("flows", [])
     ]
@@ -176,6 +180,8 @@ def _field(item: SchemaField) -> dict[str, Any]:
         found["primary_key"] = True
     if item.description:
         found["description"] = item.description
+    if item.references:
+        found["references"] = item.references
     return found
 
 
@@ -187,6 +193,7 @@ def _parse_field(data: dict[str, Any]) -> SchemaField:
         None if nullable is None else bool(nullable),
         bool(data.get("primary_key", False)),
         str(data.get("description") or ""),
+        str(data.get("references") or ""),
     )
 
 
@@ -206,4 +213,8 @@ def _job(job: Job) -> dict[str, Any]:
         item["parent"] = job.parent
     if job.upstream:
         item["upstream"] = list(job.upstream)
+    if job.title:
+        item["title"] = job.title
+    if job.entry_point:
+        item["entry_point"] = True
     return item

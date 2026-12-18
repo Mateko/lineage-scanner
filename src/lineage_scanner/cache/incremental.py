@@ -4,8 +4,8 @@
   configuration, rules, plugins) and carries the :mod:`~lineage_scanner.cache.trace` of the repository facts
   it consulted; it is reused when the key matches and the trace still verifies.
 * Per repository: the schema catalog changes rarely ("durable" input, as Salsa calls it) - it is reused as a
-  whole while the files the schema providers read are unchanged; so is the Dagster index, while no Python file
-  changes (any of them may configure a code location).
+  whole while the files the schema providers read are unchanged; so are the Dagster index and the models and routes
+  of applications, while no Python file changes (any of them may configure a code location or mount a router).
 
 Cross-module linking and graph building are cheap and always run on the complete set of results.
 """
@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from lineage_scanner.analysis.code.application import ApplicationIndex
 from lineage_scanner.analysis.code.dagster_io import DagsterIndex
+from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.sql.catalog import SchemaCatalog
 from lineage_scanner.cache import codec
 from lineage_scanner.cache.keys import (
@@ -38,6 +40,7 @@ from lineage_scanner.schemas.collector import SchemaCollection
 
 SCHEMAS: Final = "schemas"
 DAGSTER: Final = "dagster"
+APPLICATION: Final = "application"
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,8 +108,8 @@ class ScanCache:
         payload = codec.dumps((tuple(collection.catalog), collection.diagnostics))
         self._pending.facts.append((SCHEMAS, key, payload))
 
-    # -------------------------------------------------------------- Dagster
-    def dagster_key(self, python: Iterable[SourceFile]) -> str:
+    # ------------------------------------------------- Dagster, applications
+    def python_key(self, python: Iterable[SourceFile]) -> str:
         return digest(self._context, *(f"{f.relative_path}={self._digests.get(f.relative_path, '')}" for f in python))
 
     def dagster(self, key: str) -> DagsterIndex | None:
@@ -120,6 +123,18 @@ class ScanCache:
 
     def remember_dagster(self, key: str, index: DagsterIndex) -> None:
         self._pending.facts.append((DAGSTER, key, codec.dumps(index.entries)))
+
+    def application(self, key: str, paths: Iterable[str]) -> ApplicationIndex | None:
+        payload = self._store.fact(APPLICATION, key)
+        if payload is None:
+            return None
+        try:
+            return ApplicationIndex(ModuleIndex.from_paths(paths), *codec.loads(payload))
+        except (codec.CodecError, ValueError, TypeError, AttributeError):
+            return None
+
+    def remember_application(self, key: str, index: ApplicationIndex) -> None:
+        self._pending.facts.append((APPLICATION, key, codec.dumps(index.entries)))
 
     # ---------------------------------------------------------------- files
     def partition(

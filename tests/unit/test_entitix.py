@@ -111,21 +111,20 @@ def test_the_scan_imports_into_entitix_without_losing_a_flow() -> None:
 
 def test_a_column_a_step_maps_to_several_targets_gets_a_step_per_target() -> None:
     document = entitix_document(_scan(), CONTEXT)
-    assert _steps(document, "sql/pnl.sql · proj") == [
+    assert _steps(document, "PNL · proj") == [
         "pnl.sql",
         "pnl.sql → mart.pnl.pnl",
         "pnl.sql → mart.pnl.qty_abs",
     ]
     assert _steps(document, "eod · proj") == [
-        "eod",
         "transform",
         "publish",  # after the task it waits for
         "publish → pnl.v1",
         "publish → s3://lake/reports/latest.parquet",
     ]
     (process,) = [p for p in document["processes"] if p["name"] == "eod · proj"]
-    split = process["steps"][3]
-    assert split["description"] == "What publish writes to pnl.v1"
+    split = process["steps"][2]
+    assert split["description"] == "", "a description would widen the step over the next one"
     assert split["step_metadata"] == {"job": "eod.publish", "path": "dags/eod.py", "language": "python",
                                       "target": "pnl.v1"}  # fmt: skip
     by_step = {(m["step_name"], m["source_column"], m["target_column"]) for m in document["mappings"]}
@@ -135,7 +134,7 @@ def test_a_column_a_step_maps_to_several_targets_gets_a_step_per_target() -> Non
 def test_a_filter_column_that_also_flows_is_mapped_once_into_its_target() -> None:
     mappings = entitix_document(_scan(), CONTEXT)["mappings"]
     reads = {(m["source_column"], m["target_table"], m["target_column"])
-             for m in mappings if m["source_table"] == "raw.trades" and m["process_name"] == "sql/pnl.sql · proj"}  # fmt: skip
+             for m in mappings if m["source_table"] == "raw.trades" and m["process_name"] == "PNL · proj"}  # fmt: skip
     assert reads == {
         ("trade_date", "mart.pnl", "trade_date"),
         ("status", "", ""),  # read by the filter only
@@ -146,13 +145,13 @@ def test_a_filter_column_that_also_flows_is_mapped_once_into_its_target() -> Non
 
 def test_reads_and_writes_no_flow_explains_are_uses_of_the_whole_dataset() -> None:
     imported = import_document(entitix_document(_scan(), CONTEXT))
-    script = {(usage, column) for process, _, usage, column in imported.uses if process == "jobs/export.py · proj"}
+    script = {(usage, column) for process, _, usage, column in imported.uses if process == "Export · proj"}
     assert script == {
         ("READ", "mart.pnl.*"),
         ("WRITE", "projects/p/topics/pnl.*"),
         ("UPDATE", "raw.trades.*"),
     }, "references and dynamic datasets are left out"
-    sql = {(usage, column) for process, _, usage, column in imported.uses if process == "sql/pnl.sql · proj"}
+    sql = {(usage, column) for process, _, usage, column in imported.uses if process == "PNL · proj"}
     assert ("READ", "raw.trades.*") not in sql, "a read a flow explains is not repeated"
 
 
@@ -195,22 +194,21 @@ def test_columns_are_the_declared_fields_with_their_types_then_the_lineage_colum
         "note",
         "pnl",
         "qty_abs",
-        "*",
-    ], "declared fields in their order, then other lineage columns, then the whole dataset"
+    ], "declared fields in their order, then other lineage columns; a use of the whole table is one of its columns"
     date, desk, note, pnl = (columns["mart.pnl", n] for n in ("trade_date", "desk", "note", "pnl"))
     assert (date["data_type"], date["is_nullable"], date["is_primary_key"]) == ("DATE", False, True)
     assert (desk["data_type"], desk["is_nullable"], desk["is_primary_key"]) == ("VARCHAR(64)", False, False)
     assert desk["description"] == "Declared in sql/ddl.sql, found by lineage-scanner 9.9.9"
     assert (len(note["data_type"]), note["description"]) == (100, "Free text"), "Entitix holds 100 characters"
     assert (pnl["data_type"], pnl["is_nullable"]) == ("UNKNOWN", True), "a column only lineage names"
-    (endpoint,) = [c for c in document["columns"] if c["table_name"] == "svc.io"]
+    (endpoint,) = [c for c in document["columns"] if c["table_name"] == "pnl API · svc.io"]
     assert endpoint | {"id": 0} == {
-        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": "svc.io", "name": "/v1/pnl",
-        "data_type": "HTTP", "is_primary_key": False, "is_nullable": True, "is_unique": False,
-        "description": "https://svc.io/v1/pnl, found by lineage-scanner 9.9.9; fields: pnl decimal",
-    }, "an endpoint a schema declares, and nobody calls: its fields are in its description"  # fmt: skip
+        "id": 0, "entity_id": endpoint["entity_id"], "schema": "", "table_name": "pnl API · svc.io", "name": "pnl",
+        "data_type": "decimal", "is_primary_key": False, "is_nullable": True, "is_unique": False,
+        "description": "P&L of the desk",
+    }, "an endpoint a schema declares, and nobody calls: its fields are the attributes of the API"  # fmt: skip
     entity = next(e for e in document["entities"] if e["id"] == endpoint["entity_id"])
-    assert entity["entity_type"] == "REST_API"
+    assert entity["entity_type"] == "REST_API" and "/v1/pnl" in entity["description"]
     imported = import_document(document)
     assert imported.errors == [] and not imported.skipped
     assert imported.created["columns"] == len(document["columns"])
@@ -237,7 +235,7 @@ def test_entities_are_named_as_their_systems_name_them() -> None:
     assert import_document(document).errors == []
 
 
-def test_an_api_is_an_entity_whose_columns_are_its_endpoints() -> None:
+def test_every_resource_of_an_api_is_an_entity_whose_columns_are_arguments_and_never_paths() -> None:
     job = Job("proj", "ui/api.ts", "typescript")
     calls = [
         _access(Dataset("endpoint", "auth/login", DatasetKind.API), AccessMode.WRITE, job, http_method="POST"),
@@ -250,21 +248,162 @@ def test_an_api_is_an_entity_whose_columns_are_its_endpoints() -> None:
     ]
     document = entitix_document(_graph(ExtractionResult(job.name, "typescript", [job], calls)), CONTEXT)
     entities = {e["name"]: e for e in document["entities"]}
-    assert set(entities) == {"proj API", "api.vendor.com"}, "the relative URLs are the code base's own API"
-    assert entities["proj API"]["description"].startswith("The API called by relative URLs, 3 endpoints")
-    endpoints = {(c["table_name"], c["name"]): c["data_type"] for c in document["columns"]}
-    assert endpoints == {
-        ("proj API", "/auth/login"): "POST", ("proj API", "/auth/me"): "GET",
-        ("proj API", "/users/{id}"): "GET, PUT, DELETE",
-        ("api.vendor.com", "/v2/eod/{day}"): "HTTP", ("api.vendor.com", "/v2/fx"): "HTTP",
-    }, "an endpoint called with other query strings is one column; http and https of a host are one API"  # fmt: skip
+    assert set(entities) == {"auth API", "users API", "eod API · api.vendor.com", "fx API · api.vendor.com"}, (
+        "the relative URLs are the code base's own APIs, the others are named with their host"
+    )
+    assert entities["auth API"]["description"].startswith(
+        "The API of the code base, endpoints /auth/login, /auth/me, found by"
+    )
+    assert entities["fx API · api.vendor.com"]["description"].startswith("The API at api.vendor.com, endpoint /v2/fx,")
+    assert {(c["table_name"], c["name"]) for c in document["columns"]} == {
+        ("auth API", WHOLE), ("users API", "id"), ("users API", "full"),
+        ("eod API · api.vendor.com", "day"), ("fx API · api.vendor.com", WHOLE),
+    }, "the parameters of the paths and the query strings; the whole where nothing is known"  # fmt: skip
     imported = import_document(document)
     assert imported.errors == [] and not imported.skipped
     assert {(usage, column) for *_, usage, column in imported.uses} == {
-        ("WRITE", "proj API./auth/login"), ("READ", "proj API./auth/me"),
-        ("READ", "proj API./users/{id}"), ("WRITE", "proj API./users/{id}"),
-        ("READ", "api.vendor.com./v2/eod/{day}"), ("READ", "api.vendor.com./v2/fx"),
+        ("WRITE", "auth API.*"), ("READ", "auth API.*"),
+        ("READ", "users API.id"), ("UPDATE", "users API.id"), ("UPDATE", "users API.full"),
+        ("DELETE", "users API.id"), ("READ", "eod API · api.vendor.com.day"), ("READ", "fx API · api.vendor.com.*"),
+    }, "a call does what its HTTP method does"  # fmt: skip
+
+
+def test_a_resource_in_the_scope_of_another_is_an_api_of_its_own_where_paths_go_on_below_it() -> None:
+    job = Job("proj", "ui/api.ts", "typescript")
+    paths = [
+        "shops/{shopId}/orders",
+        "shops/{shopId}/orders/{id}",
+        "shops/{shopId}/close",
+        "shops",
+        "${BASE}/api/shops/{id}",
+    ]
+    calls = [_access(Dataset("endpoint", path, DatasetKind.API), AccessMode.READ, job) for path in paths]
+    calls.append(_access(Dataset("endpoint", "{url}", DatasetKind.API), AccessMode.READ, job))
+    calls.append(_access(Dataset("https://example.com", "/x", DatasetKind.API), AccessMode.READ, job))
+    calls.append(_access(Dataset("http://localhost:8000", "/api/shops", DatasetKind.API), AccessMode.READ, job))
+    document = entitix_document(_graph(ExtractionResult(job.name, "typescript", [job], calls)), CONTEXT)
+    endpoints = {e["name"]: e["description"].partition(", found by")[0] for e in document["entities"]}
+    assert endpoints == {
+        "orders API": "The API of the code base, endpoints /shops/{shopId}/orders, /shops/{shopId}/orders/{id}",
+        "shops API": "The API of the code base, endpoints /shops, /shops/{id}, /shops/{shopId}/close",
+    }, "an action stays with its resource; a URL of placeholders and a host for examples are no API"
+
+
+_HANDLERS = ("list_users", "update_user", "delete_user", "ping")  # in the order of the module
+
+
+def _served(path: str, scope: str, method: str, job: Job) -> Access:
+    access = _access(Dataset("endpoint", path, DatasetKind.API), AccessMode.REFERENCE, job, http_method=method,
+                     role="server", scope=scope)  # fmt: skip
+    return replace(access, location=SourceLocation(job.source_path, _HANDLERS.index(scope) * 10))
+
+
+def test_where_the_code_base_serves_an_api_its_processes_are_what_the_requests_do() -> None:
+    client, server = Job("proj", "ui/api.ts", "typescript"), Job("proj", "app/api/users.py", "python")
+    service, worker = Job("proj", "app/mail.py", "python"), Job("proj", "app/worker.py", "python", entry_point=True)
+    migration = Job("proj", "db.a1", "python", "db/versions/a1.py", parent="db")
+    migrations = Job("proj", "db", "python", "db/versions/a1.py", title="Database migrations")
+    users, logs = (Dataset("warehouse", name, DatasetKind.TABLE) for name in ("users", "logs"))
+    item, every = (Dataset("endpoint", path, DatasetKind.API) for path in ("api/users/{user_id}", "api/users"))
+    accesses = [
+        _access(Dataset("endpoint", "users/{userId}", DatasetKind.API), AccessMode.READ, client, http_method="GET"),
+        _served(item.name, "update_user", "PUT", server),
+        _served(every.name, "list_users", "GET", server),
+        _served(item.name, "delete_user", "DELETE", server),
+        _served(f"{item.name}/ping", "ping", "POST", server),
+        _access(users, AccessMode.READ, server, scope="update_user", statement="SELECT", columns="id"),
+        _access(users, AccessMode.WRITE, server, scope="delete_user", statement="DELETE", condition_columns="id"),
+        _access(logs, AccessMode.WRITE, server, scope="delete_user", statement="INSERT"),
+        _access(users, AccessMode.READ, service),
+        _access(users, AccessMode.READ, worker, columns="email"),
+        _access(users, AccessMode.WRITE, migration, statement="UPDATE"),
+    ]
+    name = ColumnMapping("name", "name")
+    flows = [
+        replace(_flow(item, users, server), scope="update_user", columns=(name,)),
+        replace(_flow(users, item, server), scope="update_user", columns=(name,)),  # the row it answers with
+        replace(_flow(item, logs, server), scope="update_user"),  # a log of the change
+        replace(_flow(users, every, server), scope="list_users", columns=(name, ColumnMapping("total", "id"))),
+    ]
+    jobs = [client, server, service, worker, migrations, migration]
+    fields = (SchemaField("id", "integer", False), SchemaField("name", "string", False), SchemaField("total"))
+    graph = _graph(ExtractionResult("x", "python", jobs, accesses, flows)).with_schemas([
+        DatasetSchema(users, (SchemaField("id", "INTEGER", False, True), SchemaField("name"), SchemaField("email"))),
+        DatasetSchema(every, fields),
+    ])  # fmt: skip
+    document = entitix_document(graph, CONTEXT)
+    assert {p["name"]: [s["name"] for s in p["steps"]] for p in document["processes"]} == {
+        "Manage users · proj": ["List users", "Update user", "Delete user"],
+        "Worker · proj": ["worker.py"],
+    }, "no client, no module that lends functions, no migration, no request that touches no data"
+    imported = import_document(document)
+    assert imported.errors == [] and not imported.skipped
+    by_step = {
+        (m["step_name"], m["usage_type"], m["source_table"], m["source_column"], m["target_table"], m["target_column"])
+        for m in document["mappings"]
+        if m["process_name"].startswith("Manage")
+    }
+    assert by_step == {
+        ("List users", "READ", "users", "name", "users API", "name"),
+        ("List users", "READ", "users", "id", "users API", "total"),
+        ("Update user", "UPDATE", "users API", "name", "users", "name"),
+        ("Delete user", "DELETE", "users", "id", "", ""),
+    }, "what each request does, without the checks, the log and the row a change answers with"
+    api = {c["name"]: (c["data_type"], c["is_primary_key"]) for c in document["columns"]
+           if c["table_name"] == "users API"}  # fmt: skip
+    assert api == {"id": ("integer", True), "name": ("string", False), "total": ("UNKNOWN", False)}
+    (process,) = [p for p in document["processes"] if p["name"].startswith("Manage")]
+    assert process["description"].startswith("What requests to the users API do with data, in app/api/users.py")
+    metadata = {s["name"]: s["step_metadata"]["request"] for s in process["steps"]}
+    assert metadata["Update user"] == "PUT /api/users/{user_id}", "where it is served stays in the metadata"
+
+
+def test_each_object_of_a_module_with_several_is_a_process_and_its_functions_the_steps() -> None:
+    job = Job("proj", "src/api/client.ts", "typescript")
+    calls = [
+        _access(Dataset("endpoint", path, DatasetKind.API), AccessMode.READ, job, http_method="GET", scope=scope)
+        for path, scope in (("users", "usersApi.list"), ("users/{id}", "usersApi.get"), ("files", "fileStore.list"),
+                            ("health", "ping"))
+    ]  # fmt: skip
+    document = entitix_document(_graph(ExtractionResult(job.name, "typescript", [job], calls)), CONTEXT)
+    assert {p["name"]: [s["name"] for s in p["steps"]] for p in document["processes"]} == {
+        "Users API client · proj": ["Get", "List"],
+        "File store · proj": ["List"],
+        "API client · proj": ["Ping"],
+    }
+    (step,) = next(p for p in document["processes"] if p["name"].startswith("File store"))["steps"]
+    assert step["step_metadata"]["function"] == "fileStore.list"
+    assert import_document(document).errors == []
+
+
+def test_processes_are_named_for_what_they_are_with_more_of_the_path_where_two_share_a_name() -> None:
+    paths = ["etl/load_prices.py", "billing/export.py", "orders/export.py", "app/main.py", "run.py", "api/users.py",
+             "api/admin/users.py"]  # fmt: skip
+    jobs = [Job("proj", path, "python") for path in paths]
+    accesses = [_access(TRADES, AccessMode.READ, job) for job in jobs]
+    document = entitix_document(_graph(ExtractionResult("x", "python", jobs, accesses)), CONTEXT)
+    assert {p["name"] for p in document["processes"]} == {
+        "Load prices · proj", "Billing export · proj", "Orders export · proj", "Main · proj", "Run · proj",
+        "Users · proj", "Admin users · proj",
     }  # fmt: skip
+
+
+def test_statements_do_what_they_do_to_the_columns_they_name() -> None:
+    job = Job("proj", "jobs/fix.py", "python")
+    accesses = [
+        _access(PNL, AccessMode.WRITE, job, statement="UPDATE", columns="pnl", condition_columns="desk,trade_date"),
+        _access(TRADES, AccessMode.WRITE, job, statement="DELETE", condition_columns="status"),
+        _access(DESKS, AccessMode.READ, job, statement="SELECT", columns="name"),
+    ]
+    graph = _graph(ExtractionResult(job.name, "python", [job], accesses)).with_schemas(
+        [DatasetSchema(TRADES, (SchemaField("id", "INT", False, True), SchemaField("status", "TEXT")), "ddl.sql")]
+    )
+    imported = import_document(entitix_document(graph, CONTEXT))
+    assert imported.errors == []
+    assert {(usage, column) for *_, usage, column in imported.uses} == {
+        ("UPDATE", "mart.pnl.pnl"), ("READ", "mart.pnl.desk"), ("READ", "mart.pnl.trade_date"),
+        ("DELETE", "raw.trades.id"), ("READ", "raw.trades.status"), ("READ", "ref.desks.name"),
+    }, "a delete is of rows: of their key"  # fmt: skip
 
 
 def test_datasets_of_two_systems_with_one_name_are_named_with_their_system() -> None:
@@ -318,7 +457,7 @@ def test_what_tests_do_and_what_no_evidence_is_sure_of_are_left_out() -> None:
     graph = _graph(ExtractionResult(job.name, "python", [job, test], accesses, flows))
     document = entitix_document(graph, CONTEXT)
     assert [e["name"] for e in document["entities"]] == ["raw.trades"]
-    assert [p["name"] for p in document["processes"]] == ["etl/load.py · proj"]
+    assert [p["name"] for p in document["processes"]] == ["Load · proj"]
     assert {m["usage_type"] for m in document["mappings"]} == {"READ"}
 
 

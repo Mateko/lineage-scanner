@@ -51,11 +51,14 @@ from lineage_scanner.domain.linkage import (
     Symbol,
     SymbolicWrite,
     TemplateAccess,
+    carries,
 )
-from lineage_scanner.domain.models import Access, Confidence, Dataset, Flow, Job, SourceLocation
+from lineage_scanner.domain.models import Access, Confidence, Dataset, DatasetKind, Flow, Job, SourceLocation
 
 DATAFLOW_DETECTOR: Final = "dataflow"
 _MAX_ITERATIONS: Final = 5
+_COLLECTS: Final = frozenset({"append", "extend", "add", "insert", "update", "setdefault", "appendleft", "push"})
+"""Methods that put their arguments into the collection they are called on (``rows.append(row)``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +85,29 @@ class LinkContext:
     """Parameterised accesses by call id."""
     covered: frozenset[Access] = frozenset()
     """Accesses represented by a template: their placeholder dataset is not worth linking on its own."""
+
+
+@dataclass(frozen=True, slots=True)
+class Handler:
+    """A function that answers the requests of an endpoint: it is given them, and returns their responses."""
+
+    endpoint: Dataset
+    inputs: frozenset[str] = frozenset()
+    """The parameters that carry the request."""
+    response: Access | None = None
+    """Writing what the function returns to the endpoint (``None``: it only acknowledges a change)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationContext:
+    """What a module of an application does besides calling functions (see :mod:`~.orm`, :mod:`~.application`)."""
+
+    handlers: Mapping[str, Sequence[Handler]] = field(default_factory=dict)
+    """By scope; a function may handle several endpoints."""
+    assignments: Mapping[int, Sequence[Access]] = field(default_factory=dict)
+    """Writes by assignment (``user.name = ...``), by event id."""
+    queries: Mapping[int, int | str | None] = field(default_factory=dict)
+    """Calls that build a query -> the call or name they extend: their arguments choose rows."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,15 +147,26 @@ class DataflowAnalyzer:
         return _Run(model, call_accesses, None).execute().flows
 
     def analyze(
-        self, model: CodeModel, call_accesses: Mapping[int, list[Access]], link: LinkContext | None
+        self,
+        model: CodeModel,
+        call_accesses: Mapping[int, list[Access]],
+        link: LinkContext | None,
+        application: ApplicationContext | None = None,
     ) -> DataflowResult:
         """Flows plus, with a ``link`` context, the module's linkage summary."""
-        return _Run(model, call_accesses, link).execute()
+        return _Run(model, call_accesses, link, application).execute()
 
 
 class _Run:
-    def __init__(self, model: CodeModel, call_accesses: Mapping[int, list[Access]], link: LinkContext | None) -> None:
+    def __init__(
+        self,
+        model: CodeModel,
+        call_accesses: Mapping[int, list[Access]],
+        link: LinkContext | None,
+        application: ApplicationContext | None = None,
+    ) -> None:
         self._accesses = call_accesses
+        self._application = application or ApplicationContext()
         self._link = link
         self._functions: dict[str, FunctionDef] = {f.scope: f for f in model.functions}
         self._by_name: dict[str, str] = {f.name: f.scope for f in model.functions if f.class_name is None}
@@ -176,17 +213,30 @@ class _Run:
         if function is not None:
             for param in function.params:
                 state.variables[param] = frozenset({_Param(scope, param)})
+        handlers = self._application.handlers.get(scope, ())
+        for handler in handlers:
+            for name in handler.inputs:
+                state.variables[name] = state.variables.get(name, _EMPTY) | {handler.endpoint}
         for event in self._events.get(scope, []):
             if isinstance(event, CallSite):
                 self._on_call(event, scope, state, function)
             elif isinstance(event, Assignment):
                 taint = self._taint(event.names, event.inputs, state, function)
+                for write in self._application.assignments.get(event.id, ()):
+                    self._record_write(write, taint - {write.dataset}, scope)
                 for target in event.targets:
                     self._assign(target, taint, state, function)
             elif isinstance(event, Return) and function is not None:
-                self._summaries[scope].returns |= self._taint(event.names, event.inputs, state, function)
+                returned = self._taint(event.names, event.inputs, state, function)
+                self._summaries[scope].returns |= returned
+                for handler in handlers:
+                    if handler.response is not None:
+                        self._record_write(handler.response, returned - {handler.endpoint}, scope)
 
     def _on_call(self, call: CallSite, scope: str, state: _ScopeState, function: FunctionDef | None) -> None:
+        if call.id in self._application.queries:
+            state.calls[call.id] = self._query_taint(call, state, function)
+            return
         incoming = self._taint(call.names, call.inputs, state, function)
         callee_scope = self._resolve_local(call, function)
         if callee_scope is not None and callee_scope != scope:
@@ -208,6 +258,32 @@ class _Run:
             self._record_call(call, target, scope, state, function)
             reads.add(CallRef(self._call_key(call)))
         state.calls[call.id] = incoming | frozenset(reads)
+        if call.via_attribute and not accesses and call.callee.rpartition(".")[2] in _COLLECTS:
+            self._collect(call, state, function)
+
+    def _collect(self, call: CallSite, state: _ScopeState, function: FunctionDef | None) -> None:
+        """A collection holds what is put into it. Only one the scope builds: not a parameter or a module's."""
+        passed = {name for argument in call.arguments for name in argument.names}
+        added = frozenset(i for a in call.arguments for i in self._argument_taint(a, state, function))
+        parameters = function.params if function is not None else ()
+        for name in call.names - passed:
+            if added and name in state.variables and name not in parameters:
+                state.variables[name] |= added
+
+    def _query_taint(self, call: CallSite, state: _ScopeState, function: FunctionDef | None) -> _Taint:
+        """A query is derived from the rows it selects; what chooses them (``filter(User.id == user_id)``) says
+        which - of it, the request stays: the rows a handler deletes are those its endpoint names."""
+        source = self._application.queries[call.id]
+        chosen = frozenset(
+            item
+            for argument in call.arguments
+            for item in self._argument_taint(argument, state, function)
+            if isinstance(item, _Param) or (isinstance(item, Dataset) and item.kind is DatasetKind.API)
+        )
+        if source is None:
+            return chosen | {a.dataset for a in self._accesses.get(call.id, ()) if a.mode.reads}
+        before = state.calls.get(source, _EMPTY) if isinstance(source, int) else self._lookup(source, state, function)
+        return before | chosen
 
     def _link_target(self, call: CallSite, link: LinkContext) -> str | None:
         """Fully qualified project function a call targets, unless it is resolved locally."""
@@ -254,7 +330,7 @@ class _Run:
             if not isinstance(item, Dataset):
                 unresolved.add(item)
                 continue
-            if item.id == write.dataset.id:
+            if item.id == write.dataset.id or not carries(item, write):
                 continue
             key = (item.id, write.dataset.id, write.job.id, write.location.line)
             self._flows.setdefault(
@@ -266,6 +342,7 @@ class _Run:
                     location=write.location,
                     detector=DATAFLOW_DETECTOR,
                     confidence=min(write.confidence, Confidence.HIGH),
+                    scope=scope,
                 ),
             )
         if unresolved and symbolic and scope in self._summaries:

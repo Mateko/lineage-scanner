@@ -21,12 +21,23 @@ DEFAULT_EXCLUDES: Final = (
     "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum",
     "composer.lock", "Gemfile.lock",
     "lineage-report/",  # the reports of an earlier scan (the default output directory)
+    ".lineage-areas.yml",  # lineage_scanner.areas: names entities, uses none
 )  # fmt: skip
 
 _BINARY_PROBE_BYTES: Final = 8192
 
 
 _TEST_DIRS: Final = frozenset({"test", "tests", "testing", "__tests__", "e2e", "cypress"})
+_SAMPLE_DIRS: Final = frozenset({
+    "demo", "demos", "fixtures", "__fixtures__", "mocks", "__mocks__", "stories", "storybook", ".storybook",
+})  # fmt: skip
+_SAMPLE_FILES: Final = re.compile(
+    r"^(?:[\w.-]+\.(?:stories|mocks?)\.[cm]?[jt]sx?|(?:\w+_)?seed(?:s|er|ing)?(?:[_-]\w+)*\.(?:py|rb|php|[cm]?[jt]s))$"
+)
+MIGRATION_DIRS: Final = frozenset({
+    "migrations", "migration", "migrate", "versions", "revisions", "changelog", "changelogs",
+})  # fmt: skip
+_MIGRATION_FILES: Final = re.compile(r"(?:[vur]?\d|r__|[0-9a-f]{8,}_|.*migrat)", re.IGNORECASE)
 _TEST_FILES: Final = re.compile(
     r"^(?:test_\w*\.py|\w+_test\.(?:py|go)|conftest\.py|\w+_spec\.rb|[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?"
     r"|\w+Tests?\.(?:java|kt|scala|cs))$"
@@ -37,6 +48,18 @@ def is_test_path(path: str) -> bool:
     """A file of the tests of a code base, by the conventions of pytest, Go, Jest, Vitest, Playwright, JUnit."""
     pure = PurePosixPath(path.replace("\\", "/"))
     return bool(_TEST_FILES.match(pure.name)) or any(part.lower() in _TEST_DIRS for part in pure.parts[:-1])
+
+
+def is_sample_path(path: str) -> bool:
+    """A file of the demos, fixtures, mocks, seeds or stories of a code base: data it shows or fakes, not uses."""
+    pure = PurePosixPath(path.replace("\\", "/"))
+    return bool(_SAMPLE_FILES.match(pure.name)) or any(part.lower() in _SAMPLE_DIRS for part in pure.parts[:-1])
+
+
+def is_migration_path(path: str) -> bool:
+    """A step of the history of a database schema: Alembic, Django, Rails, Flyway, golang-migrate and the like."""
+    pure = PurePosixPath(path.replace("\\", "/"))
+    return bool(_MIGRATION_FILES.match(pure.name)) and any(p.lower() in MIGRATION_DIRS for p in pure.parts[:-1])
 
 
 @dataclass(frozen=True, slots=True)

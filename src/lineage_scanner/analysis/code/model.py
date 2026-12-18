@@ -107,6 +107,8 @@ class FunctionDef:
     params: tuple[str, ...] = ()
     line: int = 0
     class_name: str | None = None
+    annotations: tuple[tuple[str, str], ...] = ()
+    """``(parameter, annotation)`` pairs, as the source writes them."""
 
     @property
     def is_method(self) -> bool:
@@ -136,6 +138,8 @@ class CodeModel:
     """Local alias -> fully qualified imported name (``load`` -> ``etl.io.load``)."""
     dags: tuple[Dag, ...] = ()
     """Airflow DAGs defined by the module (Python frontend)."""
+    entry_point: bool = False
+    """The module runs when it is executed (``if __name__ == "__main__"``, Python frontend)."""
 
     def events(self) -> list[Event]:
         merged: list[Event] = [*self.calls, *self.assignments, *self.returns]

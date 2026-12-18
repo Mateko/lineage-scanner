@@ -22,6 +22,7 @@ PLUGIN_GROUPS: Final = (
 )
 _OUTSIDE_EXTRACTION: Final = frozenset(
     {
+        "areas_file",  # how the Entitix import file is divided
         # discovery decides *which* files are scanned, not what a file yields
         "include",
         "exclude",

@@ -7,6 +7,7 @@ from lineage_scanner.analysis.code.frontends.python_ast import PythonFrontend
 from lineage_scanner.analysis.code.frontends.syntax import literal_body, normalize_callee, profile_for
 from lineage_scanner.analysis.code.frontends.treesitter import TreeSitterFrontend, treesitter_available
 from lineage_scanner.analysis.code.model import CallSite, CodeModel, FrontendError
+from lineage_scanner.discovery.languages import Language
 
 
 def _call(model: CodeModel, suffix: str) -> CallSite:
@@ -203,6 +204,40 @@ def test_treesitter_constants_composites_and_lists() -> None:
     )
     composite = _call(go, "GetObjectInput")
     assert composite.argument(keyword="Bucket").value == "b"  # type: ignore[union-attr]
+
+
+@needs_treesitter
+@pytest.mark.treesitter
+def test_typescript_functions_are_scopes_named_as_they_are_called() -> None:
+    model = TreeSitterFrontend(Language.TYPESCRIPT).parse(
+        """
+export const usersApi = {
+  list: () => api.get("/users"),
+  admin: { remove: async (id: number) => api.delete(`/users/${id}`) },
+} as const;
+const load = async () => { await api.get("/load"); };
+function plain() { api.get("/plain"); }
+class Store { fetch() { api.get("/fetch"); } save = () => api.put("/save"); }
+api.get("/module");
+rows.map(() => api.get("/callback"));
+""",
+        "client.ts",
+    )
+    scopes = {a.value: c.scope for c in model.calls for a in c.arguments if a.value and a.value.startswith("/")}
+    assert scopes == {
+        "/users": "usersApi.list", "/users/{id}": "usersApi.admin.remove", "/load": "load", "/plain": "plain",
+        "/fetch": "Store.fetch", "/save": "Store.save", "/module": "<module>", "/callback": "<module>",
+    }  # fmt: skip
+
+
+@needs_treesitter
+@pytest.mark.treesitter
+def test_text_an_interface_shows_is_no_literal_of_the_code() -> None:
+    model = TreeSitterFrontend(Language.TYPESCRIPT).parse(
+        """const a = <Input placeholder="s3://bucket/key" aria-label={"data/x.csv"} src="data/real.csv" />;""", "a.tsx"
+    )
+    values = {literal.value for literal in model.literals}
+    assert "data/real.csv" in values and not {"s3://bucket/key", "data/x.csv"} & values
 
 
 def test_treesitter_unavailable_language_raises() -> None:

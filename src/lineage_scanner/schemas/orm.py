@@ -26,7 +26,7 @@ from lineage_scanner.discovery.languages import Language
 from lineage_scanner.domain.models import SchemaField
 from lineage_scanner.schemas.base import SchemaFacts, SchemaProvider
 
-_HINT: Final = re.compile(r"(?:Column|Table)\s*\(")  # also an alias: SAColumn(
+_HINT: Final = re.compile(r"(?:Column|mapped_column|Table)\s*\(|\bMapped\[")  # also an alias: SAColumn(
 _MODULES: Final = ("sqlalchemy", "flask_sqlalchemy")
 _COLUMNS: Final = frozenset({"Column", "mapped_column"})
 _NOT_TYPES: Final = frozenset(
@@ -87,6 +87,19 @@ def sqlalchemy_relations(tree: ast.Module, source: str) -> Iterator[RelationSche
                 yield relation
 
 
+def sqlalchemy_models(tree: ast.Module) -> Iterator[tuple[str, str, dict[str, SchemaField]]]:
+    """The models of a module: class, table, and its columns by the attribute queries name them by."""
+    names = _Names.of(tree)
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    for node in classes.values():
+        table = _class_string(node, "__tablename__")
+        if table:
+            columns: dict[str, SchemaField] = {}
+            for attribute, field in _model_attributes(node, classes, set(), names, set()):
+                columns.setdefault(attribute, field)
+            yield node.name, _qualified(table, _schema_of(node)), columns
+
+
 @dataclass(frozen=True, slots=True)
 class _Names:
     """What the names of a module stand for: ``SAColumn`` is ``Column`` after ``import Column as SAColumn``."""
@@ -123,15 +136,29 @@ def _model_fields(
     node: ast.ClassDef, classes: dict[str, ast.ClassDef], enums: set[str], names: _Names, seen: set[str]
 ) -> Iterator[SchemaField]:
     """The columns of a model class, then those of the mixins and abstract bases it inherits them from."""
+    for _, field in _model_attributes(node, classes, enums, names, seen):
+        yield field
+
+
+def _model_attributes(
+    node: ast.ClassDef, classes: dict[str, ast.ClassDef], enums: set[str], names: _Names, seen: set[str]
+) -> Iterator[tuple[str, SchemaField]]:
+    """The columns of a model by the attribute that holds them, its own before the inherited ones."""
     seen.add(node.name)
     for statement in node.body:
         field = _attribute_field(statement, enums, names)
         if field is not None:
-            yield field
+            yield _target(statement), field
     for base in node.bases:
         parent = classes.get(_last(base))
         if parent is not None and parent.name not in seen and not _class_string(parent, "__tablename__"):
-            yield from _model_fields(parent, classes, enums, names, seen)
+            yield from _model_attributes(parent, classes, enums, names, seen)
+
+
+def _target(statement: ast.stmt) -> str:
+    """The name a class-level assignment binds."""
+    target = statement.targets[0] if isinstance(statement, ast.Assign) else getattr(statement, "target", None)
+    return target.id if isinstance(target, ast.Name) else ""
 
 
 def _attribute_field(statement: ast.stmt, enums: set[str], names: _Names) -> SchemaField | None:
@@ -182,7 +209,7 @@ def _column(call: ast.Call, key: str, mapped: ast.expr | None, enums: set[str], 
     description = _string(keywords.get("comment")) or _string(keywords.get("doc"))
     if references and not description:
         description = f"References {references}."
-    return SchemaField(name, data_type or annotated, nullable, primary_key, description)
+    return SchemaField(name, data_type or annotated, nullable, primary_key, description, references)
 
 
 def _core_table(call: ast.Call, names: _Names, source: str) -> RelationSchema | None:

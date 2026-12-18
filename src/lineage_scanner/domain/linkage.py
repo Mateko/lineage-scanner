@@ -45,6 +45,18 @@ class AccessRef:
 
 type Symbol = Dataset | ParamRef | CallRef | AccessRef
 
+ORM_DETECTOR: Final = "sqlalchemy.orm"
+"""Detector of the accesses to tables through ORM models."""
+
+
+def carries(source: Dataset, write: Access) -> bool:
+    """Whether data-flow from ``source`` into ``write`` is a flow of data.
+
+    An application reads rows to check and to refer to them (the parent of a new row, the user of the session)
+    far more than to copy them, so a table another table's rows are written after is no source of it.
+    """
+    return not (write.detector == ORM_DETECTOR and source.kind is DatasetKind.TABLE)
+
 
 def placeholders(text: str) -> tuple[str, ...]:
     """``{name}`` placeholders of ``text`` (``${ENV}`` excluded), in order of appearance."""

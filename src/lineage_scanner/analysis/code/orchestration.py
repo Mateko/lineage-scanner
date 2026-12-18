@@ -1,4 +1,5 @@
-"""Workflows defined in Python code - Airflow DAGs, Dagster assets and jobs, Prefect flows - as jobs.
+"""Workflows defined in Python code - Airflow DAGs, Dagster assets and jobs, Prefect flows, Alembic migrations -
+as jobs.
 
 Every framework is parsed into the same model: a :class:`Dag` (DAG, job, flow, asset group) of :class:`Task` s,
 each covering source spans and declaring upstream tasks and input / output assets. :func:`attribute_tasks` then
@@ -56,6 +57,8 @@ class Task:
     upstream: tuple[str, ...] = ()
     inlets: tuple[AssetRef, ...] = ()
     outlets: tuple[AssetRef, ...] = ()
+    title: str = ""
+    """What people call the task, where its code says (the message of a migration)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,8 @@ class Dag:
     tasks: tuple[Task, ...] = ()
     schedule: tuple[AssetRef, ...] = ()
     framework: str = "airflow"
+    title: str = ""
+    """What people call the workflow, where its framework says (``Database migrations``)."""
 
 
 # ------------------------------------------------------------------- AST helpers
@@ -119,13 +124,13 @@ def attribute_tasks(
     jobs: dict[str, Job] = {}
     spans: list[tuple[int, int, Job]] = []
     for dag in dags:
-        dag_job = Job(job.namespace, dag.dag_id, job.language, path=result.path)
+        dag_job = Job(job.namespace, dag.dag_id, job.language, path=result.path, title=dag.title)
         jobs[dag_job.name] = dag_job
         spans.extend((*span, dag_job) for span in dag.spans)
         for task in dag.tasks:
             task_job = Job(
                 job.namespace, f"{dag.dag_id}.{task.task_id}", job.language, path=result.path, parent=dag.dag_id,
-                upstream=tuple(f"{dag.dag_id}.{u}" for u in task.upstream),
+                upstream=tuple(f"{dag.dag_id}.{u}" for u in task.upstream), title=task.title,
             )  # fmt: skip
             jobs[task_job.name] = task_job
             spans.extend((*span, task_job) for span in task.spans)

@@ -75,6 +75,12 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   by `from quant.lake import load_prices`, written by a shared `save(df, path)` helper or read by
   `load(table)` running `f"select * from {table}"` is resolved at each call site, through re-exports, relative
   imports, instance methods and chains of callers.
+- **Web applications, end to end.** The routes of FastAPI and Flask applications get the path they are served under
+  (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy models -
+  `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)` - becomes
+  reads, inserts, updates and deletes of the tables and columns the code names. So a table is linked to the
+  endpoints that return it, through service modules too, and an endpoint to the tables a request changes - field by
+  field: the Pydantic models and returned dictionaries of the handlers are the attributes of the API.
 - **Infrastructure and orchestration.** Airflow, Dagster and Prefect workflows, AWS Step Functions and dag-factory
   YAML become jobs per task, ordered like the scheduler orders them. CloudFormation / SAM templates (intrinsics resolved), Kubernetes
   resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
@@ -137,6 +143,7 @@ lineage-scan impact lineage-report/lineage.json fct_positions --upstream
 lineage-scan emit lineage-report/lineage.json --url http://localhost:5000
 
 # Introspection
+lineage-scan areas .                                   # areas of the Entitix import file, to correct
 lineage-scan rules --search kafka
 lineage-scan languages
 lineage-scan formats
@@ -167,7 +174,7 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Spark | DataFrameReader/Writer in Python/Scala/Java (`read.format().load`, `saveAsTable`, `insertInto`, JDBC, Delta, temp views, `spark.sql`) |
 | Databases | SQLAlchemy, DB-API drivers, JDBC, Spring/JPA (`@Table`, `@Query`), Hibernate, MyBatis XML, EF Core, Dapper, ADO.NET, Go `database/sql`/pgx/gorm, sqlx/diesel, ActiveRecord, PDO/mysqli, DBI (R), LibPQ (Julia), MongoDB, Redis, Elasticsearch, Cassandra, Neo4j, InfluxDB, kdb+, ArcticDB |
 | Cloud storage | S3 (boto3, AWS SDK v3 / Go), GCS, Azure Blob, fsspec/s3fs/smart_open, `s3://`/`gs://`/`abfss://` literals, BigQuery load jobs |
-| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI / Swagger specs (with the fields of request and response bodies); exposed endpoints (FastAPI/Flask/Express/Spring) are marked `role=provides` |
+| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI / Swagger specs (with the fields of request and response bodies); exposed endpoints are marked: the routes of FastAPI and Flask `role=server`, with their full path, those of Express and Spring `role=provides` |
 | Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI 2 / 3 specs (with the fields of message payloads, JSON Schema or Avro) |
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
@@ -538,23 +545,29 @@ DAMA-DMBOK: data models, the processes that move data between them and the busin
 own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own import format: on an organization's
 *Import* page choose format *JSON* and upload it. It becomes:
 
-- a data model named after the repository, with an entity per dataset, named as its system names it, the way
-  Entitix's own data models are named: tables by their SQL name (`mart.daily_pnl`), files by their path, topics and
+- a data model per [area](#areas) of the code base (`Orders`, `Billing`), in a system named after the repository; a
+  scan of a few datasets is one data model, named after the repository too;
+- an entity per dataset, named as its system names it, the way Entitix's own data models are named: tables by their SQL name (`mart.daily_pnl`), files by their path, topics and
   queues by their name (`orders.accepted.v1`), market data by vendor and instrument (`yfinance · SPY`), objects by
-  their URI (`s3://lake/prices/latest.parquet`). An API is one entity, named by its host
-  (`positions.quant.internal`; the relative URLs a code base calls are its own API, `<repository> API`), whose
-  columns are its endpoints (`/orders/{id}`), typed by the HTTP methods the code calls them with (`GET, PUT,
-  DELETE`), the fields of their payloads in their description. Where two systems have a dataset of one name, the
-  system follows it (`orders · warehouse`). The full URI is in the entity's description;
-- its columns: the [columns and API attributes](#columns-and-api-attributes) a schema declares, in their order, with
-  their types, nullability, primary keys and descriptions, then the other columns lineage names (`*`, of type
-  `ALL`, stands for a whole dataset);
+  their URI (`s3://lake/prices/latest.parquet`). An API is an entity per resource: `/users`, `/users/{id}` and
+  `/users/{id}/roles` are the `users API`, `/shops/{shopId}/orders/{id}` is of the `orders API`; the API of another
+  system has its host in the name (`positions API · positions.quant.internal`). Where two systems have a dataset of one
+  name, the system follows it (`orders · warehouse`). The full URI, or the paths of the endpoints, are in the entity's
+  description;
+- its attributes: the [columns and API attributes](#columns-and-api-attributes) a schema declares, in their order, with
+  their types, nullability, primary keys and descriptions. Those of an API are the fields its endpoints return and are
+  sent (`code varchar(20)`, `placed_at timestamp`), never its paths; where nothing declares them, the parameters of its
+  calls. The other columns lineage names follow. Only a dataset that declares no column and is used as a whole gets
+  the column `*`, of type `ALL`;
 - a data store per database, bucket, broker or API host;
-- a process per job that moves data, `<job> · <repository>` (`dbt/models/marts/fct_positions.sql · platform`), so
-  the processes of several repositories imported into one organization stay apart; the tasks of a workflow (Airflow
-  DAG, Dagster or Prefect workflow, Step Functions state machine) are its steps, any other job has one step named
-  after its file. Files that only name data stores (configuration, CI workflows) are not processes;
-- what each step reads, writes and updates, with every column-to-column flow, for
+- processes that say what is done. Where the code serves an API, one per resource - `Manage orders · platform`, or `View
+  orders` when requests change nothing -, with a step per request that exchanges data with the tables: `List orders`,
+  `Create order`, `Delete order`. A workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state machine) is a
+  process of its tasks, any other module that moves data a process of its functions (`Load prices · platform` of
+  `etl/load_prices.py`). The repository in the name keeps the processes of several repositories in one organization apart;
+- what each step reads, creates, updates and deletes - by the HTTP method, the SQL statement or the ORM call -, column by
+  column: `Create order` creates `orders.code` from `code` of the `orders API`. Only that: not the permissions a request
+  checks or the log it keeps, nor the client that sends it. That is
   [column-level data lineage](https://entitix.tech/guides/data-lineage/) and
   [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across code, SQL, dbt and infrastructure.
 
@@ -579,6 +592,42 @@ already imported keeps its type and description). A scan skips the reports of th
 when it is inside the repository, and `lineage-report/` wherever it is. Entitix keeps
 one target column for each column a step reads, so a step whose column feeds several targets becomes one step per
 target (`<step> → <target>`), and no flow is lost.
+
+### Areas
+
+A data model of a whole application is a wall of boxes, so the import file divides a code base of more than 20
+entities into areas, 40 at most, a data model each. What belongs together is read from the code: the tables a process changes
+and the API it serves, foreign keys (but not those to a table most others refer to), the module that declares the tables,
+the folder the code is in (`orders/`, `marts/payments/`, but not layers such as `models/` or `staging/`) and the names
+(`orders API`, `stg_orders`, `order_items`). An entity is in the data model of its own area and shown in those whose
+processes use it too; what is linked to nothing is in the data model named after the repository.
+
+This is a proposal. It is better the more the code says: a folder per domain divides well, while a code base with
+everything in a few large folders leaves much in that last data model. And what the business calls an area and where it
+ends is for people to say. So write the areas to a file, correct it and commit it - every scan follows it:
+
+```bash
+lineage-scan areas path/to/repo --dry-run              # only print the areas
+lineage-scan areas path/to/repo                        # write .lineage-areas.yml, or add what it does not name yet
+```
+
+```yaml
+# .lineage-areas.yml
+areas:
+  Sales:                  # renamed, merged, split: the names are yours
+    - orders
+    - orders API
+    - invoice_*           # a pattern; an entity listed by its name goes first
+  Staff: [users, users API]
+systems:                  # optional: areas of another system than the repository
+  Billing: [Sales]
+```
+
+An entity the file does not name joins the area most of its neighbours are in, or a newly proposed one. `lineage-scan areas`
+adds such entities to the file and keeps the rest, except comments. Entitix matches data models by name and processes
+within their data model, so correct the areas before the first import: an area renamed later is created, with its
+processes, next to the old one, and a file exported before there were areas is best replaced in a new organization. Give
+areas of several repositories in one organization names of their own unless they are to share a data model.
 
 A scan reads code only. Like Entitix, which keeps metadata only, the reports hold names, locations and redacted
 evidence and never data records, so an inventory of a whole code base can be kept current in Entitix without
@@ -609,6 +658,7 @@ cross_module: true                 # follow Python data-flow into project module
 cache: false                       # incremental scans (--cache / --no-cache)
 cache_dir: .cache/lineage          # default: per-user cache directory (--cache-dir, implies --cache)
 schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
+areas_file: docs/areas.yml         # areas of the Entitix import file (default: .lineage-areas.yml)
 ```
 
 A complete example lives in [examples/.lineage-scanner.yml](https://github.com/Mateko/lineage-scanner/blob/main/examples/.lineage-scanner.yml).
@@ -662,7 +712,14 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - Stored procedures with procedural control flow fall back to regex extraction.
 - ORM models: SQLAlchemy only (Django, SQLModel and Peewee models name their tables but declare no columns to the
   scanner); a mixin's columns are inherited from the same module only, `declared_attr` columns and single-table
-  inheritance are not followed, and the queries of an ORM (`session.query(User)`) are no reads of its tables.
+  inheritance are not followed. Queries are read where the code names the model: a function that is given the model
+  as an argument (`db.query(model)`) is a dynamic source, and rows loaded through a relationship (`user.orders`) are
+  no read of its table.
+- Routes: FastAPI and Flask, with literal prefixes; Django, aiohttp, Express and Spring routes are listed as they are
+  declared, without the flows of their handlers.
+- Which column is which field of an API is told by their names (`group_name` is the `name` of `groups`), where data flow
+  says that rows reach the endpoint. A field computed or renamed in code has no column, and an update whose handler
+  loads its row through a helper is taken to change the table its resource is created in.
 - Columns of views and models inferred from their queries have names, not types: types are not propagated through
   SQL. Payload fields are the top-level ones (a nested object is one field, typed by its schema's name);
   `$ref`s into other files are not followed.

@@ -10,6 +10,9 @@ Pipeline (each step is a separate collaborator, injected for testability):
    accesses whose dataset is named by a parameter) that the cross-module linker resolves later,
 5. workflows (Airflow, Dagster, Prefect) move findings into their task jobs; Dagster assets are named where
    their IO managers store them, when the repository says so (:mod:`~lineage_scanner.analysis.code.dagster_io`).
+
+What a web application does through its ORM models and for its routes (:mod:`~.orm`, :mod:`~.application`) is read
+between steps 3 and 4: an endpoint is written with what its handler returns, and read by what a request changes.
 """
 
 from __future__ import annotations
@@ -18,23 +21,29 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Final
 
+from lineage_scanner.analysis.code.application import ApplicationFacts, Route
 from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
-from lineage_scanner.analysis.code.dataflow import DataflowAnalyzer, LinkContext
+from lineage_scanner.analysis.code.dataflow import ApplicationContext, DataflowAnalyzer, Handler, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
 from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
 from lineage_scanner.analysis.code.orchestration import attribute_tasks
+from lineage_scanner.analysis.code.orm import OrmInterpreter, OrmUses
 from lineage_scanner.analysis.code.rules.engine import ResolvedTarget, RuleEngine, RuleMatch
 from lineage_scanner.analysis.code.rules.model import AssignmentRule, ModeStrategy
 from lineage_scanner.analysis.sql.detection import looks_like_sql
 from lineage_scanner.analysis.sql.mapper import SqlContext, SqlFindings, SqlLineageMapper
 from lineage_scanner.domain.linkage import TemplateAccess, placeholders
 from lineage_scanner.domain.models import (
+    PARAMETERS_ATTRIBUTE,
+    SERVER_ROLE,
+    SUMMARY_ATTRIBUTE,
     Access,
     AccessMode,
     Confidence,
     Dataset,
     DatasetKind,
+    DatasetSchema,
     ExtractionResult,
     Flow,
     Job,
@@ -44,6 +53,11 @@ from lineage_scanner.domain.models import (
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
 
+ROUTE_DETECTOR: Final = "web.route"
+_ANSWERING: Final = frozenset({"GET", "HEAD"})
+"""Methods whose response is data - and ``POST``, where the handler changes nothing (a search). What a change returns
+acknowledges it."""
+_COMMITS: Final = frozenset({"commit", "flush"})
 _YELLOW_KEYS: Final = frozenset({"Equity", "Index", "Comdty", "Curncy", "Govt", "Corp", "Mtge", "Muni", "Pfd"})
 
 
@@ -64,6 +78,7 @@ class CodeAnalyzer:
         options: CodeAnalysisOptions | None = None,
         modules: ModuleResolver | None = None,
         dagster: DagsterStorage | None = None,
+        application: ApplicationFacts | None = None,
     ) -> None:
         self._rules = rules
         self._sql = sql
@@ -73,6 +88,7 @@ class CodeAnalyzer:
         self._options = options or CodeAnalysisOptions()
         self._modules = modules
         self._dagster = dagster
+        self._application = application
 
     def analyze(self, model: CodeModel, job: Job, path: str) -> ExtractionResult:
         result = ExtractionResult(path=path, language=model.language, jobs=[job])
@@ -82,7 +98,10 @@ class CodeAnalyzer:
         templates: dict[int, list[TemplateAccess]] = defaultdict(list)
         covered: set[Access] = set()
         consumed: set[str] = set()
+        orm = self._orm_uses(model, job, path)
         for call in model.calls:
+            if call.id in orm.explained:
+                continue
             seen: set[tuple[str, AccessMode]] = set()
             transfers: list[Access] = []
             for match in self._rules.match(call, model.language):
@@ -112,7 +131,11 @@ class CodeAnalyzer:
         if self._options.include_literals:
             self._literals(model, job, path, consumed, result)
         link = self._link_context(module, job, path, templates, covered)
-        dataflow = self._dataflow.analyze(model, call_accesses, link)
+        for call_id, accesses in orm.calls.items():
+            call_accesses[call_id].extend(accesses)
+        result.accesses.extend(orm.accesses)
+        application = self._application_context(model, job, path, orm, result)
+        dataflow = self._dataflow.analyze(model, call_accesses, link, application)
         result.flows.extend(dataflow.flows)
         if module is not None and dataflow.linkage is not None and self._modules is not None:
             exports = tuple(
@@ -126,6 +149,40 @@ class CodeAnalyzer:
             dags = with_storage(model.dags, self._dagster, path) if self._dagster is not None else model.dags
             result = attribute_tasks(result, dags, job, self._resolver)
         return result.deduplicated()
+
+    def _orm_uses(self, model: CodeModel, job: Job, path: str) -> OrmUses:
+        """What the module does to tables through ORM models."""
+        facts = self._application
+        if facts is None or model.language != "python":
+            return OrmUses()
+        module = module_name(path)
+        return OrmInterpreter(model, job, path, self._resolver, lambda name: facts.model(name, module)).run()
+
+    def _application_context(
+        self, model: CodeModel, job: Job, path: str, orm: OrmUses, result: ExtractionResult
+    ) -> ApplicationContext | None:
+        """How data moves through ORM models, and the handlers of routes (their endpoints join ``result``)."""
+        facts = self._application
+        if facts is None or model.language != "python":
+            return None
+        module = module_name(path)
+        functions = {f"{module}.{f.scope}": f for f in model.functions}
+        handlers: dict[str, list[Handler]] = defaultdict(list)
+        changing = {c.scope for c in model.calls if c.callee.rpartition(".")[2] in _COMMITS}
+        changing.update(a.attributes["scope"] for a in orm.accesses if a.mode.writes)
+        for route in facts.routes(module):
+            function = functions.get(route.function)
+            endpoint = self._resolver.resolve(route.path, DatasetKind.API) if function is not None else None
+            if function is None or endpoint is None:
+                continue
+            served = [_served(endpoint, method, function, job, path, route) for method in route.methods]
+            result.accesses.extend(served)
+            if route.fields:
+                result.schemas.append(DatasetSchema(endpoint, route.fields, path, ROUTE_DETECTOR))
+            answering = _ANSWERING if function.scope in changing else _ANSWERING | {"POST"}
+            response = next((a for a in served if a.attributes["http_method"] in answering), None)
+            handlers[function.scope].append(Handler(endpoint, frozenset(route.inputs), response))
+        return ApplicationContext(handlers, orm.assignments, orm.queries)
 
     def _module_of(self, model: CodeModel, path: str) -> str | None:
         """Module name when cross-module linking applies (Python files of an indexed project)."""
@@ -368,6 +425,28 @@ class CodeAnalyzer:
             "http_method": match.http_method,
         }
         return {k: v for k, v in values.items() if v}
+
+
+def _served(endpoint: Dataset, method: str, function: FunctionDef, job: Job, path: str, route: Route) -> Access:
+    """The endpoint a function handles: declared here, used by those who call it."""
+    return Access(
+        dataset=endpoint,
+        mode=AccessMode.REFERENCE,
+        job=job,
+        location=SourceLocation(path, function.line),
+        detector=ROUTE_DETECTOR,
+        confidence=Confidence.HIGH,
+        evidence=f"{method} {endpoint.name} -> {function.name}",
+        attributes=freeze_attributes(
+            {
+                "scope": function.scope,
+                "http_method": method,
+                "role": SERVER_ROLE,
+                **({SUMMARY_ATTRIBUTE: route.summary} if route.summary else {}),
+                **({PARAMETERS_ATTRIBUTE: ",".join(f.name for f in route.parameters)} if route.parameters else {}),
+            }
+        ),
+    )
 
 
 def _transfer_flows(accesses: list[Access]) -> list[Flow]:

@@ -62,6 +62,17 @@ _FUNCTION_LIKE: Final = re.compile(
     r"^(?:function|method|func|fun|constructor|local_function)\w*"
     r"(?:declaration|definition|item|_statement)$"
 )
+_BOUND_FUNCTIONS: Final = frozenset({"arrow_function", "function_expression", "function", "generator_function"})
+"""Function expressions, scopes of their own where a name is bound to them (``const load = () => ...``)."""
+_WRAPPERS: Final = frozenset({"parenthesized_expression", "as_expression", "satisfies_expression",
+                              "type_assertion", "non_null_expression"})  # fmt: skip
+_UI_ATTRIBUTES: Final = frozenset({
+    "placeholder", "title", "alt", "label", "helpertext", "tooltip", "description", "hint", "caption",
+    "emptytext", "emptymessage", "subtitle", "heading", "message",
+})  # fmt: skip
+"""JSX attributes whose value is text the interface shows, never data the code uses."""
+_CLASSES: Final = frozenset({"class_declaration", "class", "abstract_class_declaration"})
+_JS_LANGUAGES: Final = frozenset({Language.JAVASCRIPT, Language.TYPESCRIPT})
 _PARENS: Final = re.compile(r"\([^()]*\)")
 _IDENTIFIER_TYPES: Final = ("identifier", "simple_identifier", "variable_name", "constant", "name")
 _COMPOSITE_LITERALS: Final = frozenset({"composite_literal", "struct_expression"})
@@ -131,6 +142,8 @@ class _Walker:
         self._calls: dict[int, CallSite] = {}
         self._constants: dict[str, str] = {}
         self._scopes: list[str] = [MODULE_SCOPE]
+        self._scoped: set[tuple[int, int, str]] = set()  # function expressions that opened a scope
+        self._js = language in _JS_LANGUAGES
         self._interpolations = [(re.compile(p), r) for p, r in profile_for(language).interpolations]
 
     # ------------------------------------------------------------ driver
@@ -149,16 +162,19 @@ class _Walker:
         if _FUNCTION_LIKE.match(node.type):
             name_node = node.child_by_field_name("name")
             name = self._text(name_node) if name_node is not None else f"<lambda:{node.start_point[0] + 1}>"
-            scope = name if self._scopes[-1] == MODULE_SCOPE else f"{self._scopes[-1]}.{name}"
-            self._scopes.append(scope)
-            self.model.functions.append(FunctionDef(scope=scope, name=name, line=node.start_point[0] + 1))
-        elif self._is_string(node):
+            owner = self._class_of(node) if self._js and node.type == "method_definition" else None
+            self._open(name, node, owner)
+        elif self._js and node.type in _BOUND_FUNCTIONS and (bound := self._bound_name(node)) is not None:
+            owner, _, name = bound.rpartition(".")
+            self._open(name, node, owner or None)
+            self._scoped.add(_key(node))
+        elif self._is_string(node) and not (self._js and self._is_ui_text(node)):
             value = self._string(node)
             if value.strip():
                 self.model.literals.append(StringLiteral(value, node.start_point[0] + 1, self._scopes[-1]))
 
     def _exit(self, node: Node) -> None:
-        if _FUNCTION_LIKE.match(node.type) and len(self._scopes) > 1:
+        if (_FUNCTION_LIKE.match(node.type) or _key(node) in self._scoped) and len(self._scopes) > 1:
             self._scopes.pop()
             return
         arguments = self._arguments_node(node)
@@ -168,6 +184,79 @@ class _Walker:
             self._composite(node)
         elif _ASSIGNMENT_LIKE.search(node.type):
             self._assignment(node)
+
+    def _is_ui_text(self, node: Node) -> bool:
+        """A string a user interface shows: the value of a JSX attribute such as ``placeholder`` or ``title``."""
+        parent = node.parent
+        while parent is not None and parent.type in ("jsx_expression", "template_string", *_WRAPPERS):
+            parent = parent.parent
+        if parent is None or parent.type != "jsx_attribute" or not parent.children:
+            return False
+        attribute = self._text(parent.children[0]).lower()
+        return attribute in _UI_ATTRIBUTES or attribute.startswith("aria-")
+
+    def _open(self, name: str, node: Node, owner: str | None) -> None:
+        """Enter the scope of a function: ``name`` in the enclosing scope, ``owner.name`` for a member."""
+        qualified = f"{owner}.{name}" if owner else name
+        scope = qualified if self._scopes[-1] == MODULE_SCOPE else f"{self._scopes[-1]}.{qualified}"
+        self._scopes.append(scope)
+        function = FunctionDef(scope=scope, name=name, line=node.start_point[0] + 1, class_name=owner)
+        self.model.functions.append(function)
+
+    def _class_of(self, node: Node) -> str | None:
+        """The name of the class a method is defined in."""
+        parent = node.parent
+        while parent is not None and parent.type not in _CLASSES:
+            parent = parent.parent
+        name = parent.child_by_field_name("name") if parent is not None else None
+        return self._text(name) or None if name is not None else None
+
+    def _bound_name(self, node: Node) -> str | None:
+        """The name a function expression is bound to: a variable, a property of an object bound to a name
+        (``usersApi.getUser``), the target of an assignment, a field of a class; ``None`` for a callback."""
+        parent = node.parent
+        while parent is not None and parent.type in _WRAPPERS:
+            node, parent = parent, parent.parent
+        if parent is None:
+            return None
+        if parent.type == "variable_declarator" and parent.child_by_field_name("value") == node:
+            return self._identifier(parent.child_by_field_name("name"))
+        if parent.type == "pair" and parent.child_by_field_name("value") == node:
+            key = self._identifier(parent.child_by_field_name("key"))
+            owner = self._owner_of(parent.parent)
+            return f"{owner}.{key}" if owner and key else key
+        if parent.type == "assignment_expression" and parent.child_by_field_name("right") == node:
+            left = self._text(parent.child_by_field_name("left")).removeprefix("this.")
+            return left if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", left) else None
+        if parent.type in ("public_field_definition", "field_definition"):
+            field_name = self._identifier(parent.child_by_field_name("name") or parent.child_by_field_name("property"))
+            owner = self._class_of(parent)
+            return f"{owner}.{field_name}" if owner and field_name else field_name
+        return None
+
+    def _owner_of(self, node: Node | None) -> str | None:
+        """The name an object literal is bound to (``export const usersApi = { ... }``)."""
+        if node is None or node.type != "object":
+            return None
+        parent = node.parent
+        while parent is not None and parent.type in _WRAPPERS:
+            node, parent = parent, parent.parent
+        if parent is None:
+            return None
+        if parent.type == "variable_declarator":
+            return self._identifier(parent.child_by_field_name("name"))
+        if parent.type == "pair":
+            key = self._identifier(parent.child_by_field_name("key"))
+            owner = self._owner_of(parent.parent)
+            return f"{owner}.{key}" if owner and key else key
+        if parent.type == "assignment_expression":
+            left = self._text(parent.child_by_field_name("left"))
+            return left if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", left) else None
+        return None
+
+    def _identifier(self, node: Node | None) -> str | None:
+        text = self._text(node).strip("'\"`") if node is not None else ""
+        return text if re.fullmatch(r"[\w$]+", text) else None
 
     # ------------------------------------------------------------- nodes
     def _text(self, node: Node | None) -> str:
@@ -472,3 +561,7 @@ def _strip_parens(prefix: str) -> str:
             break
         text = reduced
     return normalize_callee(text.replace("\x00", "()"))
+
+
+def _key(node: Node) -> tuple[int, int, str]:
+    return node.start_byte, node.end_byte, node.type

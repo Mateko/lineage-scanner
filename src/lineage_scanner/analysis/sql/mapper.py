@@ -10,6 +10,8 @@ from typing import Final
 from lineage_scanner.analysis.sql.analyzer import SqlAnalysis, SqlAnalyzer, SqlStatementLineage
 from lineage_scanner.domain.cloud import name_parts
 from lineage_scanner.domain.models import (
+    COLUMNS_ATTRIBUTE,
+    CONDITION_ATTRIBUTE,
     Access,
     AccessMode,
     ColumnMapping,
@@ -26,6 +28,8 @@ from lineage_scanner.domain.models import (
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
 
+_CONDITIONAL: Final = frozenset({"UPDATE", "DELETE", "MERGE"})
+"""Statements whose condition reads the rows of their target they write."""
 _PLAIN_IDENTIFIER: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _BACKTICK_DIALECTS: Final = frozenset({"bigquery", "databricks", "spark", "spark2", "hive", "mysql"})
 _SYSTEM_DIALECTS: Final = {
@@ -129,10 +133,17 @@ class SqlLineageMapper:
         line = context.line + statement.line - 1 if context.relative_lines else context.line
         location = SourceLocation(context.path, line)
         confidence = context.confidence if statement.parsed else min(context.confidence, Confidence.MEDIUM)
-        attributes = freeze_attributes({**context.attributes, "statement": statement.statement_type})
         snippet = evidence(statement.text)
+        read = self._read_columns(statement, context.system)
 
-        def access(dataset: Dataset, mode: AccessMode) -> Access:
+        def access(
+            dataset: Dataset, mode: AccessMode, columns: tuple[str, ...] = (), condition: tuple[str, ...] = ()
+        ) -> Access:
+            attributes = {**context.attributes, "statement": statement.statement_type}
+            if columns:
+                attributes[COLUMNS_ATTRIBUTE] = ",".join(columns)
+            if condition:
+                attributes[CONDITION_ATTRIBUTE] = ",".join(condition)
             return Access(
                 dataset=dataset,
                 mode=mode,
@@ -141,7 +152,7 @@ class SqlLineageMapper:
                 detector=context.detector,
                 confidence=confidence,
                 evidence=snippet,
-                attributes=attributes,
+                attributes=freeze_attributes(attributes),
             )
 
         sources = self._tables(statement.sources, context.system)
@@ -149,8 +160,13 @@ class SqlLineageMapper:
         targets = self._tables(statement.targets, context.system)
         targets += self._locations(statement.external_targets)
         target_mode = AccessMode.WRITE if statement.writes_data else AccessMode.REFERENCE
-        findings.accesses.extend(access(d, AccessMode.READ) for d in sources)
-        findings.accesses.extend(access(d, target_mode) for d in targets)
+        findings.accesses.extend(access(d, AccessMode.READ, read.get(d.id, ())) for d in sources)
+        conditional = statement.statement_type in _CONDITIONAL
+        for target in targets:
+            primary = target == targets[0]
+            condition = read.get(target.id, ()) if primary and conditional and target not in sources else ()
+            written = statement.written_columns if primary else ()
+            findings.accesses.append(access(target, target_mode, written, condition))
         if target_mode is AccessMode.WRITE:
             columns = self._columns_by_source(statement, context.system)
             for target in targets:
@@ -182,6 +198,15 @@ class SqlLineageMapper:
             if dataset is not None:
                 datasets.append(dataset)
         return list(dict.fromkeys(datasets))
+
+    def _read_columns(self, statement: SqlStatementLineage, system: str | None) -> dict[str, tuple[str, ...]]:
+        """The columns the statement reads, by dataset."""
+        found: dict[str, list[str]] = {}
+        for table, column in statement.read_columns:
+            dataset = self._resolver.table(table, system)
+            if dataset is not None:
+                found.setdefault(dataset.id, []).append(column)
+        return {key: tuple(dict.fromkeys(columns)) for key, columns in found.items()}
 
     def _columns_by_source(
         self, statement: SqlStatementLineage, system: str | None

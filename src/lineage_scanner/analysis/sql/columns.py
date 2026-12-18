@@ -116,7 +116,8 @@ class ColumnLineageResolver:
                     result.append(SqlColumnLineage(target, column.lower(), *source, _classify(path)))
         for source_table, source_column, kind in _Clauses(scope, dialect, schema).origins():
             result.append(SqlColumnLineage(target, DATASET_LEVEL, source_table, source_column, kind))
-        return QueryColumns(tuple(dict.fromkeys(result)), _output_columns(qualified))
+        named = (c for c in result if c.source_column)  # `!= ""`: an empty string to BigQuery, a name to others
+        return QueryColumns(tuple(dict.fromkeys(named)), _output_columns(qualified))
 
     def output_columns(self, query: exp.Query, dialect: DialectType = None) -> tuple[str, ...] | None:
         """Projection names after ``*`` expansion, or ``None`` when they cannot be determined."""

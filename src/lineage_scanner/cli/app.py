@@ -14,6 +14,7 @@ from rich.table import Table
 
 from lineage_scanner import HOMEPAGE, __version__
 from lineage_scanner.analysis.code.frontends.treesitter import treesitter_available
+from lineage_scanner.areas import AREAS_FILENAME, AreaPlan
 from lineage_scanner.config import ConfigError, ScanConfig
 from lineage_scanner.discovery.languages import CONFIG_LANGUAGES, PROGRAMMING_LANGUAGES, Language
 from lineage_scanner.domain.graph import LineageGraph
@@ -25,6 +26,7 @@ from lineage_scanner.exporters import (
     emit_events,
     inventory,
 )
+from lineage_scanner.exporters.entitix import entitix_document, proposed_areas
 from lineage_scanner.exporters.openlineage import OpenLineageTransportError
 from lineage_scanner.extractors.registry import collect_rules
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
@@ -125,6 +127,7 @@ def scan(
     }
     try:
         config = ScanConfig.load(path, config_file, overrides)
+        areas = _areas(config, path)
     except ConfigError as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(2) from error
@@ -137,7 +140,7 @@ def scan(
         raise typer.Exit(2)
     result = _run_scan(Scanner(config), path, quiet=quiet)
     output.mkdir(parents=True, exist_ok=True)
-    context = ExportContext(root=str(result.root), project=config.project_name(result.root))
+    context = ExportContext(root=str(result.root), project=config.project_name(result.root), areas=areas)
     written: list[tuple[Path, Exporter]] = []
     for name in selected:
         exporter = exporters[name]()
@@ -160,6 +163,52 @@ def _without_reports(config: ScanConfig, root: Path, output: Path) -> ScanConfig
     if not root.is_dir() or not inside.parts:
         return config
     return config.model_copy(update={"exclude": (*config.exclude, f"/{inside.as_posix()}/")})
+
+
+def _areas(config: ScanConfig, root: Path) -> AreaPlan:
+    """The areas people decided on: of the configured file, or the one at the root of the scan."""
+    path = config.areas_file or _areas_path(root)
+    return AreaPlan.read(path) if config.areas_file is not None or path.is_file() else AreaPlan()
+
+
+def _areas_path(root: Path) -> Path:
+    return (root if root.is_dir() else root.parent) / AREAS_FILENAME
+
+
+@app.command("areas")
+def areas_command(
+    path: Annotated[Path, typer.Argument(exists=True, file_okay=False, help="Repository to scan.")] = Path(),
+    config_file: Annotated[Path | None, typer.Option("--config", "-c", exists=True, help="Config file.")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Only print the areas.")] = False,
+) -> None:
+    """Propose the areas of PATH and write them to a file to correct: the data models of the Entitix import file.
+
+    The file is followed by every scan. Run again, the command adds the entities it does not name yet.
+    """
+    try:
+        config = ScanConfig.load(path, config_file)
+        target = config.areas_file or _areas_path(path)
+        plan = AreaPlan.read(target) if target.is_file() else AreaPlan()
+    except ConfigError as error:
+        console.print(f"[red]{error}[/red]")
+        raise typer.Exit(2) from error
+    result = _run_scan(Scanner(config), path, quiet=False)
+    context = ExportContext(root=str(result.root), project=config.project_name(result.root), areas=plan)
+    document = entitix_document(result.graph, context)
+    extended = plan.extended(proposed_areas(document))
+    table = Table(title=f"Areas ({len(extended.areas)})")
+    table.add_column("Area", overflow="fold")
+    table.add_column("Entities", overflow="fold")
+    for area, members in extended.areas.items():
+        table.add_row(area, ", ".join(members))
+    stdout.print(table)
+    if dry_run:
+        return
+    if extended == plan:
+        console.print(f"[dim]{target} names every entity already[/dim]")
+        return
+    target.write_text(extended.render(), encoding="utf-8")
+    stdout.print(str(target))
 
 
 @app.command("inventory")

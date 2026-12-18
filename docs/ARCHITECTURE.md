@@ -80,7 +80,7 @@ flowchart TB
 | Builder | `LineageGraphBuilder`, `SchemaCatalogBuilder` | Incremental merge, de-duplication, inference before freezing into an immutable aggregate |
 | Composition root / DI | `extractors.registry.build_context` | Services created once and injected - easy to test or replace |
 | Plugin (entry points) | rules, extractors, exporters, schema providers | Extension without forking |
-| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster` | Record the repository facts each file consults (relations, imports, Terraform symbols and module instances, Dagster asset storage) without the analyzers knowing |
+| Proxy | `TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster`, `TracedApplication` | Record the repository facts each file consults (relations, imports, Terraform symbols and module instances, Dagster asset storage, ORM models and routes) without the analyzers knowing |
 | Parameter object | `facts.RepositoryFacts` | The facts computed before extraction travel together (composition root, worker pool, cache verification) |
 | Interpreter (language) | `analysis/iac/hcl.py` + `terraform.Evaluator` | A tolerant recursive-descent parser builds an AST; evaluation is a separate, total function (unknown values never raise) |
 | Repository | `cache.store.CacheStore` | Persistence behind a small interface; failures degrade to "no cache" |
@@ -183,6 +183,51 @@ managers (`UPathIOManager` and `DbIOManager` families, plus project subclasses) 
 key into a dataset. Before attribution, `with_storage` swaps the logical `dagster://<key>` references of a file's
 assets for the stored datasets (`AssetRef.dataset`, `variants`), so outlets, inlets and `deps` of every file name
 the same dataset; the index is queried per `(key, path)` and the cache traces the answers.
+
+The revisions of an Alembic environment (`alembic.py`) are the tasks of one workflow, upstream of each other as
+`down_revision` says and titled with their messages. They are lineage like any other, but no process of the Entitix file.
+
+## Web applications
+
+What a handler does with tables is written in two vocabularies that span modules - the models of an ORM and the
+prefixes routers are mounted under -, so both are a repository fact: `application.ApplicationIndex`, built in the
+pre-pass with `ast` from the Python files that mention them. `model(name, importer)` answers which table and columns a name
+stands for, through the packages that re-export it; `routes(module)` the routes its functions handle, their paths
+composed from every router above them, and the parameters that carry the request (no `Depends(...)`, no session).
+
+```mermaid
+flowchart LR
+  P[Python files] --> AI[ApplicationIndex<br/>models + routes]
+  AI --> OI[OrmInterpreter<br/>queries, rows, statements]
+  OI -- accesses --> DF[DataflowAnalyzer]
+  AI -- handlers --> DF
+  DF -- summaries --> L[CrossModuleLinker]
+  DF & L --> F[endpoint to table<br/>table to endpoint]
+```
+
+* **`orm.OrmInterpreter`** walks the events of a module in evaluation order and tracks which calls and names stand for
+  a query or for rows of a model. One query is one access, completed by all that builds it: `columns` are the
+  selected ones or the attributes read from its rows, `condition_columns` what chooses them; rows handed on as a
+  whole list no columns. Inserts, updates and deletes are accesses with their `statement` and the columns they set.
+  Calls it explains are not given to the rule engine, which would see a query of unknown text in `db.query(...)`.
+* **`dataflow`** treats a handler as code that reads its endpoint (the request parameters) and writes it (what it
+  returns). Filter arguments choose rows and are no data of the result, so of their taint only parameters and
+  endpoints pass a query. What a handler returns is data of the endpoint for `GET`, and for `POST` only when it
+  changes nothing (a search): a change that returns the changed row reads nothing for the caller. Handlers that call
+  services in other modules are linked like any other function.
+* **`domain.linkage.carries`** keeps rows written through an ORM from being copies of the rows read before them in the
+  same function: between two tables only SQL says so.
+
+### Fields and columns
+
+* **`payload_models`** reads what a handler returns and is sent: the fields of Pydantic models, inherited and through other
+  modules, typed as their framework documents them in OpenAPI (`Optional[datetime]`: a nullable `timestamp`), or the keys of
+  the dictionaries it returns. A page (`items`, `total`) is the items it carries. The route holds them
+  (`Route.request`, `Route.response`), and they are a schema of the endpoint like those of a specification.
+* **`exchange.with_exchanged_columns`** runs on the linked graph, after the schemas are attached: it gives a flow between
+  an endpoint and a table its columns (ADR-50). Data flow has shown that rows get there; names say which column is
+  which field. Tables that exchange nothing keep their flow without columns. A `PUT` or `DELETE` of one item whose handler
+  does not show its table changes the one its resource is created in (detector `web.resource`, medium confidence).
 
 ## Document interpreters
 
@@ -385,9 +430,10 @@ flowchart LR
   that influences extraction, and the content of rule files. Discovery settings, `min_confidence`,
   `infer_cooccurrence` and `workers` are not part of it: they act before or after extraction.
 * **Verifying traces.** Extraction reads repository-wide facts (`RepositoryFacts`). The registry is built over
-  proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster`) that record each query - a
+  proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster`, `TracedApplication`) that record each query - a
   relation name, a `(callee, importer)` pair, a Terraform symbol `(module, var.env)`, a file `file()` read, a
-  directory `fileset()` listed, the storage of a Dagster asset `(key, path)` - with a digest of the answer. A cached result is valid if the same queries give the same
+  directory `fileset()` listed, the storage of a Dagster asset `(key, path)`,
+  the ORM model a name stands for `(name, importer)`, the routes of a module - with a digest of the answer. A cached result is valid if the same queries give the same
   answers today, which gives early cutoff per relation, import and symbol: a new column in `raw.trades`
   re-extracts the readers of `raw.trades` only, a new module re-extracts the files whose imports it changes, a
   changed `terraform.tfvars` re-extracts the `.tf` files that use the variables it sets.
@@ -395,8 +441,8 @@ flowchart LR
   (a file a provider's `hint` does not match is not claimed),
   the explicit schema files, and size + mtime of the files providers read outside the scan (`SchemaProvider.inputs`:
   dbt artifacts, seeds). The four most recent catalogs are kept, so switching branches back and forth stays
-  cheap. The `DagsterIndex` is a durable fact too, keyed by the digests of all Python files (any of them may
-  configure a code location).
+  cheap. The `DagsterIndex` and the `ApplicationIndex` are durable facts too, keyed by the digests of all Python
+  files (any of them may configure a code location, declare a model or mount a router).
 * **Linking stays global.** Module summaries are symbolic, so a caller's cached result never embeds what a
   callee does; the linker re-resolves all summaries on every scan (milliseconds).
 * **Store.** One SQLite file per repository (`files`: path, key, trace, payload; `facts`: name, key, payload,
@@ -407,20 +453,36 @@ flowchart LR
 
 `exporters/entitix.py` renders a graph as the JSON document Entitix imports (ADR-34..36): `entitix_document` lists
 the rows of each data type in the order Entitix resolves them, with ids of the file linking entities, columns and
-data models. `_steps` groups jobs into processes (a workflow's tasks in dependency order), `_mappings` turns flows
-and the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
+data models. `_Steps` groups what is done into processes - the requests to an API by its resource (ADR-51), a workflow's
+tasks in dependency order, a module's functions (ADR-46) -, `_Model.mappings` turns flows and
+the accesses no flow explains into step-column mappings, and `_one_target_per_use` fits them to Entitix's rule of
 one mapping per step, column and usage - a column feeding several targets gets a step per target - before the
 columns are derived from them. `tests/entitix_import.py` models Entitix's import rules so the tests can check that
-nothing is skipped or rejected. `_documented` first narrows the graph to what Entitix documents (ADR-43): the
-evidence outside the tests (`discovery.files.is_test_path`) of the datasets some evidence at `SURE` confidence names
-and the code uses or a schema declares, through `LineageGraph.restricted`. `_entity_names` names entities (ADR-39):
-`_label` gives what a dataset is called in its system - an API endpoint, its API (ADR-44) -, datasets of one label
-and one system become one entity, and labels shared by several systems get `_system` as a qualifier. `_processes`
-keeps the processes some mapping uses (ADR-40). `_columns` writes the declared fields of an entity first, in their
-order and with their details (data types cut to Entitix's 100 characters), then the other columns of its
-mappings, then `*` (type `ALL`); `_endpoints` writes the columns of an API, its endpoints (`_endpoint`: the path
-without query string), typed by the HTTP methods of their calls, and `_column_of` maps what flows and accesses do
-with an endpoint's dataset to its endpoint.
+nothing is skipped or rejected.
+
+* **Areas.** `exporters/areas.py` divides the entities and processes into data models (ADR-52): `_material` collects what
+  links them, `_Topics` adds what they are about by folder and name (ADR-53), `divided` finds the groups with
+  `analysis/communities.py` (Louvain, deterministic), joins the smallest where there are too many and follows the
+  `AreaPlan` people wrote (`areas.py`), which reaches the exporter in `ExportContext.areas`. The plan is applied when
+  exporting, so it is no input of the cache.
+* **What is data.** `_documented` narrows the graph to what Entitix documents (ADR-43): the evidence outside tests and
+  samples (`discovery.files.is_test_path`, `is_sample_path`) of the datasets some evidence at `SURE` confidence names
+  and the code uses or a schema declares, through `LineageGraph.restricted`.
+* **Entities.** `_entity_names` names them (ADR-39): `_label` gives what a dataset is called in its system, datasets of
+  one label and one system become one entity, and labels shared by several systems get `_system` as a qualifier.
+  `_Apis` gives an endpoint its resource, which is its entity (ADR-45), and `_Routes` matches the calls of a client to
+  the routes the code base serves.
+* **Columns.** `_Attributes` merges the fields declared for the datasets of an entity - for an API those of its endpoints,
+  or else the parameters of its calls (ADR-49). `_columns` writes them first, in their order and with their details (data
+  types cut to Entitix's 100 characters), then the other columns of its mappings, and `*` (type `ALL`) only where
+  nothing else stands for the whole.
+* **Activity.** `_activity` leaves what the processes do (ADR-51): of a handler the fields it stores, else those it returns,
+  and the rows it deletes; no migrations, no clients of the served API, no modules that only lend functions
+  (`Job.entry_point` tells those that run by themselves).
+* **Processes.** `_Steps._add_operations` names the processes of an API and its requests, `_process_titles` the others,
+  with more of the path where two would share a name; `_processes` keeps those some mapping uses (ADR-40).
+* **Uses.** `_access_usage` gives a use its operation (`READ`, `WRITE`, `UPDATE`, `DELETE`) from the HTTP method or the
+  statement, on the columns the code names; a flow into a table as a whole targets its primary key (ADR-47).
 
 ## API and message payloads
 

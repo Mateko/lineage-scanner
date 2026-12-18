@@ -53,6 +53,8 @@ _FALLBACK_CTE: Final = re.compile(r"(?:\bwith\b|,)\s*(?P<name>\w+)\s+as\s*\(", r
 _KEYWORDS: Final = frozenset(
     {"select", "where", "set", "values", "lateral", "unnest", "table", "only", "the", "a", "an"}
 )
+_READER: Final = "<read>"
+"""The pseudo target whose column lineage names what a statement only reads."""
 _DATA_STATEMENTS: Final = frozenset(
     {"INSERT", "INSERT_OVERWRITE", "MERGE", "UPDATE", "DELETE", "COPY", "TRUNCATE", "SELECT_INTO"}
 )
@@ -75,6 +77,12 @@ class SqlStatementLineage:
     text: str = ""
     output_columns: tuple[str, ...] | None = None
     """Columns the statement's query produces (``*`` expanded); ``None`` when unknown."""
+    written_columns: tuple[str, ...] = ()
+    """Columns of the target the statement sets: the column list of an ``INSERT``, the ``SET`` of an ``UPDATE``
+    (constants too), what a ``MERGE`` sets or inserts, the columns a ``CREATE ... AS`` defines."""
+    read_columns: tuple[tuple[str, str], ...] = ()
+    """``(table, column)`` pairs the statement reads: what a query selects, joins, filters, groups and sorts by,
+    and the condition of an ``UPDATE`` / ``DELETE`` (columns of its target too)."""
 
     @property
     def writes_data(self) -> bool:
@@ -292,6 +300,7 @@ class SqlAnalyzer:
                 sources.append(name)
         targets = [name for node in shape.target_nodes if (name := table_name(node))]
         columns, output_columns = self._column_lineage_of(shape, targets, dialect)
+        written = shape.written_columns or shape.target_columns or output_columns or ()
         return SqlStatementLineage(
             statement_type=shape.statement_type,
             line=line,
@@ -303,7 +312,20 @@ class SqlAnalyzer:
             target_columns=shape.target_columns,
             text=text.strip()[:_MAX_EVIDENCE],
             output_columns=output_columns,
+            written_columns=written,
+            read_columns=self._read_columns(shape, columns, dialect),
         )
+
+    def _read_columns(
+        self, shape: _StatementShape, columns: tuple[SqlColumnLineage, ...], dialect: str | None
+    ) -> tuple[tuple[str, str], ...]:
+        """The columns the statement reads: of its column lineage, else of the query or condition it reads with."""
+        found = [(c.source_table, c.source_column) for c in columns]
+        if self._column_lineage:
+            for query in shape.reading:
+                resolved = self._columns.resolve(query, _READER, (), dialect)
+                found.extend((c.source_table, c.source_column) for c in resolved.lineage)
+        return tuple(dict.fromkeys((table, column) for table, column in found if table and column and column != "*"))
 
     def _column_lineage_of(
         self, shape: _StatementShape, targets: list[str], dialect: str | None
@@ -335,6 +357,11 @@ class _StatementShape:
     self_reads: bool = False
     synthetic: bool = False
     """``queries`` were synthesised from DML (MERGE/UPDATE) rather than written in the statement."""
+    written_columns: tuple[str, ...] = ()
+    """Target columns set by assignment (``UPDATE`` / ``MERGE``), constants too."""
+    reading: tuple[exp.Query, ...] = ()
+    """Queries whose columns the statement reads without writing them: a plain ``SELECT``, the condition of an
+    ``UPDATE`` / ``DELETE`` (``SELECT 1 FROM <target> WHERE <condition>``)."""
 
     @classmethod
     def of(cls, node: exp.Expr) -> _StatementShape | None:
@@ -352,12 +379,15 @@ class _StatementShape:
             return cls(f"CREATE_{kind.replace(' ', '_')}", _maybe(table), columns, _queries(node.expression))
         if isinstance(node, exp.Merge):
             target = _as_table(node.this)
-            return cls("MERGE", _maybe(target), queries=_merge_queries(node, target), synthetic=True)
+            return cls("MERGE", _maybe(target), queries=_merge_queries(node, target), synthetic=True,
+                       written_columns=_merged_columns(node))  # fmt: skip
         if isinstance(node, exp.Update):
             target = _as_table(node.this)
-            return cls("UPDATE", _maybe(target), queries=_update_queries(node, target), synthetic=True)
+            return cls("UPDATE", _maybe(target), queries=_update_queries(node, target), synthetic=True,
+                       written_columns=_set_columns(node.expressions), reading=_condition(node, target))  # fmt: skip
         if isinstance(node, exp.Delete):
-            return cls("DELETE", _maybe(_as_table(node.this)))
+            target = _as_table(node.this)
+            return cls("DELETE", _maybe(target), reading=_condition(node, target))
         if isinstance(node, exp.Copy):
             return cls._copy(node)
         if isinstance(node, exp.TruncateTable):
@@ -374,7 +404,7 @@ class _StatementShape:
                 query = node.copy()
                 query.set("into", None)
                 return cls("SELECT_INTO", _maybe(_as_table(into.this)), queries=(query,))
-            return cls("SELECT")
+            return cls("SELECT", reading=(node,))
         return None
 
     @classmethod
@@ -420,6 +450,11 @@ def _declared_fields(create: exp.Create, dialect: str | None) -> tuple[SchemaFie
         for identifier in key.expressions
         if isinstance(identifier, exp.Identifier | exp.Column | exp.Ordered)
     }
+    references = {
+        identifier.name.lower(): _referred(key.args.get("reference"), index)
+        for key in schema.find_all(exp.ForeignKey)
+        for index, identifier in enumerate(key.expressions)
+    }
     fields: list[SchemaField] = []
     for column in schema.expressions:
         if not isinstance(column, exp.ColumnDef) or not column.name:
@@ -427,6 +462,7 @@ def _declared_fields(create: exp.Create, dialect: str | None) -> tuple[SchemaFie
         kind = column.args.get("kind")
         nullable: bool | None = None
         primary_key, description = column.name.lower() in keys, ""
+        refers = references.get(column.name.lower(), "")
         for constraint in column.constraints:
             if isinstance(constraint.kind, exp.NotNullColumnConstraint):
                 nullable = bool(constraint.kind.args.get("allow_null"))
@@ -434,9 +470,22 @@ def _declared_fields(create: exp.Create, dialect: str | None) -> tuple[SchemaFie
                 primary_key = True
             elif isinstance(constraint.kind, exp.CommentColumnConstraint):
                 description = constraint.kind.this.name
+            elif isinstance(constraint.kind, exp.Reference):
+                refers = _referred(constraint.kind)
         data_type = kind.sql(dialect=dialect) if isinstance(kind, exp.DataType) else ""
-        fields.append(SchemaField(column.name, data_type, False if primary_key else nullable, primary_key, description))
+        nullable = False if primary_key else nullable
+        fields.append(SchemaField(column.name, data_type, nullable, primary_key, description, refers))
     return tuple(fields)
+
+
+def _referred(reference: exp.Expression | None, index: int = 0) -> str:
+    """The column ``REFERENCES s.t (id)`` names, as ``s.t.id``; the table where it names none."""
+    table = reference.find(exp.Table) if reference is not None else None
+    name = table_name(table) if table is not None else None
+    if not name or reference is None:
+        return ""
+    columns = reference.this.expressions if isinstance(reference.this, exp.Schema) else []
+    return f"{name}.{columns[index].name}" if index < len(columns) else name
 
 
 def _dependencies(query: exp.Query | None) -> tuple[str, ...]:
@@ -494,6 +543,46 @@ def _update_queries(update: exp.Update, target: exp.Table | None) -> tuple[exp.Q
         query = query.join(join.copy())
     where = update.args.get("where")
     return (query.where(where.this.copy()) if isinstance(where, exp.Where) else query,)
+
+
+def _condition(statement: exp.Update | exp.Delete, target: exp.Table | None) -> tuple[exp.Query, ...]:
+    """``UPDATE`` / ``DELETE`` ``... WHERE <cond>`` -> ``SELECT 1 FROM <target>, <sources> WHERE <cond>``."""
+    where = statement.args.get("where")
+    if target is None or not isinstance(where, exp.Where):
+        return ()
+    query = exp.select("1").from_(target.copy())
+    sources = [statement.args.get("from_"), statement.args.get("using")]
+    for source in sources:
+        if isinstance(source, exp.From):
+            query = query.join(source.this.copy())
+        elif isinstance(source, list):
+            for table in source:
+                query = query.join(table.copy())
+    for join in statement.args.get("joins") or ():
+        query = query.join(join.copy())
+    return (query.where(where.this.copy()),)
+
+
+def _set_columns(expressions: list[exp.Expr]) -> tuple[str, ...]:
+    """The columns ``SET col = expr`` assigns, constants too."""
+    return tuple(
+        dict.fromkeys(
+            a.this.name.lower() for a in expressions if isinstance(a, exp.EQ) and isinstance(a.this, exp.Column)
+        )
+    )
+
+
+def _merged_columns(merge: exp.Merge) -> tuple[str, ...]:
+    """The target columns the ``WHEN`` branches of a ``MERGE`` update or insert."""
+    whens = merge.args.get("whens")
+    columns: list[str] = []
+    for when in whens.expressions if isinstance(whens, exp.Whens) else ():
+        then = when.args.get("then")
+        if isinstance(then, exp.Update):
+            columns.extend(_set_columns(then.expressions))
+        elif isinstance(then, exp.Insert) and isinstance(then.this, exp.Tuple):
+            columns.extend(c.name.lower() for c in then.this.expressions if isinstance(c, exp.Column | exp.Identifier))
+    return tuple(dict.fromkeys(columns))
 
 
 def _assignments(expressions: list[exp.Expr]) -> list[exp.Expr]:

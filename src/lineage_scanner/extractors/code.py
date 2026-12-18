@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from lineage_scanner.analysis.code.frontends.lexical import LexicalFrontend
 from lineage_scanner.analysis.code.frontends.python_ast import PythonFrontend
 from lineage_scanner.analysis.code.frontends.treesitter import TreeSitterFrontend, treesitter_available
@@ -48,7 +50,8 @@ class CodeExtractor(Extractor):
     def extract(self, file: SourceFile, content: str) -> ExtractionResult:
         factory = FrontendFactory(self.context.config.parser_backend)
         model, notes = factory.parse(content, file.relative_path, file.language)
-        result = self.context.code.analyze(model, self.job(file), file.relative_path)
+        job = replace(self.job(file), entry_point=model.entry_point)
+        result = self.context.code.analyze(model, job, file.relative_path)
         result.diagnostics.extend(
             Diagnostic(SourceLocation(file.relative_path), note, Severity.INFO, self.name) for note in notes
         )

@@ -184,3 +184,51 @@ def test_inconsistent_schema_falls_back_to_schemaless_lineage() -> None:
         "CREATE TABLE o AS SELECT a.x AS ax, y FROM a JOIN b ON a.x = b.x", SqlAnalyzer(catalog=catalog)
     )
     assert ("ax", "a.x", "IDENTITY") in mappings
+
+
+@pytest.mark.parametrize(
+    ("sql", "written", "read"),
+    [
+        ("INSERT INTO t (a, b) VALUES (1, 2)", ("a", "b"), set()),
+        ("INSERT INTO t (a) SELECT x FROM s WHERE y > 0", ("a",), {("s", "x"), ("s", "y")}),
+        ("UPDATE t SET a = 1, b = c WHERE id = 3", ("a", "b"), {("t", "c"), ("t", "id")}),
+        ("DELETE FROM t WHERE status = 'x'", (), {("t", "status")}),
+        (
+            "SELECT s.x FROM s JOIN r ON r.id = s.id ORDER BY r.z",
+            (),
+            {("s", "x"), ("s", "id"), ("r", "id"), ("r", "z")},
+        ),
+        (
+            (
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1 "
+                "WHEN NOT MATCHED THEN INSERT (id, b) VALUES (s.id, s.b)"
+            ),
+            ("a", "id", "b"),
+            {("s", "id"), ("s", "b")},
+        ),
+    ],
+)
+def test_a_statement_names_the_columns_it_writes_and_reads(
+    sql: str, written: tuple[str, ...], read: set[tuple[str, str]]
+) -> None:
+    (statement,) = SqlAnalyzer().analyze(sql).statements
+    assert statement.written_columns == written
+    assert read <= set(statement.read_columns)
+    if not sql.startswith("MERGE"):
+        assert set(statement.read_columns) == read
+
+
+def test_foreign_keys_are_fields_of_the_schema() -> None:
+    (definition,) = SqlAnalyzer().definitions(
+        "create table a (id int primary key, b_id int references s.b (id), d int references d, c_id int, e_id int,"
+        " foreign key (c_id, e_id) references c (id, e))"
+    )
+    assert {f.name: f.references for f in definition.fields} == {
+        "id": "", "b_id": "s.b.id", "d": "d", "c_id": "c.id", "e_id": "c.e",
+    }  # fmt: skip
+
+
+def test_an_empty_string_in_double_quotes_is_no_column() -> None:
+    assert column_lineage("INSERT INTO t SELECT a.id FROM a WHERE TRIM(a.name) != \"\"") == {
+        ("id", "a.id", "IDENTITY"), ("", "a.name", "FILTER"),
+    }  # fmt: skip

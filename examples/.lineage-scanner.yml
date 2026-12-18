@@ -26,3 +26,4 @@ rule_files:
 disabled_rules:
   - "generic.file_*"              # e.g. silence the broad file heuristics
 load_plugins: true
+# areas_file: docs/areas.yml      # areas of the Entitix import file (default: .lineage-areas.yml)

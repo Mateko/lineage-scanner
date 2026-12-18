@@ -33,6 +33,7 @@ from lineage_scanner.domain.linkage import (
     ParamRef,
     Symbol,
     TemplateAccess,
+    carries,
     placeholders,
     substitute,
 )
@@ -151,6 +152,7 @@ class _Link:
     def __init__(self, linkages: list[ModuleLinkage], materializer: TemplateMaterializer) -> None:
         self._materializer = materializer
         self._functions: dict[str, FunctionSummary] = {f.name: f for m in linkages for f in m.functions}
+        self._scopes = {f.name: f.name.removeprefix(f"{m.module}.") for m in linkages for f in m.functions}
         self._calls: dict[str, LinkCall] = {c.key: c for m in linkages for c in m.calls}
         self._by_caller: dict[str, list[LinkCall]] = defaultdict(list)
         for call in self._calls.values():
@@ -242,7 +244,7 @@ class _Link:
         for write in function.writes:
             dependencies = self._translate_all(write.dependencies, function)
             if write.template is None:
-                self._write(write.access, dependencies, write.access.job, write.access.location, writes)
+                self._write(write.access, dependencies, write.access.job, write.access.location, writes, function)
             elif write.template in self._templates:
                 template = self._templates[write.template]
                 template_writes.add(_TemplateWrite(template.id, template.text, dependencies))
@@ -253,18 +255,19 @@ class _Link:
                 continue
             binding = _Binding(call, callee)
             for access, dependencies in effective.writes:
-                self._write(access, self._instantiate(dependencies, binding, function), call.job, call.location, writes)
+                found = self._instantiate(dependencies, binding, function)
+                self._write(access, found, call.job, call.location, writes, function)
             for template_write in effective.template_writes:
                 text = binding.text(template_write.text)
                 dependencies = self._instantiate(template_write.dependencies, binding, function)
                 if text is None:
                     for placeholder in self._placeholders(template_write.template):
                         if placeholder.mode.writes:
-                            self._write(placeholder, dependencies, call.job, call.location, writes)
+                            self._write(placeholder, dependencies, call.job, call.location, writes, function)
                 elif _is_concrete(text, function):
                     for access in self._materialize(template_write.template, text, call).accesses:
                         if access.mode.writes:
-                            self._write(access, dependencies, call.job, call.location, writes)
+                            self._write(access, dependencies, call.job, call.location, writes, function)
                 else:
                     template_writes.add(_TemplateWrite(template_write.template, text, dependencies))
             for parameterised in effective.accesses:
@@ -356,13 +359,14 @@ class _Link:
         job: Job,
         location: SourceLocation,
         pending: set[tuple[Access, frozenset[_Item]]],
+        function: FunctionSummary,
     ) -> None:
         """Flows for the resolved inputs of ``write``; inputs still depending on parameters stay pending."""
         unresolved: set[_Item] = set()
         for item in dependencies:
             if not isinstance(item, Dataset):
                 unresolved.add(item)
-            elif item.id != write.dataset.id:
+            elif item.id != write.dataset.id and carries(item, write):
                 key = (item.id, write.dataset.id, job.id, location.line)
                 self._flows.setdefault(
                     key,
@@ -373,6 +377,7 @@ class _Link:
                         location=location,
                         detector=LINKER_DETECTOR,
                         confidence=min(write.confidence, Confidence.MEDIUM),
+                        scope=self._scopes.get(function.name, ""),
                     ),
                 )
         if unresolved:
