@@ -251,6 +251,38 @@ def test_recursion_across_modules_terminates(tmp_path: Path) -> None:
     assert ("file://seed.csv", "file://out.csv") in _linked(result)
 
 
+def test_a_call_given_its_own_result_terminates(tmp_path: Path) -> None:
+    result = _scan(
+        tmp_path,
+        {
+            "feed.py": """
+                import pandas as pd
+
+                def advance(seen):
+                    return pd.concat([seen, pd.read_csv("ticks.csv")])
+
+                def trim(seen):
+                    return pd.concat([seen, pd.read_csv("calendar.csv")])
+            """,
+            "poller.py": """
+                from feed import advance, trim
+
+                class Poller:
+                    def step(self):
+                        self.seen = advance(self.kept)
+                        self.kept = trim(self.seen)
+
+                    def save(self):
+                        self.kept.to_parquet("seen.parquet")
+            """,
+        },
+    )
+    assert _linked(result) == {
+        ("file://ticks.csv", "file://seen.parquet"),
+        ("file://calendar.csv", "file://seen.parquet"),
+    }
+
+
 def test_ambiguous_imports_resolve_to_nothing(tmp_path: Path) -> None:
     helper = "import pandas as pd\n\ndef load():\n    return pd.read_csv('{}.csv')\n"
     result = _scan(

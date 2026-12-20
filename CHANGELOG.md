@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A scan no longer aborts with a `RecursionError` where the result of a call of another module is given to the same call
+  again (`self.seen = advance(self.seen)`), as in healthchecks and NetBox.
+
 ## 0.3.0 - 2026-12-19
 
 ### Added

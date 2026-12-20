@@ -281,27 +281,35 @@ class _Link:
         return _Effective(_cap(returns), _cap(writes), _cap(template_writes), _cap(pending))
 
     def _translate_all(self, symbols: Iterable[Symbol], function: FunctionSummary) -> frozenset[_Item]:
-        items: set[_Item] = set()
-        for symbol in symbols:
-            items |= self._translate(symbol, function)
-        return frozenset(items)
+        """Exported symbols of ``function`` in terms of ``function``'s own parameters.
 
-    def _translate(self, symbol: Symbol, function: FunctionSummary) -> frozenset[_Item]:
-        """An exported symbol of ``function`` in terms of ``function``'s own parameters."""
-        match symbol:
-            case Dataset():
-                return frozenset({symbol})
-            case ParamRef(owner, name):
-                return frozenset({_Formal(name)}) if owner == function.name else frozenset()
-            case CallRef(key):
-                call = self._calls.get(key)
-                callee = self._target(call) if call is not None else None
-                effective = self._effective.get(callee.name) if callee is not None else None
-                if call is None or callee is None or effective is None:
-                    return frozenset()
-                return self._instantiate(effective.returns, _Binding(call, callee), function)
-            case AccessRef(template_id, calls):
-                return self._resolve_access(template_id, calls, function)
+        What a call returns may depend on what it is given, and that on the call itself (``self.seen =
+        advance(self.seen)``). The result is the union over every symbol reached, so each is visited once.
+        """
+        items: set[_Item] = set()
+        pending, seen = list(symbols), set[Symbol]()
+        while pending:
+            symbol = pending.pop()
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            match symbol:
+                case Dataset():
+                    items.add(symbol)
+                case ParamRef(owner, name):
+                    if owner == function.name:
+                        items.add(_Formal(name))
+                case CallRef(key):
+                    call = self._calls.get(key)
+                    callee = self._target(call) if call is not None else None
+                    effective = self._effective.get(callee.name) if callee is not None else None
+                    if call is not None and callee is not None and effective is not None:
+                        found, arguments = self._bind(effective.returns, _Binding(call, callee), function)
+                        items |= found
+                        pending.extend(arguments)
+                case AccessRef(template_id, calls):
+                    items |= self._resolve_access(template_id, calls, function)
+        return frozenset(items)
 
     def _resolve_access(self, template_id: str, calls: tuple[str, ...], function: FunctionSummary) -> frozenset[_Item]:
         template = self._templates.get(template_id)
@@ -323,23 +331,31 @@ class _Link:
 
     def _instantiate(self, items: Iterable[_Item], binding: _Binding, function: FunctionSummary) -> frozenset[_Item]:
         """A callee's summary items seen from the caller ``function`` through ``binding``."""
-        result: set[_Item] = set()
+        found, arguments = self._bind(items, binding, function)
+        return frozenset(found) | self._translate_all(arguments, function)
+
+    def _bind(
+        self, items: Iterable[_Item], binding: _Binding, function: FunctionSummary
+    ) -> tuple[set[_Item], set[Symbol]]:
+        """:meth:`_instantiate` with the arguments that stand for parameters still to be translated."""
+        found: set[_Item] = set()
+        arguments: set[Symbol] = set()
         for item in items:
             if isinstance(item, Dataset):
-                result.add(item)
+                found.add(item)
             elif isinstance(item, _Formal):
                 argument = binding.argument(item.name)
                 if argument is not None:
-                    result |= self._translate_all(argument.taint, function)
+                    arguments |= argument.taint
             else:
                 text = binding.text(item.text)
                 if text is None:
-                    result |= self._fallback(item.template)
+                    found |= self._fallback(item.template)
                 elif _is_concrete(text, function):
-                    result |= self._read_datasets(item.template, text, binding.call)
+                    found |= self._read_datasets(item.template, text, binding.call)
                 else:
-                    result.add(_Pending(item.template, text))
-        return frozenset(result)
+                    found.add(_Pending(item.template, text))
+        return found, arguments
 
     def _placeholders(self, template_id: str) -> tuple[Access, ...]:
         """Accesses found in the callee itself whose dataset is worth reporting (templated, not dynamic)."""
