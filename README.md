@@ -62,7 +62,7 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   model: DIRECT (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) and INDIRECT (`FILTER`, `JOIN`, `GROUP_BY`,
   `SORT`, `WINDOW`, `CONDITIONAL`). dbt `ref()`/`source()`/`config()` and Jinja are understood.
 - **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
-  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, SQLAlchemy and SQLModel models, or files
+  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, SQLAlchemy, SQLModel and Django models, or files
   you pass with `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
 - **Columns and API attributes.** Column types, nullability, primary keys and descriptions are kept from every
   schema source and completed across them (DDL types, dbt descriptions and `not_null` tests, warehouse comments);
@@ -79,7 +79,9 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy and SQLModel
   models - `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)`,
   `Item.model_validate(item_in)`, `item.sqlmodel_update(data)` - becomes
-  reads, inserts, updates and deletes of the tables and columns the code names. So a table is linked to the
+  reads, inserts, updates and deletes of the tables and columns the code names. Django's ORM is read alike:
+  `Check.objects.filter(project__owner=user)`, `get_object_or_404(...)`, `check.ping_set.create(...)`,
+  `check.save(update_fields=[...])`, `order.tags.add(tag)`, with the tables their lookups join. So a table is linked to the
   endpoints that return it, through service modules too, and an endpoint to the tables a request changes - field by
   field: the Pydantic models and returned dictionaries of the handlers are the attributes of the API.
 - **Infrastructure and orchestration.** Airflow, Dagster and Prefect workflows, AWS Step Functions and dag-factory
@@ -283,6 +285,7 @@ descriptions end up on the same column.
 | Snowflake, Databricks (Terraform) | `type` | `nullable = false` | | `comment` |
 | SQLAlchemy models, `Table(...)` | as the database names it (`VARCHAR(255)`, `TIMESTAMP`), from `Mapped[...]` for a bare `mapped_column()` | `nullable=False`, a primary key, `Mapped[X]` without `Optional` | `primary_key=True` | `comment`, `doc`, the foreign key |
 | SQLModel classes with `table=True` | as SQLModel creates it from the annotation (`str` with `max_length=32` is `VARCHAR(32)`), `sa_type`, `sa_column` | the annotation without `Optional` or `\| None`, `nullable=False`, a primary key | `primary_key=True` | `description`, the `comment` of `sa_column_kwargs`, `foreign_key` |
+| Django models | as Django creates it on PostgreSQL (`CharField(max_length=20)` is `VARCHAR(20)`, `JSONField` `JSONB`), a foreign key as the type of the key it refers to | `null=True` | `primary_key=True`, else the `id` Django adds (`DEFAULT_AUTO_FIELD`) | `db_comment`, `help_text`, the foreign key |
 
 SQLAlchemy models are read without importing them: a class with a `__tablename__` (declarative, `mapped_column`
 with `Mapped[...]` annotations, Flask-SQLAlchemy's `db.Column`), with the columns of the mixins it inherits from,
@@ -290,6 +293,13 @@ in other modules too, and `Table("name", metadata, Column(...))`, with `schema` 
 A SQLModel class with `table=True` is a table named after the class in lower case (`TeamMember` is `teammember`)
 unless it has a `__tablename__`; its columns are its annotated fields and those of the models it inherits from
 (`UserBase`), with what `Field(...)` says of them; a `Relationship` and a `ClassVar` are no columns.
+A Django model is a table named `<app label>_<model>` (`api_check`, the label of the app's `AppConfig` if it has one)
+unless its `Meta.db_table` says otherwise, with the columns Django creates: the `id` it adds, the fields of the
+abstract models it derives from, a foreign key as `<name>_id` (`db_column`), a many-to-many field as a table of its
+own (`api_check_tags`), the child of a concrete model as a table that refers to its parent's row (`order_ptr_id`); a
+proxy is its parent's table. The models of `django.contrib` a project uses (`auth_user`, `auth_group`,
+`django_session`, ...) are tables of the settings that install them, `AUTH_USER_MODEL` replaces `auth_user`, and
+migrations are not read: the models say what they create.
 
 API endpoints and channels get the fields of their payloads: OpenAPI 3 request bodies and successful responses (the
 JSON content first), Swagger 2 body parameters and response schemas, AsyncAPI 2 and 3 message payloads in JSON
@@ -715,11 +725,14 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
-- ORM models: SQLAlchemy and SQLModel (Django and Peewee models name their tables but declare no columns to the
+- ORM models: SQLAlchemy, SQLModel and Django (Peewee models name their tables but declare no columns to the
   scanner); `declared_attr` columns and single-table inheritance are not followed, and a Flask-SQLAlchemy model without
-  a `__tablename__` has none. Queries are read where the code names the model: a function that is given the model
-  as an argument (`db.query(model)`) is a dynamic source, and rows loaded through a relationship (`user.orders`) are
-  no read of its table.
+  a `__tablename__` has none. A Django model whose base is a model of another library (django-taggit's
+  `TaggedItemBase`) has the fields it declares, not those of that base; Django's types are PostgreSQL's whatever
+  database the settings name. Queries are read where the code names the model: a function that is given the model
+  as an argument (`db.query(model)`) is a dynamic source, and rows loaded through a SQLAlchemy relationship
+  (`user.orders`) or a Django foreign key (`check.project.name`) are no read of its table; Django's related managers
+  (`check.ping_set.all()`) are.
 - Routes: FastAPI and Flask, with literal prefixes; Django, aiohttp, Express and Spring routes are listed as they are
   declared, without the flows of their handlers.
 - Which column is which field of an API is told by their names (`group_name` is the `name` of `groups`), where data flow

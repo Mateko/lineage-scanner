@@ -10,12 +10,25 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Final
 
 from lineage_scanner.analysis.code.modules import ModuleIndex, import_aliases, is_package, module_name, statements
 
 _MAX_HOPS: Final = 8
+_PARSED: ContextVar[dict[tuple[str, str], PythonModule | None] | None] = ContextVar("parsed", default=None)
+
+
+@contextmanager
+def shared_parses() -> Iterator[None]:
+    """Modules parsed while it is open are parsed once: the pre-passes of a scan read many of the same ones."""
+    token = _PARSED.set({})
+    try:
+        yield
+    finally:
+        _PARSED.reset(token)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -30,6 +43,16 @@ class PythonModule:
     @classmethod
     def parse(cls, path: str, source: str) -> PythonModule | None:
         """The module ``source`` is (``None``: it is no Python this interpreter reads)."""
+        parsed = _PARSED.get()
+        if parsed is None:
+            return cls._parse(path, source)
+        key = (path, source)
+        if key not in parsed:
+            parsed[key] = cls._parse(path, source)
+        return parsed[key]
+
+    @classmethod
+    def _parse(cls, path: str, source: str) -> PythonModule | None:
         try:
             tree = ast.parse(source)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -99,9 +122,11 @@ class Declarations[T](Mapping[str, T]):
             local = f"{importer}.{name}"
             if local in self._found:
                 return local
+            if name in self._found:  # a qualified name: a declaration of no module of the repository too
+                return name
             resolved = self._modules.resolve_callee(name, importer)
-            if resolved is None:
-                return None
+            if resolved is None:  # a package not read (it only re-exports): the one class of that name inside it
+                return self._within(name) if "." in name else None
             if resolved in self._found:
                 return resolved
             target = self._exports.get(resolved)
@@ -113,7 +138,10 @@ class Declarations[T](Mapping[str, T]):
     def _within(self, name: str) -> str | None:
         """The one declaration of that name in a module of the package it is imported from (``import *``)."""
         package, _, last = name.rpartition(".")
-        inside = [found for found in self._by_last.get(last, ()) if found.startswith(f"{package}.")]
+        named = self._by_last.get(last, ())
+        inside = [found for found in named if found.startswith(f"{package}.")]
+        if not inside:  # a package as a module names it: the end of its qualified name (dcim.models of netbox.dcim)
+            inside = [found for found in named if f".{package}." in f".{found}"]
         return inside[0] if len(inside) == 1 else None
 
 

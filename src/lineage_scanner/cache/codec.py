@@ -48,7 +48,7 @@ from lineage_scanner.domain.models import (
     SourceLocation,
     TransformationType,
 )
-from lineage_scanner.schemas.orm.model import Framework
+from lineage_scanner.schemas.orm.model import Framework, Relation
 
 _DATACLASSES: Final[dict[str, type[Any]]] = {
     cls.__name__: cls
@@ -73,6 +73,7 @@ _DATACLASSES: Final[dict[str, type[Any]]] = {
         RelationSchema,
         AssetStorage,
         OrmModel,
+        Relation,
         Route,
         SchemaField,
         DatasetSchema,

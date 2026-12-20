@@ -1,4 +1,5 @@
-"""What code does to tables through SQLAlchemy models: the queries, inserts, updates and deletes it writes in Python.
+"""What code does to tables through models of SQLAlchemy and Django: the queries, inserts, updates and deletes it
+writes in Python.
 
 ``db.query(User).filter(User.email == email).first()`` reads the table of ``User``, its rows chosen by ``email``;
 ``User(name=...)`` inserts, ``user.name = ...`` and ``query.update({...})`` update, ``db.delete(user)`` and
@@ -7,6 +8,12 @@ which names and calls stand for a query or for rows of a model, so it knows the 
 The 2.0 style (``select`` / ``insert`` / ``update`` / ``delete`` of a model, run by ``execute``), ``session.get``,
 Flask-SQLAlchemy's ``User.query`` and SQLModel's ``session.exec``, ``Item.model_validate(...)`` (a new row) and
 ``item.sqlmodel_update(...)`` are read alike.
+
+Django's queries start at a manager of a model (``Check.objects.filter(project__owner=user)``) or of the rows a row
+refers to (``check.ping_set.all()``, ``order.tags.add(tag)``), and at ``get_object_or_404``; their lookups name the
+columns that choose rows, of the tables they join too. ``create``, ``update``, ``delete``, ``get_or_create`` and
+``bulk_create`` write, ``check.save()`` updates every column (``update_fields``: those), ``Check(...)`` is a new row.
+In the methods of a model, ``self`` is a row of it.
 
 A query is one access, whatever the calls that build it. It lists the columns the code uses
 (:data:`~lineage_scanner.domain.models.COLUMNS_ATTRIBUTE`): those it selects, or of the rows it loads the
@@ -26,7 +33,7 @@ from typing import Final
 
 from lineage_scanner.analysis.code.application import OrmModel
 from lineage_scanner.analysis.code.model import Argument, Assignment, CallSite, CodeModel, Return
-from lineage_scanner.domain.linkage import ORM_DETECTOR
+from lineage_scanner.domain.linkage import DJANGO_DETECTOR, ORM_DETECTOR
 from lineage_scanner.domain.models import (
     COLUMNS_ATTRIBUTE,
     CONDITION_ATTRIBUTE,
@@ -39,6 +46,7 @@ from lineage_scanner.domain.models import (
 )
 from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
+from lineage_scanner.schemas.orm.model import Framework
 
 _STATEMENTS: Final = {"select": "SELECT", "insert": "INSERT", "update": "UPDATE", "delete": "DELETE"}
 _STATEMENT_MODULES: Final = ("sqlalchemy", "sqlmodel")
@@ -51,6 +59,32 @@ _VALIDATORS: Final = frozenset({"model_validate", "from_orm", "parse_obj", "vali
 """SQLModel's constructors of a row from data (``Item.model_validate(item_in, update={...})``)."""
 _UPDATES: Final = frozenset({"sqlmodel_update"})
 _IDENTIFIER: Final = re.compile(r"[A-Za-z_][\w.]*")
+
+_DJANGO_MANAGERS: Final = frozenset({"_default_manager", "_base_manager"})
+_DJANGO_CHOOSE: Final = frozenset({
+    "filter", "exclude", "get", "get_or_create", "update_or_create", "order_by", "distinct", "latest", "earliest",
+    "annotate", "aggregate", "alias", "in_bulk", "aget", "aget_or_create", "aupdate_or_create", "alatest", "aearliest",
+    "aaggregate", "ain_bulk",
+})  # fmt: skip
+"""Methods of a query whose keywords and field names choose or order rows."""
+_DJANGO_KEYWORDS: Final = frozenset({
+    "filter", "exclude", "get", "get_or_create", "update_or_create", "aget", "aget_or_create", "aupdate_or_create",
+})  # fmt: skip
+"""Methods of a query whose keywords are its lookups (the strings of others name fields: ``order_by("-created")``)."""
+_DJANGO_COLUMNS: Final = frozenset({"values", "values_list", "only"})
+_DJANGO_RELATED: Final = frozenset({"select_related", "prefetch_related"})
+_DJANGO_ROW: Final = frozenset({"get", "first", "last", "latest", "earliest", "aget", "afirst", "alast"})
+"""Methods of a query that return one row."""
+_DJANGO_PAIR: Final = frozenset({"get_or_create", "update_or_create", "aget_or_create", "aupdate_or_create"})
+"""Methods of a query that return a row and whether it is new."""
+_DJANGO_SHORTCUTS: Final = frozenset({"get_object_or_404", "get_list_or_404", "aget_object_or_404"})
+_DJANGO_OPTIONS: Final = frozenset({"defaults", "create_defaults", "flat", "named", "field_name", "using"})
+"""Keywords of the methods of a query that are no lookups."""
+_MAX_LOOKUP: Final = 6
+_KEYWORDS_UNPACKED: Final = re.compile(r"[(,]\s*\*\*")
+_DJANGO_LINKS: Final = {"add": "INSERT", "create": "INSERT", "set": "INSERT", "remove": "DELETE", "clear": "DELETE"}
+"""Methods of the rows a many-to-many relation reaches: what they do to the table that joins them (of the rows a
+foreign key reaches, but ``create``: an update of that key)."""
 
 
 @dataclass(slots=True)
@@ -65,6 +99,8 @@ class _Read:
     condition: dict[str, None] = field(default_factory=dict)
     escapes: bool = False
     """Its rows are handed on as a whole."""
+    executed: bool = False
+    """It is the condition of an update or delete, not a read of its own (Django's ``filter(...).update(...)``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +114,16 @@ class _Rows:
     condition: tuple[str, ...] = ()
     read: _Read | None = field(default=None, compare=False)
     """The query the rows come from (``None``: a new row, a parameter)."""
+    new: bool = False
+    """A row not in its table yet (``Check(...)``): what is set on it is inserted."""
+    pair: bool = False
+    """``(row, created)`` of Django's ``get_or_create``."""
+    through: OrmModel | None = None
+    """The model of the table that joins the rows of a many-to-many relation to the row they are reached from."""
+    one: bool = False
+    """One row of a query (Django's ``get``), not the query."""
+    origin: OrmModel | None = None
+    """The model of the row a related manager is of (``check`` of ``check.tags``)."""
 
     @property
     def whole(self) -> bool:
@@ -114,7 +160,7 @@ class OrmInterpreter:
         self._job = job
         self._path = path
         self._resolver = resolver
-        self._lookup = model_of
+        self._lookup_model = model_of
         self._known: dict[str, OrmModel | None] = {}
         self._calls: dict[int, _Rows] = {}
         self._names: dict[tuple[str, str], _Rows] = {}
@@ -122,6 +168,8 @@ class OrmInterpreter:
         self._aliases: dict[tuple[str, str], OrmModel] = {}  # Manager = aliased(User)
         self._sites: dict[int, CallSite] = {c.id: c for c in code.calls}
         self._reads: dict[tuple[str, int, int], _Read] = {}  # by table and position: a chain is one expression
+        self._targets: dict[str, OrmModel | None] = {}
+        self._keyed: set[int] = set()  # calls of Django's ORM: a row given to them is its key
         self.uses = OrmUses()
 
     def run(self) -> OrmUses:
@@ -131,12 +179,16 @@ class OrmInterpreter:
                 model = next((m for m in models if m is not None), None)
                 if model is not None:
                     self._names[(function.scope, parameter)] = _Rows(model)
+            owner = self._model(function.class_name) if function.is_method and function.class_name else None
+            if owner is not None and owner.framework is Framework.DJANGO and function.params[0] == "self":
+                self._names[(function.scope, "self")] = _Rows(owner)  # a method of a model: self is a row of it
         for event in self._code.events():
             self._scope = event.scope
             if isinstance(event, CallSite):
                 self._on_call(event)
+                keyed = event.id in self._keyed
                 for argument in event.arguments:
-                    self._use(event.scope, argument.names, argument.inputs)
+                    self._use(event.scope, argument.names, argument.inputs, keyed=keyed)
             elif isinstance(event, Assignment):
                 self._use(event.scope, event.names, () if self._value(event) else event.inputs, bound=True)
                 self._on_assignment(event)
@@ -146,26 +198,38 @@ class OrmInterpreter:
             self._finish(read)
         return self.uses
 
-    def _use(self, scope: str, names: Iterable[str], inputs: Iterable[int], *, bound: bool = False) -> None:
-        """Rows a name or a call stands for are used: some attributes, or all of them where they are handed on."""
+    def _use(
+        self, scope: str, names: Iterable[str], inputs: Iterable[int], *, bound: bool = False, keyed: bool = False
+    ) -> None:
+        """Rows a name or a call stands for are used: some attributes, or all of them where they are handed on
+        (``keyed``: to a query, which uses their key)."""
         names = sorted(names)  # a set: in an order that does not change from run to run
         for name in names:
             base, _, attribute = name.partition(".")
             rows = self._names.get((scope, base))
             if rows is None or rows.read is None:
                 continue
-            column = rows.model.column(attribute) if attribute else None
+            column = rows.model.column(attribute.partition(".")[0]) if attribute else None  # check.project.name
             if column is not None:
                 rows.read.columns[column] = None
             elif not attribute and not bound and not any(n.startswith(f"{name}.") for n in names):
-                rows.read.escapes = True
+                self._handed(rows.read, rows.model, keyed=keyed)
         for call_id in inputs:
             rows = self._calls.get(call_id)
             if rows is not None and rows.read is not None and call_id not in self.uses.queries:
-                rows.read.escapes = True
+                self._handed(rows.read, rows.model, keyed=keyed)
+
+    @staticmethod
+    def _handed(read: _Read, model: OrmModel, *, keyed: bool) -> None:
+        if keyed:
+            read.columns.update(dict.fromkeys(model.key))
+        else:
+            read.escapes = True
 
     def _finish(self, read: _Read) -> None:
         """The access of a query, once every use of it is known."""
+        if read.executed:
+            return
         used = () if read.whole and read.escapes else tuple(read.columns or read.condition) or read.model.key
         self._record(read.call, read.model, "SELECT", used, tuple(read.condition))
 
@@ -176,12 +240,15 @@ class OrmInterpreter:
         if model is not None:  # a new row: User(name=...)
             columns = _columns(model, (a.keyword for a in call.arguments if a.keyword))
             self._record(call, model, "INSERT", () if _unpacks(call) else columns)
-            self._calls[call.id] = _Rows(model)
+            self._calls[call.id] = _Rows(model, new=True)
             return
         model = self._model(head) if method in _VALIDATORS and "()" not in head else None
         if model is not None:  # Item.model_validate(item_in, update={"owner_id": ...}): a new row from data
             self._record(call, model, "INSERT")
-            self._calls[call.id] = _Rows(model)
+            self._calls[call.id] = _Rows(model, new=True)
+            return
+        if self._django_start(call, head, method):
+            self.uses.explained.add(call.id)
             return
         starts = method == "query" or (method in _STATEMENTS and head.split(".")[0] in _STATEMENT_MODULES)
         if starts and self._start(call, _STATEMENTS.get(method, "SELECT")):
@@ -239,7 +306,11 @@ class OrmInterpreter:
 
     def _extend(self, call: CallSite, method: str, rows: _Rows, source: int | str) -> None:
         """A method of a query: what it filters, sets or deletes, and the rows it returns."""
-        if method in _CONDITIONS:
+        if rows.model.framework is Framework.DJANGO:
+            attribute = call.callee.rpartition(".")[0].rpartition(".")[2]
+            if not (isinstance(source, str) and f"{source}.{attribute}" in call.names):  # check.data.update(...)
+                self._django(call, method, rows, source)
+        elif method in _CONDITIONS:
             named = self._named_columns(call.arguments)
             by_name = _columns(rows.model, (a.keyword for a in call.arguments if a.keyword))
             if method == "filter_by" and by_name:
@@ -273,17 +344,19 @@ class OrmInterpreter:
             else:
                 self._aliases.pop((event.scope, target), None)
             if not base:
-                if value is not None and len(event.targets) == 1:
-                    self._names[(event.scope, target)] = value
+                first = value is not None and value.pair and target == event.targets[0]  # obj, created = ...
+                if value is not None and (len(event.targets) == 1 or first):
+                    self._names[(event.scope, target)] = replace(value, pair=False)
                 else:
                     self._names.pop((event.scope, target), None)
                 continue
             row = self._names.get((event.scope, base))
             column = row.model.column(attribute) if row is not None else None
-            if row is not None and column is not None:  # user.name = ...
+            if row is not None and column is not None:  # user.name = ... (of a new row: what is inserted)
                 text = f"{target} = {event.value!r}" if event.value is not None else f"{target} = ..."
                 location = SourceLocation(self._path, event.line)
-                access = self._access(row.model, "UPDATE", location, event.scope, text, (column,))
+                statement = "INSERT" if row.new else "UPDATE"
+                access = self._access(row.model, statement, location, event.scope, text, (column,))
                 if access is not None:
                     self.uses.assignments[event.id].append(access)
 
@@ -348,7 +421,7 @@ class OrmInterpreter:
             head, separator, rest = name.partition(".")
             qualified = f"{self._code.imports.get(head, head)}{separator}{rest}"
             valid = _IDENTIFIER.fullmatch(name) is not None
-            self._known[name] = self._lookup(qualified) if valid else None
+            self._known[name] = self._lookup_model(qualified) if valid else None
         return self._known[name]
 
     def _named_columns(self, arguments: Iterable[Argument]) -> dict[OrmModel, dict[str, None]]:
@@ -384,6 +457,212 @@ class OrmInterpreter:
         keys = [k for a in arguments for k in ((a.keyword,) if a.keyword else a.literals) if k]
         return tuple(dict.fromkeys((*named, *_columns(model, keys))))
 
+    # ------------------------------------------------------------- Django
+    def _django_start(self, call: CallSite, head: str, method: str) -> bool:
+        """``Check.objects.<method>``, ``check.ping_set.<method>``, ``get_object_or_404(Check, ...)``."""
+        owner, _, attribute = head.rpartition(".")
+        model = self._model(owner) if owner and "()" not in owner else None
+        if model is not None and model.framework is Framework.DJANGO:
+            if attribute in model.managers or attribute in _DJANGO_MANAGERS:
+                self._django(call, method, _Rows(model), None)
+                return True
+            return False
+        for name in sorted(call.names):  # check.ping_set.create(...), whatever check is bound to
+            base, _, rest = name.partition(".")
+            rows = self._names.get((call.scope, base)) if rest == attribute else None
+            if rows is not None and rows.model.framework is Framework.DJANGO:
+                related = self._related(rows.model, attribute)
+                if related is not None:
+                    self._django(call, method, related, base)
+                return related is not None
+        if "()" in head:
+            return False
+        if method in _DJANGO_SHORTCUTS and call.arguments:
+            first = call.arguments[0]
+            model = self._model(first.expression)
+            found = _Rows(model) if model is not None else self._argument_rows(call)
+            if found is None or found.model.framework is not Framework.DJANGO:
+                return False
+            self._django(call, "get" if method != "get_list_or_404" else "filter", found, None)
+            return True
+        return False
+
+    def _related(self, model: OrmModel, attribute: str) -> _Rows | None:
+        """The rows of another model a row reaches by ``attribute`` (``check.ping_set``, ``order.tags``)."""
+        relation = model.relation(attribute)
+        target = self._target(relation.target) if relation is not None and relation.many else None
+        if relation is None or target is None:
+            return None
+        if relation.through:
+            through = self._target(relation.through)
+            return _Rows(target, condition=tuple(target.key), through=through, origin=model)
+        return _Rows(target, condition=(relation.column,), origin=model)
+
+    def _django(self, call: CallSite, method: str, rows: _Rows, source: int | str | None) -> None:
+        """A method of a manager, a query or a row of a Django model: what it reads or writes, what it returns."""
+        model = rows.model
+        self._keyed.add(call.id)
+        joined = (model, rows.origin) if rows.origin is not None else (model,)
+        if rows.through is not None and method in _DJANGO_LINKS:  # order.tags.add(tag): rows of the joining table
+            columns = _link_columns(rows.through, *joined)
+            if method == "set":
+                self._record(call, rows.through, "DELETE", condition=columns)
+            self._record(call, rows.through, _DJANGO_LINKS[method], columns)
+            if method == "create":
+                self._record(call, model, "INSERT", self._keywords(model, call))
+            return
+        if rows.origin is not None and method in _DJANGO_LINKS and method != "create":
+            self._record(call, model, "UPDATE", rows.condition)  # check.ping_set.add(ping): its foreign key
+            return
+        if method in ("create", "bulk_create", "acreate", "abulk_create"):
+            columns = self._keywords(model, call) + (rows.condition if rows.read is None else ())
+            unpacks = _KEYWORDS_UNPACKED.search(call.text) is not None
+            self._record(call, model, "INSERT", () if unpacks else tuple(dict.fromkeys(columns)))
+            self._calls[call.id] = _Rows(model)
+            return
+        if method in ("update", "aupdate") and not rows.new and not rows.one and (rows.read or source is None):
+            self._executed(rows, source)
+            self._record(call, model, "UPDATE", self._keywords(model, call), rows.condition)
+            return
+        if method in ("delete", "adelete"):
+            self._executed(rows, source)
+            if not rows.new:
+                query = not rows.one and (rows.read is not None or source is None)
+                self._record(call, model, "DELETE", condition=rows.condition if query else model.key)
+            return
+        if method in ("bulk_update", "abulk_update"):
+            fields = call.arguments[1] if len(call.arguments) > 1 else call.argument(keyword="fields")
+            self._record(call, model, "UPDATE", _columns(model, fields.literals if fields else ()))
+            return
+        if method in ("save", "asave"):
+            if (rows.one or rows.read is None) and not rows.new and source is not None:  # every column, or those named
+                fields = call.argument(keyword="update_fields")
+                self._record(call, model, "UPDATE", _columns(model, fields.literals if fields else ()), model.key)
+            return
+        if method in ("refresh_from_db", "full_clean", "clean", "arefresh_from_db") or rows.new:
+            return
+        if rows.one and method not in _DJANGO_CHOOSE:  # a method of a row of a query
+            return
+        read = rows.read
+        if read is None:
+            if source is not None and rows.condition == ():  # a method of a row, not of a query
+                return
+            read = self._read(call, model, whole=True)
+            if rows.through is not None:
+                self._read(call, rows.through, whole=False).condition.update(
+                    dict.fromkeys(_link_columns(rows.through, *joined))
+                )
+            read.condition.update(dict.fromkeys(rows.condition))
+        self.uses.queries[call.id] = source
+        aliasing = method in ("annotate", "aggregate", "alias")
+        found = self._lookups(
+            model, call, paths=method not in _DJANGO_KEYWORDS, keywords=not aliasing, joins=method in _DJANGO_RELATED
+        )
+        own = found.pop(model, {})
+        if method in _DJANGO_COLUMNS:
+            read.columns.update(own)
+            read.whole = read.whole and method == "only"
+        else:
+            read.condition.update(own)
+        for other, used in found.items():
+            self._read(call, other, whole=method in _DJANGO_RELATED).condition.update(used)
+        if method in _DJANGO_PAIR:
+            defaults = call.argument(keyword="defaults")
+            written = (*self._keywords(model, call), *_columns(model, defaults.literals if defaults else ()))
+            self._record(call, model, "INSERT", tuple(dict.fromkeys(written)))
+            if method.endswith("update_or_create"):
+                self._record(call, model, "UPDATE", _columns(model, defaults.literals if defaults else ()), tuple(own))
+        condition = tuple(dict.fromkeys((*rows.condition, *own)))
+        one = method in _DJANGO_ROW or method in _DJANGO_PAIR
+        self._calls[call.id] = _Rows(model, condition=condition, read=read, pair=method in _DJANGO_PAIR, one=one)
+
+    def _executed(self, rows: _Rows, source: int | str | None) -> None:
+        """The query of the same expression an update or delete runs is no read of its own."""
+        if rows.read is not None and isinstance(source, int):
+            rows.read.executed = True
+
+    def _keywords(self, model: OrmModel, call: CallSite) -> tuple[str, ...]:
+        """The columns the keywords of ``create(...)`` or ``update(...)`` set."""
+        return _columns(model, (a.keyword for a in call.arguments if a.keyword))
+
+    def _lookups(
+        self, model: OrmModel, call: CallSite, *, paths: bool, keywords: bool = True, joins: bool = False
+    ) -> dict[OrmModel, dict[str, None]]:
+        """The columns lookups name (``project__owner=user``, ``Q(...)``, ``"-created"``), by model."""
+        found: dict[OrmModel, dict[str, None]] = {}
+        for argument in call.arguments:
+            if argument.keyword and keywords and argument.keyword not in _DJANGO_OPTIONS:
+                self._lookup(model, argument.keyword, found, joins=joins)
+            elif paths and (argument.keyword is None or not keywords):
+                for text in argument.literals:
+                    self._lookup(model, text.lstrip("-?"), found, joins=joins)
+        for site in self._within(call):
+            if site.callee.rpartition(".")[2] == "Q":
+                for argument in site.arguments:
+                    if argument.keyword:
+                        self._lookup(model, argument.keyword, found)
+        return found
+
+    def _within(self, call: CallSite) -> list[CallSite]:
+        """The calls in the arguments of ``call`` that build no query."""
+        found: list[CallSite] = []
+        pending = [i for argument in call.arguments for i in argument.inputs]
+        seen: set[int] = set()
+        while pending:
+            call_id = pending.pop()
+            site = self._sites.get(call_id)
+            if site is None or call_id in seen or call_id in self.uses.queries or call_id in self._calls:
+                continue
+            seen.add(call_id)
+            found.append(site)
+            pending.extend(site.inputs)
+        return found
+
+    def _lookup(
+        self, model: OrmModel, path: str, found: dict[OrmModel, dict[str, None]], depth: int = 0, *, joins: bool = False
+    ) -> None:
+        """The columns a lookup names, of the tables it joins too (``project__owner__email``)."""
+        head, _, rest = path.partition("__")
+        if not head or depth > _MAX_LOOKUP:
+            return
+        if head == "pk":
+            found.setdefault(model, {}).update(dict.fromkeys(model.key))
+            return
+        relation = model.relation(head, lookup=True)
+        if relation is None:
+            column = model.column(head)
+            pointer = next((r for r in model.relations if r.own and r.attribute.endswith("_ptr")), None)
+            parent = self._target(pointer.target) if column is None and pointer is not None else None
+            if column is not None:
+                found.setdefault(model, {})[column] = None
+            elif pointer is not None and parent is not None:  # a field of the parent of a child of a model
+                found.setdefault(model, {})[pointer.column] = None
+                self._lookup(parent, path, found, depth + 1, joins=joins)
+            return
+        target = self._target(relation.target)
+        own = found.setdefault(model, {})
+        own.update(dict.fromkeys((relation.column,) if relation.own else model.key))
+        if target is None:
+            return
+        following = rest.partition("__")[0]
+        further = bool(target.column(following) or target.relation(following, lookup=True) or following == "pk")
+        if relation.own and not joins and (not further or target.column(following) in target.key):
+            return  # project=..., project__id=..., project__in=...: the column of the key
+        joined = found.setdefault(target, {})
+        if not relation.own and relation.column:
+            joined[relation.column] = None
+        through = self._target(relation.through) if relation.through else None
+        if through is not None:
+            found.setdefault(through, {}).update(dict.fromkeys(_link_columns(through, model, target)))
+        if further:
+            self._lookup(target, rest, found, depth + 1, joins=joins)
+
+    def _target(self, name: str) -> OrmModel | None:
+        """The model of a qualified name."""
+        if name not in self._targets:
+            self._targets[name] = self._lookup_model(name)
+        return self._targets[name]
+
     # ------------------------------------------------------------ findings
     def _record(
         self,
@@ -417,8 +696,9 @@ class OrmInterpreter:
         if condition:
             attributes[CONDITION_ATTRIBUTE] = ",".join(condition)
         mode = AccessMode.READ if statement == "SELECT" else AccessMode.WRITE
+        detector = DJANGO_DETECTOR if model.framework is Framework.DJANGO else ORM_DETECTOR
         return Access(
-            dataset, mode, self._job, location, ORM_DETECTOR, Confidence.HIGH, evidence(text),
+            dataset, mode, self._job, location, detector, Confidence.HIGH, evidence(text),
             freeze_attributes(attributes),
         )  # fmt: skip
 
@@ -434,3 +714,9 @@ def _columns(model: OrmModel, attributes: Iterable[str | None]) -> tuple[str, ..
     """The columns of the attributes that are some."""
     columns: Mapping[str, str] = dict(model.columns)
     return tuple(dict.fromkeys(columns[a] for a in attributes if a is not None and a in columns))
+
+
+def _link_columns(through: OrmModel, *models: OrmModel) -> tuple[str, ...]:
+    """The columns of a table joining rows of ``models`` that refer to them."""
+    names = {model.name for model in models}
+    return tuple(dict.fromkeys(r.column for r in through.relations if r.own and r.target in names and r.column))

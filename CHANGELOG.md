@@ -10,9 +10,25 @@
 - Models inherit the columns of mixins and bases declared in other modules, also where a package imports with `*`.
 - A parameter annotated with an `Annotated[..., Depends(...)]` alias of another module (`CurrentUser`) is no part of a
   request.
+- Django models are tables, with the columns Django creates for them: the key it adds (`DEFAULT_AUTO_FIELD`, an
+  `AppConfig`'s `default_auto_field`), the fields of abstract bases (`None` removes one), foreign keys as `<name>_id`
+  typed as the key they refer to, many-to-many fields as tables of their own, children of concrete models with
+  `<parent>_ptr_id`, proxies as their parent's table, names from `Meta.db_table` or the app label. The models of
+  `django.contrib` a project uses (`auth_user`, `django_session`, ...) are tables too, and `AUTH_USER_MODEL` replaces
+  `auth_user`.
+- Django's queries are reads, inserts, updates and deletes of these tables (detector `django.orm`):
+  `Check.objects.filter(project__owner=user)`, `Q(...)`, `order_by("-created")`, `values_list(...)`,
+  `get_object_or_404(...)`, `get_or_create`, `update`, `delete`, `bulk_create`, `check.save(update_fields=[...])`,
+  related managers (`check.ping_set.create(...)`, `order.tags.add(tag)`), and `self` in the methods of a model. A lookup
+  through a relation reads the table it joins; a row given to a query is a use of its key.
 
 ### Changed
 - The imports and classes of a module are found by walking its statements, not every node of its tree.
+- Co-occurrence no longer guesses that a table read before rows are written through an ORM is their source: a scan of
+  healthchecks has 8 flows instead of 193, polar 284 guesses fewer.
+- What is set on a new row before it is saved (`user = User(); user.name = ...`) is inserted, not updated.
+- The patterns that choose which Python files the ORM and application pre-passes read start with literals, and a module
+  both read is parsed once per scan: on polar they match its files in 0.5 s instead of 2.6 s.
 
 ### Fixed
 - A scan no longer aborts with a `RecursionError` where the result of a call of another module is given to the same call

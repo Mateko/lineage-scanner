@@ -99,7 +99,8 @@ and transferable between worker processes.
   Entitix.~~ (see section 18)
 * ~~The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; routes linked to the tables
   their handlers use; an API as an entity per resource.~~ (see section 19) ~~SQLModel models, mixins of other
-  modules.~~ (see section 22) Remaining: Django models, Django and Express routes.
+  modules.~~ (see section 22) ~~Django models and their queries.~~ (see section 23) Remaining: Django and Express
+  routes.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -979,4 +980,77 @@ SQLModel derives them. `Item.model_validate(...)` (and the older `from_orm`, `pa
 updates one, `select(func.count()).select_from(Item)` reads the table. *Consequences:* a mixin that declares a key is
 seen by every model of the code base; the ORM schema provider reads all its files at once, so a model's columns change
 with its bases, as the catalog's key already did with their files.
+
+## 23. Django models and their queries
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Django 6.1, Models](https://docs.djangoproject.com/en/6.1/topics/db/models/) | A model's table is `<app label>_<model name>` unless `Meta.db_table` names it; the fields of an abstract base are the model's, "or be removed with `None`"; a child of a concrete model gets "a OneToOneField linking your child class back to" its parent (`place_ptr`); a proxy has its parent's table. |
+| [Django 6.1, Settings: DEFAULT_AUTO_FIELD](https://docs.djangoproject.com/en/6.1/ref/settings/#default-auto-field) | The key Django adds is a `BigAutoField`; "Changed in Django 6.0: In older versions, the default value is `django.db.models.AutoField`". An `AppConfig` may say otherwise (`default_auto_field`), as those of `django.contrib` do. |
+| [Django 6.1, Making queries](https://docs.djangoproject.com/en/6.1/topics/db/queries/) | "To span a relationship, use the field name of related fields across models, separated by double underscores"; a reverse relation is named "using the lowercase name of the model" unless `related_query_name` says otherwise; `update()` "is converted directly to an SQL statement" and runs no `save()`. |
+| [Django 6.1, Related objects reference](https://docs.djangoproject.com/en/6.1/ref/models/relations/) | `create()` of a related manager saves a row with the foreign key set; `add()`, `remove()`, `clear()` of the rows a foreign key reaches change that key; those of a many-to-many relation "create the relationships using `QuerySet.bulk_create()`" (and delete them) in the table that joins the two. |
+| [Django 6.1, Model instance reference](https://docs.djangoproject.com/en/6.1/ref/models/instances/) | `save()` updates every field of a row with a key ("A value of `None` will perform an update on all fields"); with `update_fields` "only the fields named in that list will be updated". |
+| healthchecks, NetBox, Plane, paperless-ngx, Saleor (heads of 2026-12-20) | How Django code queries: 33,178 calls on `objects`, others on managers of its own (`issue_objects`) and `_default_manager`; `save()` 5,735 times, `save(update_fields=[...])` hundreds; `get_object_or_404(Check, code=code)`; reverse managers (`check.ping_set`, `count()`, `all()`, `create()`). Every one of them sets `DEFAULT_AUTO_FIELD` (`AutoField` or `BigAutoField`), three a user model of their own; NetBox's packages re-export models with `import *`, its abstract bases live in modules that import no field of Django. |
+
+### Verified hands-on (Django 6.1.4, PostgreSQL backend)
+
+A project of three apps - a user model of its own deriving from `AbstractUser` (without `email`), an app label set by
+its `AppConfig`, an abstract base, a foreign key to `settings.AUTH_USER_MODEL`, one to `"self"`, a one-to-one with
+`db_column`, a many-to-many field, `ArrayField`, the child of a concrete model and a proxy - gives 13 tables. For
+every one of them, the columns the scanner reads (names, order, types, nullability, keys, what they refer to) are those
+of `_meta.local_concrete_fields` with `Field.db_type()`: `VARCHAR(5)[]`, `NUMERIC(12, 2)`, `TIMESTAMP WITH TIME
+ZONE`, `INET`, `BYTEA`, a foreign key typed as the key it refers to, `order_ptr_id` as the child's key,
+`<table>_<field>` with `id`, `<model>_id`, `<target>_id` for the many-to-many field, the tables of `auth` for the user
+model's groups and permissions, and no `auth_user`, which the user model replaces. The tables of healthchecks match its
+models where we compared them by hand (`api_ping`: `BigAutoField` key, `owner_id` typed as the `AutoField` of `Check`).
+The code of the cloned projects was not run.
+
+Measured at the heads of 2026-12-20, against the release before (0.3.0 with the fix of section 22): healthchecks
+has 16 tables instead of 2, 14 with their columns, and 1,813 accesses to them through its models; NetBox 234 instead
+of 67 (180 with columns, 11,180 accesses); paperless-ngx 79 instead of 14 (65, 5,181); Plane's 118 tables have
+columns for 96 of them (none before, 6,046 accesses); Saleor 221 instead of 147 (136, 14,810); Django REST
+framework's test models are 81 tables. The models of cookiecutter-django are templates (`{{cookiecutter.project_slug}}`)
+and no Python. Reads and writes through Django's ORM made co-occurrence (ADR-19) guess flows between tables:
+193 in healthchecks, `api_ping -> accounts_profile` where `pings.exists()` decides whether `profile.save()` runs.
+Without those guesses (ADR-56) it has 8 flows; the same rule takes 8, 22, 284 and 1 guessed flows (all inferred, of
+confidence 0.35, from a table to an ORM write) from the Entitix repository, dispatch, polar and the FastAPI template
+(`user -> item`), and changes no other flow or access of theirs. The flows of Django's endpoints wait for its routes.
+
+A scan takes, median of five: Saleor (4,288 files) 9.97 s instead of 9.25 s, NetBox 7.91 s instead of 6.34 s, Plane
+4.82 s instead of 4.70 s, healthchecks 1.12 s instead of 1.00 s; polar 16.3 s instead of 17.2 s and the Entitix
+repository 2.71 s instead of 2.83 s. Three things kept it there. Matching `\bdjango\b` would have the pre-passes parse
+1,221 of Saleor's modules, twice; a hint for modules that declare models, configure apps or are settings matches 115 of
+its 2,907 Python files besides migrations, which are skipped unread. Python's `re` skips the
+positions where a pattern cannot start only if every branch starts with a literal: the application hint took 2.6 s on
+polar's 2,616 files with branches like `\bColumn`, 0.5 s without the `\b`. And a module read by both pre-passes is
+parsed once.
+
+### ADR-55: Django models are read as Django creates their tables
+*Context:* Django's models said which tables a project has but not their columns, so its queries were of tables without
+columns and most were not seen at all. *Decision:* a model is a class deriving from Django's `Model` through classes of
+any module, or from a model of another library where it declares fields of Django; its table and columns are those
+Django creates, typed as on PostgreSQL. The models of `django.contrib` are read from a source of them shipped with the
+scanner, as Django 6 declares them; the settings name the user model and the key Django adds, an `AppConfig` the label
+and its key. Migrations are not read. *Consequences:* a model's columns change with its code, not with its migrations,
+which may lag; the bases of models from other libraries add no columns; another database names some types otherwise
+(`JSONB` is `JSON` on MySQL).
+
+### ADR-56: A table read before rows are written through an ORM is no guessed source of them
+*Context:* ADR-48 keeps the rows of a table read before an ORM writes from being a flow into it, but co-occurrence
+guessed that flow whenever nothing explained the write. In applications that is the rule, not the exception.
+*Decision:* co-occurrence follows `carries`. *Consequences:* a table copied into another through an ORM (`for row in
+A.objects.all(): B.objects.create(...)`) is only a flow where data flow follows the values.
+
+### ADR-57: A Django query is one access, its lookups the columns that choose rows
+*Context:* Django builds a query from a manager, a chain of methods and lookups (`project__owner__email`, `Q(...)`,
+`order_by("-created")`) that join other tables. *Decision:* as for SQLAlchemy, the calls of a chain are one
+access; keywords and `Q`s of `filter`, `exclude`, `get` and the like, and the field names of `order_by`, `values`,
+`only`, `select_related` and the like, are its columns, a lookup through a relation also a read of the table it
+joins. A row given to a query is a use of its key. `create`, `bulk_create` and the related managers of a row insert,
+`update` and `delete` of a query are one statement and no read of their own, `save()` updates every column of a row
+loaded or given (those of `update_fields`), and what is set on a new row before it is saved is inserted. In a model's
+methods `self` is a row of it. *Consequences:* a query through a custom method of a manager (`Check.objects.alive()`)
+is a read of the whole table; rows reached through a foreign key (`check.project.name`) are no read of its table.
 

@@ -18,6 +18,7 @@ Python is read with :mod:`ast`, so nothing is imported or run.
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property
@@ -38,6 +39,7 @@ from lineage_scanner.analysis.sql.catalog import RelationSchema
 from lineage_scanner.domain.models import SchemaField
 from lineage_scanner.schemas.orm.model import DeclaredModel, Framework, declared_relation
 
+_TABLE_CALL: Final = re.compile(r"\bTable\s*\(")
 _MODULES: Final = ("sqlalchemy", "flask_sqlalchemy", "sqlmodel")
 _COLUMNS: Final = frozenset({"Column", "mapped_column"})
 _NOT_TYPES: Final = frozenset(
@@ -73,14 +75,13 @@ def sqlalchemy_models(classes: Declarations[DeclaredClass]) -> Iterator[Declared
             columns: dict[str, SchemaField] = {}
             for attribute, field in own.attributes(declared, modules):
                 columns.setdefault(attribute, field)
-            yield DeclaredModel(
-                declared.name, _qualified(table, _schema_of(declared.node)), Framework.SQLALCHEMY, columns
-            )
+            table = _qualified(table, _schema_of(declared.node))
+            yield DeclaredModel(declared.name, table, Framework.SQLALCHEMY, columns, source=declared.module.path)
 
 
 def core_tables(module: PythonModule) -> Iterator[RelationSchema]:
     """The ``Table(...)`` objects of a module."""
-    if "Table" not in module.source:
+    if _TABLE_CALL.search(module.source) is None:  # not NetBoxTable(...): django-tables2 names its classes so
         return
     names = _Names.of(module.tree)
     for node in ast.walk(module.tree):

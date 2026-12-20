@@ -10,6 +10,7 @@ from typing import Final
 
 import networkx as nx
 
+from lineage_scanner.domain.linkage import carries
 from lineage_scanner.domain.models import (
     UNIT_ATTRIBUTE,
     Access,
@@ -259,7 +260,7 @@ class LineageGraphBuilder:
                 continue
             for write in targets:
                 for source in sources:
-                    if source.id != write.dataset.id:
+                    if source.id != write.dataset.id and carries(source, write):
                         yield Flow(
                             source=source,
                             target=write.dataset,

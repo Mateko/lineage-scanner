@@ -46,7 +46,10 @@ class AccessRef:
 type Symbol = Dataset | ParamRef | CallRef | AccessRef
 
 ORM_DETECTOR: Final = "sqlalchemy.orm"
-"""Detector of the accesses to tables through ORM models."""
+"""Detector of the accesses to tables through SQLAlchemy models."""
+DJANGO_DETECTOR: Final = "django.orm"
+"""Detector of the accesses to tables through Django models."""
+ORM_DETECTORS: Final = frozenset({ORM_DETECTOR, DJANGO_DETECTOR})
 
 
 def carries(source: Dataset, write: Access) -> bool:
@@ -55,7 +58,7 @@ def carries(source: Dataset, write: Access) -> bool:
     An application reads rows to check and to refer to them (the parent of a new row, the user of the session)
     far more than to copy them, so a table another table's rows are written after is no source of it.
     """
-    return not (write.detector == ORM_DETECTOR and source.kind is DatasetKind.TABLE)
+    return not (write.detector in ORM_DETECTORS and source.kind is DatasetKind.TABLE)
 
 
 def placeholders(text: str) -> tuple[str, ...]:

@@ -163,7 +163,8 @@ classDiagram
    flow and cross-module call site to the job of the innermost span containing its line and adds declared
    inlets/outlets/schedules (`airflow.inlet|outlet|schedule`, inlet -> outlet flows at medium confidence).
 8. **LineageGraphBuilder** merges results, unions column mappings of duplicate flows and (optionally) infers
-   low-confidence co-occurrence flows for writes that nothing explained, skipping large modules.
+   low-confidence co-occurrence flows for writes that nothing explained, skipping large modules and, as
+   `carries` says, tables read before rows are written through an ORM.
 
 ## Workflows in code
 
@@ -199,7 +200,8 @@ composed from every router above them, and the parameters that carry the request
 `declarations.Declarations` is what both pre-passes look names up in: what modules declare (classes, models, routers,
 payload models) by qualified name, found by the name a module uses - through its imports, the packages that re-export it,
 and, where a package imports with `*`, the one declaration of that name in its modules. Classes are found by walking
-statements only (`modules.statements`), not every node of a tree; imports are read the same way.
+statements only (`modules.statements`), not every node of a tree; imports are read the same way. A module the schema
+and application pre-passes both read is parsed once per scan (`declarations.shared_parses`).
 
 ```mermaid
 flowchart LR
@@ -216,13 +218,16 @@ flowchart LR
   selected ones or the attributes read from its rows, `condition_columns` what chooses them; rows handed on as a
   whole list no columns. Inserts, updates and deletes are accesses with their `statement` and the columns they set.
   Calls it explains are not given to the rule engine, which would see a query of unknown text in `db.query(...)`.
+  Django's queries start at a manager (`Check.objects`), a related manager of a row (`check.ping_set`, `order.tags`)
+  or `get_object_or_404`; their lookups (`project__owner`, `Q(...)`, `"-created"`) are the columns that choose rows,
+  of the tables they join too, and a row given to a query is its key. Their accesses have the detector `django.orm`.
 * **`dataflow`** treats a handler as code that reads its endpoint (the request parameters) and writes it (what it
   returns). Filter arguments choose rows and are no data of the result, so of their taint only parameters and
   endpoints pass a query. What a handler returns is data of the endpoint for `GET`, and for `POST` only when it
   changes nothing (a search): a change that returns the changed row reads nothing for the caller. Handlers that call
   services in other modules are linked like any other function.
 * **`domain.linkage.carries`** keeps rows written through an ORM from being copies of the rows read before them in the
-  same function: between two tables only SQL says so.
+  same function: between two tables only SQL says so. Co-occurrence inference follows it too (ADR-56).
 
 ### Fields and columns
 
@@ -337,9 +342,11 @@ flowchart LR
    `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
    seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned), `InfrastructureSchemaProvider`
    (tables and views declared in Terraform, CloudFormation and Kubernetes manifests), `OrmSchemaProvider`
-   (SQLAlchemy and SQLModel models and `Table` objects, read with `ast`: ADR-42, ADR-54) and explicit schema files. A
-   model inherits columns from classes of other modules, so the ORM provider reads all of its files at its first
-   `collect` - not in `prepare`, which also runs when only the key of a cached catalog is computed. A provider of the
+   (SQLAlchemy, SQLModel and Django models and `Table` objects, read with `ast`: ADR-42, ADR-54, ADR-55) and explicit
+   schema files. A model inherits columns from classes of other modules, so the ORM provider reads all of its files at
+   its first `collect` - not in `prepare`, which also runs when only the key of a cached catalog is computed. Its
+   Django models come with those of `django.contrib` (`schemas/orm/django.BUILTINS`, the source of the models Django
+   declares), and the settings and `AppConfig`s say their labels, their keys and the user model. A provider of the
    files of a language sets a `hint`, a pattern of what a file holds for it (`Column(` / `Table(`): the collector
    gives it only the files that match, so the other Python files are no input of the catalog and editing them
    keeps the cached catalog.

@@ -26,7 +26,6 @@ from typing import Final, Protocol
 from lineage_scanner.analysis.code.declarations import (
     Declarations,
     PythonModule,
-    class_declarations,
     dotted,
     keywords,
 )
@@ -40,14 +39,14 @@ from lineage_scanner.analysis.code.payload_models import (
     returned_keys,
 )
 from lineage_scanner.domain.models import SchemaField, unique_fields
-from lineage_scanner.schemas.orm import DeclaredModel, Framework, orm_models
+from lineage_scanner.schemas.orm import DJANGO_HINT, DeclaredModel, Framework, Relation, orm_models, orm_modules
 
 _HINT: Final = re.compile(
     r"__tablename__|APIRouter|FastAPI|Blueprint|Flask\s*\(|include_router|register_blueprint|pydantic|BaseModel"
-    r"|sqlmodel|SQLModel|\bColumn\s*\(|mapped_column|\bMapped\[|\bDepends\b"
+    r"|sqlmodel|SQLModel|Column\s*\(|mapped_column|Mapped\[|Depends\b|" + DJANGO_HINT
 )
 _ROUTERS: Final = frozenset({"FastAPI", "APIRouter", "Flask", "Blueprint"})
-_ROUTING: Final = re.compile(r"\b(?:FastAPI|APIRouter|Flask|Blueprint)\b|include_router|register_blueprint")
+_ROUTING: Final = re.compile(r"(?:FastAPI|APIRouter|Flask|Blueprint)\b|include_router|register_blueprint")
 _MOUNTS: Final = frozenset({"include_router", "register_blueprint"})
 _METHODS: Final = frozenset({"get", "post", "put", "patch", "delete", "head"})
 _ANY_METHOD: Final = frozenset({"route", "api_route"})
@@ -69,15 +68,22 @@ class OrmModel:
     key: tuple[str, ...] = ()
     """The columns of its primary key."""
     framework: Framework = Framework.SQLALCHEMY
+    relations: tuple[Relation, ...] = ()
+    managers: tuple[str, ...] = ()
+    """The attributes of the class that start a query (Django's ``objects``)."""
 
     @classmethod
     def of(cls, model: DeclaredModel) -> OrmModel:
         columns = tuple((attribute, field.name) for attribute, field in model.columns.items())
-        key = tuple(field.name for field in model.columns.values() if field.primary_key)
-        return cls(model.name, model.table, columns, key, model.framework)
+        key = tuple(dict.fromkeys(field.name for field in model.columns.values() if field.primary_key))
+        return cls(model.name, model.table, columns, key, model.framework, model.relations, model.managers)
 
     def column(self, attribute: str) -> str | None:
         return next((column for name, column in self.columns if name == attribute), None)
+
+    def relation(self, name: str, *, lookup: bool = False) -> Relation | None:
+        """The relation the attribute ``name`` is, or (``lookup``) the one queries name so."""
+        return next((r for r in self.relations if name == (r.lookup if lookup else r.attribute)), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,9 +141,9 @@ class ApplicationIndex:
         """The index of ``sources`` (path, content), among the Python files ``paths`` of the repository."""
         index = ModuleIndex.from_paths(paths)
         wanted = ((path, source) for path, source in sources if is_package(path) or _HINT.search(source))
-        modules = [module for path, source in wanted if (module := PythonModule.parse(path, source)) is not None]
+        modules = orm_modules(wanted)
         exports = {name: target for module in modules for name, target in module.exports}
-        models = [OrmModel.of(model) for model in orm_models(class_declarations(modules, index))]
+        models = [OrmModel.of(model) for model in orm_models(modules, index)]
         payloads = {p.name: p for m in modules for p in payload_classes(m.tree, m.name, m.aliases)}
         routing = [_module_routes(module) for module in modules]
         routes = _Routing(routing, index, exports).routes(Declarations(payloads, index, exports).find)

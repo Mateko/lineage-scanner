@@ -13,6 +13,7 @@ from typing import Final
 
 from lineage_scanner.analysis.code.application import ApplicationIndex
 from lineage_scanner.analysis.code.dagster_io import DagsterIndex
+from lineage_scanner.analysis.code.declarations import shared_parses
 from lineage_scanner.analysis.code.exchange import with_exchanged_columns
 from lineage_scanner.analysis.code.linking import LINKED_PATH, CrossModuleLinker
 from lineage_scanner.analysis.code.modules import ModuleIndex
@@ -82,9 +83,10 @@ class Scanner:
         if cache is not None:
             cache.index(files)
         terraform = self.index_terraform(root, files)
-        schemas = self.collect_schemas(files, cache)
-        dagster = self.index_dagster(root, files, cache)
-        application = self.index_application(files, cache)
+        with shared_parses():  # the models the schemas are read from are those of the application
+            schemas = self.collect_schemas(files, cache)
+            dagster = self.index_dagster(root, files, cache)
+            application = self.index_application(files, cache)
         facts = RepositoryFacts(
             schemas.catalog, self.index_modules(files), terraform, FileReader(str(root)), dagster, application
         )
