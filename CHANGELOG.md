@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+- SQLModel classes with `table=True` are tables: named after the class unless they have a `__tablename__`, with the
+  columns of their fields and of the data models they inherit from, typed as SQLModel creates them (`max_length`,
+  `max_digits`, `sa_type`, `sa_column`, `foreign_key`, `sa_column_kwargs`). Their queries are read like SQLAlchemy's,
+  and `Item.model_validate(...)` is a new row, `item.sqlmodel_update(...)` an update.
+- Models inherit the columns of mixins and bases declared in other modules, also where a package imports with `*`.
+- A parameter annotated with an `Annotated[..., Depends(...)]` alias of another module (`CurrentUser`) is no part of a
+  request.
+
+### Changed
+- The imports and classes of a module are found by walking its statements, not every node of its tree.
+
 ### Fixed
 - A scan no longer aborts with a `RecursionError` where the result of a call of another module is given to the same call
   again (`self.seen = advance(self.seen)`), as in healthchecks and NetBox.

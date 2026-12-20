@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 from lineage_scanner.config import ScanConfig
@@ -10,7 +9,7 @@ from lineage_scanner.discovery.files import DiscoveryOptions, FileDiscovery
 from lineage_scanner.domain.models import SchemaField
 from lineage_scanner.pipeline.scanner import Scanner
 from lineage_scanner.schemas import SchemaCollector
-from lineage_scanner.schemas.orm import sqlalchemy_relations
+from lineage_scanner.schemas.orm import orm_relations
 
 DECLARATIVE = """
 import enum
@@ -58,7 +57,7 @@ class Order(Audited, Base):
 
 
 def _relations(source: str) -> dict[str, list[SchemaField]]:
-    return {r.name: list(r.fields) for r in sqlalchemy_relations(ast.parse(source), "app/models.py")}
+    return {r.name: list(r.fields) for r in orm_relations([("app/models.py", source)]).get("app/models.py", [])}
 
 
 def test_a_model_declares_the_columns_of_its_table_with_their_types() -> None:
@@ -136,3 +135,101 @@ def test_a_scan_reads_models_written_only_in_the_style_of_sqlalchemy_2(tmp_path:
     coupons, gifts = catalog.lookup("coupons"), catalog.lookup("gifts")
     assert coupons is not None and gifts is not None and gifts.columns == ("amount",)
     assert {f.name: f.references for f in coupons.fields} == {"code": "", "order_id": "orders.id"}
+
+
+SQLMODEL_BASE = """
+from datetime import datetime
+from sqlalchemy import DateTime
+from sqlmodel import Field, SQLModel
+
+
+class Stamped(SQLModel):
+    created_at: datetime = Field(default_factory=datetime.now, sa_type=DateTime(timezone=True))
+"""
+SQLMODEL = """
+import enum
+import uuid
+from decimal import Decimal
+from typing import Annotated, ClassVar, Optional
+
+from pydantic import EmailStr
+from sqlalchemy import JSON, Column, Text
+from sqlmodel import Field, Relationship, SQLModel
+
+from app.base import Stamped
+
+
+class Color(str, enum.Enum):
+    RED = "red"
+
+
+class HeroBase(Stamped):
+    name: str = Field(index=True)
+    secret: Optional[str] = None
+    nick: str | None = Field(default=None, max_length=32, description="Short name")
+
+
+class HeroPublic(HeroBase):
+    id: int
+
+
+class TeamMember(HeroBase, table=True):
+    kind: ClassVar[str] = "member"
+    id: int | None = Field(default=None, primary_key=True)
+    code: uuid.UUID
+    mail: EmailStr = Field(unique=True, max_length=255)
+    color: Color = Color.RED
+    paid: Decimal = Field(max_digits=10, decimal_places=2)
+    active: bool = True
+    tags: list[str] = Field(default=[], sa_column=Column(JSON, nullable=False))
+    note: str = Field(sa_column=Column("remark", Text))
+    forced: str | None = Field(default=None, nullable=False, sa_column_kwargs={"name": "forced_x", "comment": "Why"})
+    team_id: int | None = Field(default=None, foreign_key="team.id")
+    label: Annotated[str, Field(max_length=9)]
+    team: Optional["Team"] = Relationship(back_populates="members")
+
+
+class Team(SQLModel, table=True):
+    __tablename__ = "teams"
+    __table_args__ = {"schema": "ref"}
+    id: int = Field(primary_key=True)
+    members: list[TeamMember] = Relationship(back_populates="team")
+"""
+
+
+def test_sqlmodel_classes_with_a_table_declare_its_columns_as_sqlmodel_creates_them() -> None:
+    relations = orm_relations([("app/base.py", SQLMODEL_BASE), ("app/models.py", SQLMODEL)])
+    assert {r.name for found in relations.values() for r in found} == {"teammember", "ref.teams"}, (
+        "a class without table=True is a model of data, not of a table; the name is the class's, lower-cased"
+    )
+    (member,) = (r for r in relations["app/models.py"] if r.name == "teammember")
+    assert list(member.fields) == [
+        SchemaField("id", "INTEGER", False, True),
+        SchemaField("code", "UUID", False),
+        SchemaField("mail", "VARCHAR(255)", False),
+        SchemaField("color", "ENUM(Color)", False),
+        SchemaField("paid", "NUMERIC(10, 2)", False),
+        SchemaField("active", "BOOLEAN", False),
+        SchemaField("tags", "JSON", False),
+        SchemaField("remark", "TEXT", True),
+        SchemaField("forced_x", "VARCHAR", False, description="Why"),
+        SchemaField("team_id", "INTEGER", True, description="References team.id.", references="team.id"),
+        SchemaField("label", "VARCHAR(9)", False),
+        SchemaField("name", "VARCHAR", False),
+        SchemaField("secret", "VARCHAR", True),
+        SchemaField("nick", "VARCHAR(32)", True, description="Short name"),
+        SchemaField("created_at", "TIMESTAMP WITH TIME ZONE", False),
+    ], "as in CREATE TABLE of SQLModel 0.0.51, without relationships and class variables, bases of other modules too"
+
+
+def test_mixins_of_other_modules_give_their_columns_to_sqlalchemy_models() -> None:
+    kit = "from sqlalchemy import Column, Integer\n\n\nclass RecordModel:\n    id = Column(Integer, primary_key=True)\n"
+    models = (
+        "from sqlalchemy import Column, String\nfrom shop.kit import RecordModel\n\n\n"
+        "class Coupon(RecordModel):\n    __tablename__ = 'coupons'\n    code = Column(String(20))\n"
+    )
+    relations = orm_relations(
+        [("shop/kit.py", kit), ("shop/models/__init__.py", ""), ("shop/models/coupon.py", models)]
+    )
+    (coupons,) = relations["shop/models/coupon.py"]
+    assert [f.name for f in coupons.fields] == ["code", "id"]

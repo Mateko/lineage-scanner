@@ -4,8 +4,9 @@
 ``User(name=...)`` inserts, ``user.name = ...`` and ``query.update({...})`` update, ``db.delete(user)`` and
 ``query.delete()`` delete. :class:`OrmInterpreter` walks the events of a module in evaluation order and tracks
 which names and calls stand for a query or for rows of a model, so it knows the table behind ``user`` and ``query``.
-The 2.0 style (``select`` / ``insert`` / ``update`` / ``delete`` of a model, run by ``execute``), ``session.get`` and
-Flask-SQLAlchemy's ``User.query`` are read alike.
+The 2.0 style (``select`` / ``insert`` / ``update`` / ``delete`` of a model, run by ``execute``), ``session.get``,
+Flask-SQLAlchemy's ``User.query`` and SQLModel's ``session.exec``, ``Item.model_validate(...)`` (a new row) and
+``item.sqlmodel_update(...)`` are read alike.
 
 A query is one access, whatever the calls that build it. It lists the columns the code uses
 (:data:`~lineage_scanner.domain.models.COLUMNS_ATTRIBUTE`): those it selects, or of the rows it loads the
@@ -46,6 +47,9 @@ _CONDITIONS: Final = frozenset({
     "add_columns", "distinct", "select_from", "on_conflict_do_update",
 })  # fmt: skip
 _EXECUTORS: Final = frozenset({"execute", "scalar", "scalars", "exec", "stream", "stream_scalars"})
+_VALIDATORS: Final = frozenset({"model_validate", "from_orm", "parse_obj", "validate"})
+"""SQLModel's constructors of a row from data (``Item.model_validate(item_in, update={...})``)."""
+_UPDATES: Final = frozenset({"sqlmodel_update"})
 _IDENTIFIER: Final = re.compile(r"[A-Za-z_][\w.]*")
 
 
@@ -174,11 +178,19 @@ class OrmInterpreter:
             self._record(call, model, "INSERT", () if _unpacks(call) else columns)
             self._calls[call.id] = _Rows(model)
             return
+        model = self._model(head) if method in _VALIDATORS and "()" not in head else None
+        if model is not None:  # Item.model_validate(item_in, update={"owner_id": ...}): a new row from data
+            self._record(call, model, "INSERT")
+            self._calls[call.id] = _Rows(model)
+            return
         starts = method == "query" or (method in _STATEMENTS and head.split(".")[0] in _STATEMENT_MODULES)
         if starts and self._start(call, _STATEMENTS.get(method, "SELECT")):
             self.uses.explained.add(call.id)
             return
         receiver = self._receiver(call)
+        if receiver is None and method == "select_from" and self._start(call, "SELECT", counts=True):
+            self.uses.explained.add(call.id)  # select(func.count()).select_from(Item)
+            return
         if receiver is None and ".query" in call.callee:
             receiver = self._flask_query(call)
         if receiver is not None:
@@ -199,10 +211,13 @@ class OrmInterpreter:
                 self._record(call, row.model, row.statement, row.columns, row.condition)
             self._calls[call.id] = replace(row, statement="SELECT")
 
-    def _start(self, call: CallSite, statement: str) -> bool:
-        """``db.query(User)``, ``select(User.id, User.name)``, ``update(User)``: whether it names a model."""
+    def _start(self, call: CallSite, statement: str, *, counts: bool = False) -> bool:
+        """``db.query(User)``, ``select(User.id, User.name)``, ``update(User)``: whether it names a model (``counts``:
+        it is a statement selecting from models, not their rows)."""
         named = self._named_columns(call.arguments)
-        whole = [m for a in call.arguments if (m := self._model(a.expression)) is not None]
+        whole = [m for a in call.arguments if (m := self._model(a.expression)) is not None and not counts]
+        if counts:
+            named.update({m: {} for a in call.arguments if (m := self._model(a.expression)) is not None})
         if not named and not whole:
             return False
         self.uses.queries[call.id] = None
@@ -243,6 +258,8 @@ class OrmInterpreter:
         elif method == "update" and rows.statement == "SELECT" and call.arguments:
             columns = self._set_columns(rows.model, call.arguments)
             self._record(call, rows.model, "UPDATE", columns, rows.condition)
+        elif method in _UPDATES and isinstance(source, str):  # db_user.sqlmodel_update(user_data)
+            self._record(call, rows.model, "UPDATE", self._set_columns(rows.model, call.arguments[:1]))
         else:
             self._calls[call.id] = rows
 

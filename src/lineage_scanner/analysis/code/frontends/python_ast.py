@@ -35,7 +35,7 @@ from lineage_scanner.analysis.code.model import (
     Return,
     StringLiteral,
 )
-from lineage_scanner.analysis.code.modules import import_aliases, is_package, module_name
+from lineage_scanner.analysis.code.modules import import_aliases, is_package, module_name, statements
 from lineage_scanner.analysis.code.orchestration import Dag, placeholder, source_text
 from lineage_scanner.analysis.code.prefect import parse_flows
 
@@ -81,8 +81,8 @@ class _Scope:
 class _ImportTable:
     """Maps local aliases to fully qualified names (relative imports resolved against ``module``)."""
 
-    def __init__(self, tree: ast.AST, module: str = "", *, is_package: bool = False) -> None:
-        self._aliases = import_aliases(ast.walk(tree), module, package=is_package)
+    def __init__(self, tree: ast.Module, module: str = "", *, is_package: bool = False) -> None:
+        self._aliases = import_aliases(statements(tree.body), module, package=is_package)
 
     @property
     def aliases(self) -> dict[str, str]:

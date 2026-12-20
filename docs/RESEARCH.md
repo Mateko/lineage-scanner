@@ -98,8 +98,8 @@ and transferable between worker processes.
 * ~~Columns of SQLAlchemy models; an API as one entity of its endpoints; only the data the code base uses in
   Entitix.~~ (see section 18)
 * ~~The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; routes linked to the tables
-  their handlers use; an API as an entity per resource.~~ (see section 19) Remaining: Django and SQLModel models,
-  Django and Express routes.
+  their handlers use; an API as an entity per resource.~~ (see section 19) ~~SQLModel models, mixins of other
+  modules.~~ (see section 22) Remaining: Django models, Django and Express routes.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -938,3 +938,45 @@ most, again and again; what is linked with none is left over. *Alternatives:* a 
 merged the largest areas (336 entities) and left the small ones; the folder tree itself - it divides by layer where
 the code is organised so. *Consequences:* areas are called what the developers call them; a code base organised by
 layer, with names that share nothing, still depends on its processes.
+
+## 22. SQLModel, and models that inherit across modules
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [SQLModel, Create a Table](https://sqlmodel.tiangolo.com/tutorial/create-db-and-table/) | `table=True` makes a class a *table model*; without it a class is only a data model. The example `class Hero(SQLModel, table=True)` creates `hero`. |
+| [SQLModel, Multiple Models with FastAPI](https://sqlmodel.tiangolo.com/tutorial/fastapi/multiple-models/) | Fields are declared once in a data model (`HeroBase`) and inherited by the table model and by the models of requests and responses; "only inherit from data models, don't inherit from table models". |
+| SQLModel 0.0.51 source (`get_sqlalchemy_type`, `get_column_from_field`) | The type of a column comes from `sa_column`, else `sa_type`, else the annotation: an `Enum` subclass is an enum, `str`, `EmailStr`, paths and IP addresses are `AutoString` (`VARCHAR`, with `max_length`), `Decimal` is `Numeric(max_digits, decimal_places)`, `datetime` a timestamp, `uuid.UUID` `Uuid`. A column is nullable when it is no primary key and the annotation admits `None`, unless `nullable` says otherwise. |
+| [full-stack-fastapi-template](https://github.com/fastapi/full-stack-fastapi-template) (head of 2026-12-20) | How SQLModel applications are written: `session.exec(select(Item)...)`, `select(func.count()).select_from(Item)`, `Item.model_validate(item_in, update={"owner_id": ...})`, `db_user.sqlmodel_update(user_data)`; the session and the user are `Annotated[..., Depends(...)]` aliases of a module of their own (`SessionDep`, `CurrentUser`). |
+
+### Verified hands-on (SQLModel 0.0.51, SQLAlchemy 2.1.10, PostgreSQL dialect)
+
+* `CreateTable` of a table model whose fields come from a chain of data models of another module lists the inherited
+  fields after its own; `Relationship` fields and `ClassVar`s are no columns; `sa_column=Column("remark", Text)` names the
+  column; `sa_column_kwargs={"name": ..., "comment": ...}` renames and comments it; `Field(foreign_key="team.id")`
+  makes a `FOREIGN KEY`. `Annotated[str, Field(max_length=9)]` is `VARCHAR(9)`.
+* A `Literal[...]` annotation has no SQLAlchemy type in 0.0.51 (`issubclass() arg 1 must be a class`).
+* polar declares the key and the timestamps of 118 of its models in `RecordModel` of `polar.kit.db.models`, a module
+  of its own; a model knew only the columns of its own module.
+
+Measured at the heads of 2026-12-20, against 0.3.0: the template's two tables have their columns and types (none before);
+its handlers read and write them (`item`, `user`) instead of five dynamic `execute`s, with 26 flows instead of 8, those
+between an endpoint and its table with columns (`title`, `description`, `id`). polar gets 815 accesses through its models
+it did not see before and 67 fewer dynamic `execute`s; its 133 typed tables are those of before, now with the columns of
+their mixins. The Entitix repository, dispatch, saleor and plane give the same flows and accesses as before. A scan of polar
+(2,615 Python files) takes 18.1 s instead of 16.4 s (median of five): 938 modules are parsed for models instead of about
+600, the mixins among them. Walking only the statements of a module for its imports and classes, instead of every node,
+took the pre-passes of polar from 8.4 s to 6.2 s.
+
+### ADR-54: A model is a class of the repository, with what its bases of any module declare
+*Context:* ADR-42 read the mixins of a model's own module, and only classes with a `__tablename__`; SQLModel applications
+declare tables with `table=True` and fields inherited from data models elsewhere. *Decision:* the classes of all Python
+modules with models (`declarations.class_declarations`) are a repository fact of the schema and application pre-passes;
+a base is followed wherever it is declared, through imports, re-exports and packages that import with `*`. A SQLModel
+class with `table=True` is a table named after the class unless a `__tablename__` says otherwise, its columns typed as
+SQLModel derives them. `Item.model_validate(...)` (and the older `from_orm`, `parse_obj`) inserts a row, `sqlmodel_update`
+updates one, `select(func.count()).select_from(Item)` reads the table. *Consequences:* a mixin that declares a key is
+seen by every model of the code base; the ORM schema provider reads all its files at once, so a model's columns change
+with its bases, as the catalog's key already did with their files.
+

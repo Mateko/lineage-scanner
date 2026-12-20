@@ -193,7 +193,13 @@ What a handler does with tables is written in two vocabularies that span modules
 prefixes routers are mounted under -, so both are a repository fact: `application.ApplicationIndex`, built in the
 pre-pass with `ast` from the Python files that mention them. `model(name, importer)` answers which table and columns a name
 stands for, through the packages that re-export it; `routes(module)` the routes its functions handle, their paths
-composed from every router above them, and the parameters that carry the request (no `Depends(...)`, no session).
+composed from every router above them, and the parameters that carry the request (no `Depends(...)`, no session, no
+`Annotated[..., Depends(...)]` alias of another module).
+
+`declarations.Declarations` is what both pre-passes look names up in: what modules declare (classes, models, routers,
+payload models) by qualified name, found by the name a module uses - through its imports, the packages that re-export it,
+and, where a package imports with `*`, the one declaration of that name in its modules. Classes are found by walking
+statements only (`modules.statements`), not every node of a tree; imports are read the same way.
 
 ```mermaid
 flowchart LR
@@ -331,7 +337,9 @@ flowchart LR
    `DbtPropertiesProvider` (`schema.yml`), `DbtProjectProvider` (`target/catalog.json`, `manifest.json` and
    seed CSV headers next to a `dbt_project.yml` - `target/` itself is not scanned), `InfrastructureSchemaProvider`
    (tables and views declared in Terraform, CloudFormation and Kubernetes manifests), `OrmSchemaProvider`
-   (SQLAlchemy models and `Table` objects, read with `ast`: ADR-42) and explicit schema files. A provider of the
+   (SQLAlchemy and SQLModel models and `Table` objects, read with `ast`: ADR-42, ADR-54) and explicit schema files. A
+   model inherits columns from classes of other modules, so the ORM provider reads all of its files at its first
+   `collect` - not in `prepare`, which also runs when only the key of a cached catalog is computed. A provider of the
    files of a language sets a `hint`, a pattern of what a file holds for it (`Column(` / `Table(`): the collector
    gives it only the files that match, so the other Python files are no input of the catalog and editing them
    keeps the cached catalog.

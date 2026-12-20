@@ -48,6 +48,7 @@ from lineage_scanner.domain.models import (
     SourceLocation,
     TransformationType,
 )
+from lineage_scanner.schemas.orm.model import Framework
 
 _DATACLASSES: Final[dict[str, type[Any]]] = {
     cls.__name__: cls
@@ -78,7 +79,7 @@ _DATACLASSES: Final[dict[str, type[Any]]] = {
     )
 }
 _ENUMS: Final[dict[str, type[Enum]]] = {
-    cls.__name__: cls for cls in (DatasetKind, AccessMode, TransformationType, Severity, SchemaOrigin)
+    cls.__name__: cls for cls in (DatasetKind, AccessMode, TransformationType, Severity, SchemaOrigin, Framework)
 }
 _FIELDS: Final = {name: tuple(f.name for f in fields(cls)) for name, cls in _DATACLASSES.items()}
 

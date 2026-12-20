@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import PurePosixPath
 from typing import Final, Protocol
 
@@ -54,6 +54,21 @@ def import_aliases(statements: Iterable[ast.AST], module: str = "", *, package: 
                 if alias.name != "*":
                     aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
     return aliases
+
+
+def statements(body: Iterable[ast.stmt]) -> Iterator[ast.stmt]:
+    """The statements of a body and of the bodies nested in them (functions, classes, branches), breadth first as
+    :func:`ast.walk` finds them, without their expressions: imports and definitions in a fraction of the time."""
+    pending = deque(body)
+    while pending:
+        statement = pending.popleft()
+        yield statement
+        for name in ("body", "orelse", "finalbody", "handlers", "cases"):
+            for item in getattr(statement, name, ()):
+                if isinstance(item, ast.stmt):
+                    pending.append(item)
+                elif isinstance(item, ast.ExceptHandler | ast.match_case):
+                    pending.extend(item.body)
 
 
 def common_prefix(left: Sequence[str], right: Sequence[str]) -> int:

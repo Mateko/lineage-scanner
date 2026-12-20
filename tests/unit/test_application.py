@@ -350,3 +350,96 @@ def test_a_renamed_table_or_prefix_re_extracts_the_files_that_use_it(tmp_path: P
     moved = rescan(main=MAIN.replace("/api", "/v2"))
     assert moved.cache is not None and moved.cache.extracted == 2, "the mount and the handlers"
     assert {f.target.name for f in moved.graph.flows if f.scope == "list_users"} == {"v2/orgs/{org_id}/users"}
+
+
+SQLMODEL_MODELS = """
+    import uuid
+    from sqlmodel import Field, SQLModel
+
+
+    class ItemBase(SQLModel):
+        title: str = Field(max_length=255)
+        description: str | None = Field(default=None, max_length=255)
+
+
+    class ItemCreate(ItemBase):
+        pass
+
+
+    class Item(ItemBase, table=True):
+        id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+        owner_id: uuid.UUID = Field(foreign_key="user.id")
+
+
+    class ItemPublic(ItemBase):
+        id: uuid.UUID
+
+
+    class ItemsPublic(SQLModel):
+        data: list[ItemPublic]
+        count: int
+"""
+SQLMODEL_DEPS = """
+    from typing import Annotated
+    from fastapi import Depends
+    from sqlmodel import Session
+
+    SessionDep = Annotated[Session, Depends(get_db)]
+    CurrentUser = Annotated[User, Depends(get_current_user)]
+"""
+SQLMODEL_ROUTES = """
+    import uuid
+    from typing import Any
+    from fastapi import APIRouter
+    from sqlmodel import func, select
+    from app.deps import CurrentUser, SessionDep
+    from app.models import Item, ItemCreate, ItemPublic, ItemsPublic
+
+    router = APIRouter(prefix="/items")
+
+
+    @router.get("/", response_model=ItemsPublic)
+    def read_items(session: SessionDep, current_user: CurrentUser, skip: int = 0) -> Any:
+        count = session.exec(select(func.count()).select_from(Item)).one()
+        items = session.exec(select(Item).where(Item.owner_id == current_user.id).offset(skip)).all()
+        return ItemsPublic(data=[ItemPublic.model_validate(item) for item in items], count=count)
+
+
+    @router.post("/", response_model=ItemPublic)
+    def create_item(*, session: SessionDep, current_user: CurrentUser, item_in: ItemCreate) -> Any:
+        item = Item.model_validate(item_in, update={"owner_id": current_user.id})
+        session.add(item)
+        session.commit()
+        return item
+
+
+    @router.put("/{id}", response_model=ItemPublic)
+    def update_item(*, session: SessionDep, id: uuid.UUID, item_in: ItemCreate) -> Any:
+        item = session.get(Item, id)
+        item.sqlmodel_update(item_in.model_dump(exclude_unset=True))
+        session.add(item)
+        session.commit()
+        return item
+"""
+
+
+def test_a_sqlmodel_application_reads_and_writes_the_tables_of_its_models(tmp_path: Path) -> None:
+    result = _scan(tmp_path, {
+        "app/__init__.py": "", "app/models.py": SQLMODEL_MODELS, "app/deps.py": SQLMODEL_DEPS,
+        "app/routes.py": SQLMODEL_ROUTES,
+    })  # fmt: skip
+    assert _uses(result, "app/routes.py") == [
+        ("SELECT", "item", "id", ""), ("SELECT", "item", "*", "owner_id"), ("INSERT", "item", "*", ""),
+        ("SELECT", "item", "*", ""), ("UPDATE", "item", "*", ""),
+    ], "a count is a use of the rows, not of their columns"  # fmt: skip
+    assert _flows(result) == {
+        ("item", "items", "read_items"), ("items", "item", "create_item"), ("items/{id}", "item", "update_item"),
+    }  # fmt: skip
+    columns = {f.scope: {(c.source_column, c.target_column) for c in f.columns} for f in result.graph.flows}
+    assert columns["read_items"] >= {("title", "title"), ("description", "description"), ("id", "id")}
+    routes = {r.function: r for r in ApplicationIndex.build(
+        [(p, (tmp_path / p).read_text()) for p in ("app/models.py", "app/deps.py", "app/routes.py")],
+        ["app/__init__.py", "app/models.py", "app/deps.py", "app/routes.py"],
+    ).routes("app.routes")}  # fmt: skip
+    assert routes["app.routes.read_items"].inputs == ("skip",), "a dependency declared in another module is none"
+    assert [f.name for f in routes["app.routes.create_item"].request] == ["title", "description"]

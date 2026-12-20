@@ -10,7 +10,7 @@ import pytest
 
 from lineage_scanner.analysis.code.frontends.python_ast import PythonFrontend
 from lineage_scanner.analysis.code.linking import LINKER_DETECTOR
-from lineage_scanner.analysis.code.modules import ModuleIndex, module_name, resolve_relative
+from lineage_scanner.analysis.code.modules import ModuleIndex, import_aliases, module_name, resolve_relative, statements
 from lineage_scanner.config import ScanConfig
 from lineage_scanner.domain.linkage import AccessRef, CallRef, ParamRef, placeholders, substitute
 from lineage_scanner.pipeline.scanner import Scanner, ScanResult
@@ -95,6 +95,33 @@ def test_module_index_resolves_suffixes_and_breaks_ties_by_proximity() -> None:
     assert restored.resolve_module("quant.lake") == "src.quant.lake"
     assert restored.fingerprint == index.fingerprint
     assert len(restored) == len(index) == 5
+
+
+def test_statements_find_the_imports_a_walk_of_the_whole_tree_finds() -> None:
+    import ast
+
+    tree = ast.parse(
+        dedent("""
+        import os
+        try:
+            import ujson as json
+        except ImportError:
+            import json
+        class Loader:
+            def load(self):
+                from pkg.io import read
+                match os.name:
+                    case "nt":
+                        from pkg.win import path
+        if True:
+            with open("x") as f:
+                for _ in f:
+                    from .sibling import helper
+    """)
+    )
+    walked = import_aliases(ast.walk(tree), "pkg.mod")
+    assert import_aliases(statements(tree.body), "pkg.mod") == walked
+    assert set(walked) == {"os", "json", "read", "path", "helper"}
 
 
 def test_placeholders_skip_environment_references() -> None:

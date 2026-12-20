@@ -1,4 +1,4 @@
-"""The fields of API payloads that Python code declares: Pydantic models, and the keys of the dicts a handler returns.
+"""The fields of API payloads Python code declares: Pydantic and SQLModel models, the keys of the dicts handlers return.
 
 A model is read as its framework documents it in OpenAPI, so an endpoint found in code and the same endpoint in a
 specification have the same attributes (:mod:`lineage_scanner.analysis.payloads`): ``Optional[datetime] = None`` is a
@@ -73,6 +73,7 @@ def payload_classes(tree: ast.Module, module: str, aliases: Mapping[str, str]) -
             and not statement.target.id.startswith("_")
             and statement.target.id != "model_config"
             and _type_of(statement.annotation)[0] != "ClassVar"
+            and not (isinstance(statement.value, ast.Call) and _last(statement.value.func) == "Relationship")
         )
         if bases or fields:
             yield PayloadModel(f"{module}.{node.name}", module, bases, fields)

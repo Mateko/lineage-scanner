@@ -62,7 +62,7 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   model: DIRECT (`IDENTITY`, `TRANSFORMATION`, `AGGREGATION`) and INDIRECT (`FILTER`, `JOIN`, `GROUP_BY`,
   `SORT`, `WINDOW`, `CONDITIONAL`). dbt `ref()`/`source()`/`config()` and Jinja are understood.
 - **Schema-aware.** Table schemas are learned before scanning - DDL, views/CTAS and dbt models (resolved in
-  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, SQLAlchemy models, or files
+  dependency order), dbt `schema.yml`, `target/catalog.json`/`manifest.json`, seeds, SQLAlchemy and SQLModel models, or files
   you pass with `--schema` - so `SELECT *` expands to real columns through whole chains of views and models.
 - **Columns and API attributes.** Column types, nullability, primary keys and descriptions are kept from every
   schema source and completed across them (DDL types, dbt descriptions and `not_null` tests, warehouse comments);
@@ -76,8 +76,9 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   `load(table)` running `f"select * from {table}"` is resolved at each call site, through re-exports, relative
   imports, instance methods and chains of callers.
 - **Web applications, end to end.** The routes of FastAPI and Flask applications get the path they are served under
-  (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy models -
-  `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)` - becomes
+  (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy and SQLModel
+  models - `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)`,
+  `Item.model_validate(item_in)`, `item.sqlmodel_update(data)` - becomes
   reads, inserts, updates and deletes of the tables and columns the code names. So a table is linked to the
   endpoints that return it, through service modules too, and an endpoint to the tables a request changes - field by
   field: the Pydantic models and returned dictionaries of the handlers are the attributes of the API.
@@ -281,10 +282,14 @@ descriptions end up on the same column.
 | BigQuery | `type` (`REPEATED` is `ARRAY<type>`) | `mode: REQUIRED` | | `description` |
 | Snowflake, Databricks (Terraform) | `type` | `nullable = false` | | `comment` |
 | SQLAlchemy models, `Table(...)` | as the database names it (`VARCHAR(255)`, `TIMESTAMP`), from `Mapped[...]` for a bare `mapped_column()` | `nullable=False`, a primary key, `Mapped[X]` without `Optional` | `primary_key=True` | `comment`, `doc`, the foreign key |
+| SQLModel classes with `table=True` | as SQLModel creates it from the annotation (`str` with `max_length=32` is `VARCHAR(32)`), `sa_type`, `sa_column` | the annotation without `Optional` or `\| None`, `nullable=False`, a primary key | `primary_key=True` | `description`, the `comment` of `sa_column_kwargs`, `foreign_key` |
 
 SQLAlchemy models are read without importing them: a class with a `__tablename__` (declarative, `mapped_column`
-with `Mapped[...]` annotations, Flask-SQLAlchemy's `db.Column`), with the columns of the mixins it inherits from
-in the same module, and `Table("name", metadata, Column(...))`, with `schema` from `__table_args__` or the call.
+with `Mapped[...]` annotations, Flask-SQLAlchemy's `db.Column`), with the columns of the mixins it inherits from,
+in other modules too, and `Table("name", metadata, Column(...))`, with `schema` from `__table_args__` or the call.
+A SQLModel class with `table=True` is a table named after the class in lower case (`TeamMember` is `teammember`)
+unless it has a `__tablename__`; its columns are its annotated fields and those of the models it inherits from
+(`UserBase`), with what `Field(...)` says of them; a `Relationship` and a `ClassVar` are no columns.
 
 API endpoints and channels get the fields of their payloads: OpenAPI 3 request bodies and successful responses (the
 JSON content first), Swagger 2 body parameters and response schemas, AsyncAPI 2 and 3 message payloads in JSON
@@ -710,9 +715,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
 - `SELECT *` over a table whose schema is nowhere in the repository (and not passed with `--schema`) has no
   column lineage. SQL embedded in application code does not contribute schemas to the catalog.
 - Stored procedures with procedural control flow fall back to regex extraction.
-- ORM models: SQLAlchemy only (Django, SQLModel and Peewee models name their tables but declare no columns to the
-  scanner); a mixin's columns are inherited from the same module only, `declared_attr` columns and single-table
-  inheritance are not followed. Queries are read where the code names the model: a function that is given the model
+- ORM models: SQLAlchemy and SQLModel (Django and Peewee models name their tables but declare no columns to the
+  scanner); `declared_attr` columns and single-table inheritance are not followed, and a Flask-SQLAlchemy model without
+  a `__tablename__` has none. Queries are read where the code names the model: a function that is given the model
   as an argument (`db.query(model)`) is a dynamic source, and rows loaded through a relationship (`user.orders`) are
   no read of its table.
 - Routes: FastAPI and Flask, with literal prefixes; Django, aiohttp, Express and Spring routes are listed as they are

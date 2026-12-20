@@ -3,7 +3,7 @@
 Both span modules - a model is imported from ``app.models``, a router is mounted under a prefix by another
 module -, so they are collected from the whole repository before extraction, as facts a file may consult:
 
-* :class:`OrmModel` - the table of a SQLAlchemy model class and the column behind each of its attributes,
+* :class:`OrmModel` - the table of a SQLAlchemy or SQLModel class and the column behind each of its attributes,
 * :class:`Route` - an endpoint a function handles (FastAPI and Starlette routers, Flask and its blueprints): its
   HTTP methods, its full path (the prefixes of the routers it is mounted under, then its own), the
   parameters that carry the request, not a dependency (``Depends(get_db)``, a session), and the fields of what it is
@@ -23,23 +23,31 @@ from dataclasses import dataclass, replace
 from dataclasses import field as member
 from typing import Final, Protocol
 
-from lineage_scanner.analysis.code.modules import ModuleIndex, import_aliases, is_package, module_name
+from lineage_scanner.analysis.code.declarations import (
+    Declarations,
+    PythonModule,
+    class_declarations,
+    dotted,
+    keywords,
+)
+from lineage_scanner.analysis.code.modules import ModuleIndex, is_package
 from lineage_scanner.analysis.code.payload_models import (
     Fields,
     Find,
-    PayloadModel,
     annotated_field,
     payload_classes,
     payload_fields,
     returned_keys,
 )
 from lineage_scanner.domain.models import SchemaField, unique_fields
-from lineage_scanner.schemas.orm import sqlalchemy_models
+from lineage_scanner.schemas.orm import DeclaredModel, Framework, orm_models
 
 _HINT: Final = re.compile(
     r"__tablename__|APIRouter|FastAPI|Blueprint|Flask\s*\(|include_router|register_blueprint|pydantic|BaseModel"
+    r"|sqlmodel|SQLModel|\bColumn\s*\(|mapped_column|\bMapped\[|\bDepends\b"
 )
 _ROUTERS: Final = frozenset({"FastAPI", "APIRouter", "Flask", "Blueprint"})
+_ROUTING: Final = re.compile(r"\b(?:FastAPI|APIRouter|Flask|Blueprint)\b|include_router|register_blueprint")
 _MOUNTS: Final = frozenset({"include_router", "register_blueprint"})
 _METHODS: Final = frozenset({"get", "post", "put", "patch", "delete", "head"})
 _ANY_METHOD: Final = frozenset({"route", "api_route"})
@@ -60,6 +68,13 @@ class OrmModel:
     """``(attribute, column)`` pairs."""
     key: tuple[str, ...] = ()
     """The columns of its primary key."""
+    framework: Framework = Framework.SQLALCHEMY
+
+    @classmethod
+    def of(cls, model: DeclaredModel) -> OrmModel:
+        columns = tuple((attribute, field.name) for attribute, field in model.columns.items())
+        key = tuple(field.name for field in model.columns.values() if field.primary_key)
+        return cls(model.name, model.table, columns, key, model.framework)
 
     def column(self, attribute: str) -> str | None:
         return next((column for name, column in self.columns if name == attribute), None)
@@ -100,7 +115,7 @@ class ApplicationFacts(Protocol):
 class ApplicationIndex:
     """The models and routes of a repository (picklable; shipped to worker processes)."""
 
-    __slots__ = ("_exports", "_models", "_modules", "_routes")
+    __slots__ = ("_exports", "_models", "_routes")
 
     def __init__(
         self,
@@ -109,46 +124,24 @@ class ApplicationIndex:
         routes: Iterable[Route] = (),
         exports: Iterable[tuple[str, str]] = (),
     ) -> None:
-        self._modules = modules
-        self._models = {m.name: m for m in models}
+        self._exports = dict(exports)
+        self._models = Declarations({m.name: m for m in models}, modules, self._exports)
         self._routes: dict[str, list[Route]] = defaultdict(list)  # by module
         for route in routes:
             self._routes[route.module].append(route)
-        self._exports = dict(exports)
 
     @classmethod
     def build(cls, sources: Iterable[tuple[str, str]], paths: Iterable[str]) -> ApplicationIndex:
         """The index of ``sources`` (path, content), among the Python files ``paths`` of the repository."""
-        modules = ModuleIndex.from_paths(paths)
-        models: list[OrmModel] = []
-        exports: dict[str, str] = {}
-        routing = _Routing(modules)
-        payloads: dict[str, PayloadModel] = {}
-        for path, source in sources:
-            package = is_package(path)
-            if not package and not _HINT.search(source):
-                continue
-            try:
-                tree = ast.parse(source)
-            except (SyntaxError, ValueError, RecursionError, MemoryError):
-                continue
-            module = module_name(path)
-            aliases = import_aliases(ast.walk(tree), module, package=package)
-            if package:
-                exports.update((f"{module}.{alias}", target) for alias, target in aliases.items())
-            if "__tablename__" in source:
-                for name, table, fields in sqlalchemy_models(tree):
-                    columns = tuple((attribute, field.name) for attribute, field in fields.items())
-                    key = tuple(field.name for field in fields.values() if field.primary_key)
-                    models.append(OrmModel(f"{module}.{name}", table, columns, key))
-            payloads.update((p.name, p) for p in payload_classes(tree, module, aliases))
-            routing.add(_module_routes(tree, module, aliases))
-
-        def find(name: str, importer: str) -> PayloadModel | None:
-            found = _resolve(name, importer, modules, exports, payloads) if name else None
-            return payloads[found] if found is not None else None
-
-        return cls(modules, models, routing.routes(exports, find), sorted(exports.items()))
+        index = ModuleIndex.from_paths(paths)
+        wanted = ((path, source) for path, source in sources if is_package(path) or _HINT.search(source))
+        modules = [module for path, source in wanted if (module := PythonModule.parse(path, source)) is not None]
+        exports = {name: target for module in modules for name, target in module.exports}
+        models = [OrmModel.of(model) for model in orm_models(class_declarations(modules, index))]
+        payloads = {p.name: p for m in modules for p in payload_classes(m.tree, m.name, m.aliases)}
+        routing = [_module_routes(module) for module in modules]
+        routes = _Routing(routing, index, exports).routes(Declarations(payloads, index, exports).find)
+        return cls(index, models, routes, sorted(exports.items()))
 
     @property
     def entries(self) -> tuple[tuple[OrmModel, ...], tuple[Route, ...], tuple[tuple[str, str], ...]]:
@@ -158,47 +151,25 @@ class ApplicationIndex:
 
     def model(self, name: str, importer: str) -> OrmModel | None:
         """The model a qualified name stands for in the module ``importer`` (re-exports are followed)."""
-        if not self._models:
-            return None
-        found = _resolve(name, importer, self._modules, self._exports, self._models)
-        return self._models.get(found) if found is not None else None
+        return self._models.find(name, importer) if self._models else None
 
     def routes(self, module: str) -> tuple[Route, ...]:
         """The routes the functions of ``module`` handle."""
         return tuple(self._routes.get(module, ()))
 
 
-def _resolve(
-    name: str, importer: str, modules: ModuleIndex, exports: Mapping[str, str], known: Mapping[str, object]
-) -> str | None:
-    """The name among ``known`` that ``name`` stands for in ``importer``, through the packages re-exporting it."""
-    for _ in range(_MAX_MOUNTS):
-        local = f"{importer}.{name}"
-        if local in known:
-            return local
-        resolved = modules.resolve_callee(name, importer)
-        if resolved is None:
-            return None
-        if resolved in known:
-            return resolved
-        target = exports.get(resolved)
-        if target is None:
-            return None
-        name, importer = target, resolved.rpartition(".")[0]
-    return None
-
-
 # ------------------------------------------------------------------------------------------------ routes
 @dataclass(slots=True)
 class _ModuleRoutes:
-    module: str
+    module: PythonModule
     routers: dict[str, str] = member(default_factory=dict)
     """Router -> the prefix it is created with."""
     mounts: list[tuple[str, str, str, bool]] = member(default_factory=list)
     """``(router, the router mounted on it as the module names it, prefix, whether it replaces the router's own)``."""
     handlers: list[tuple[str, Route, _Payload]] = member(default_factory=list)
     """``(router, its route without the router's prefixes, what it exchanges)``."""
-    aliases: Mapping[str, str] = member(default_factory=dict)
+    dependencies: list[str] = member(default_factory=list)
+    """``CurrentUser = Annotated[User, Depends(current_user)]``: parameters so annotated are no part of a request."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,20 +184,20 @@ class _Payload:
 class _Routing:
     """Composes the routes of every module with the prefixes their routers are mounted under."""
 
-    def __init__(self, modules: ModuleIndex) -> None:
-        self._modules = modules
-        self._found: list[_ModuleRoutes] = []
+    def __init__(self, found: list[_ModuleRoutes], modules: ModuleIndex, exports: Mapping[str, str]) -> None:
+        self._found = found
+        routers = {name: prefix for routes in found for name, prefix in routes.routers.items()}
+        self._routers = Declarations(routers, modules, exports)
+        dependencies = {name: name for routes in found for name in routes.dependencies}
+        self._dependencies = Declarations(dependencies, modules, exports)
 
-    def add(self, routes: _ModuleRoutes) -> None:
-        self._found.append(routes)
-
-    def routes(self, exports: Mapping[str, str], find: Find) -> list[Route]:
-        routers = {name: prefix for found in self._found for name, prefix in found.routers.items()}
+    def routes(self, find: Find) -> list[Route]:
+        routers = self._routers
         mounted: dict[str, list[tuple[str, str, bool]]] = defaultdict(list)
         for found in self._found:
             for parent, child, prefix, replaces in found.mounts:
-                target = _resolve(child, found.module, self._modules, exports, routers)
-                owner = _resolve(parent, found.module, self._modules, exports, routers)
+                target = routers.resolve(child, found.module.name)
+                owner = routers.resolve(parent, found.module.name)
                 if target is not None and owner is not None:
                     mounted[target].append((owner, prefix, replaces))
 
@@ -244,26 +215,36 @@ class _Routing:
         routes: list[Route] = []
         for found in self._found:
             for router, bare, payload in found.handlers:
-                owner = _resolve(router, found.module, self._modules, exports, routers)
+                owner = routers.resolve(router, found.module.name)
                 if owner is not None:
-                    route = _with_payload(bare, payload, found, find)
+                    route = _with_payload(self._requested(bare, payload, found.module), payload, found.module, find)
                     routes.extend(
                         replace(route, path=_path(prefix + route.path)) for prefix in dict.fromkeys(prefixes(owner))
                     )
         return routes
 
+    def _requested(self, route: Route, payload: _Payload, module: PythonModule) -> Route:
+        """The route without the inputs that are dependencies under a name of the code base."""
+        given = {
+            argument.arg
+            for argument, _ in _arguments(payload.function)
+            if argument.annotation is not None
+            and self._dependencies.find(module.qualified(argument.annotation), module.name) is not None
+        }
+        return replace(route, inputs=tuple(i for i in route.inputs if i not in given)) if given else route
 
-def _with_payload(route: Route, payload: _Payload, found: _ModuleRoutes, find: Find) -> Route:
+
+def _with_payload(route: Route, payload: _Payload, module: PythonModule, find: Find) -> Route:
     """The route with the fields it is sent and returns, where the models of its signature are the code base's."""
     request: list[SchemaField] = []
     parameters: list[SchemaField] = []
     for argument, default in _arguments(payload.function):
         if argument.arg in route.inputs:
-            fields = payload_fields(argument.annotation, found.module, found.aliases, find)
+            fields = payload_fields(argument.annotation, module.name, module.aliases, find)
             request.extend(fields)
             if not fields:
                 parameters.append(annotated_field(argument.arg, argument.annotation, default))
-    response = payload_fields(payload.response, found.module, found.aliases, find)
+    response = payload_fields(payload.response, module.name, module.aliases, find)
     if not response and payload.response is None:
         response = returned_keys(payload.function)
     summary = (ast.get_docstring(payload.function) or "").strip().split("\n\n", 1)[0]
@@ -276,8 +257,9 @@ def _with_payload(route: Route, payload: _Payload, found: _ModuleRoutes, find: F
     )
 
 
-def _module_routes(tree: ast.Module, module: str, aliases: Mapping[str, str]) -> _ModuleRoutes:
-    found = _ModuleRoutes(module, aliases=aliases)
+def _module_routes(declared: PythonModule) -> _ModuleRoutes:
+    tree, module = declared.tree, declared.name
+    found = _ModuleRoutes(declared)
     constants = _constants(tree)
 
     def text(node: ast.expr | None) -> str:
@@ -285,37 +267,37 @@ def _module_routes(tree: ast.Module, module: str, aliases: Mapping[str, str]) ->
             return node.value
         return constants.get(node.id, "") if isinstance(node, ast.Name) else ""
 
-    def named(node: ast.expr) -> str:
-        """A router as its module names it, imports resolved."""
-        head, separator, rest = _dotted(node).partition(".")
-        return f"{aliases.get(head, head)}{separator}{rest}"
-
-    for node in ast.walk(tree):
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and _is_dependency(statement.value):
+            found.dependencies.extend(f"{module}.{t.id}" for t in statement.targets if isinstance(t, ast.Name))
+    for node in ast.walk(tree) if _ROUTING.search(declared.source) else ():
         if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call):
-            created = _dotted(node.value.func).rpartition(".")[2]
-            keywords = _keywords(node.value)
+            created = dotted(node.value.func).rpartition(".")[2]
+            given = keywords(node.value)
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if created in _ROUTERS and isinstance(target, ast.Name):
-                    prefix = keywords.get("prefix") or keywords.get("url_prefix")
+                    prefix = given.get("prefix") or given.get("url_prefix")
                     found.routers[f"{module}.{target.id}"] = text(prefix)
         elif isinstance(node, ast.Call) and node.args and isinstance(node.func, ast.Attribute):
             if node.func.attr not in _MOUNTS:
                 continue
-            keywords = _keywords(node)
-            replaces = "url_prefix" in keywords  # Flask's is instead of the blueprint's own, FastAPI's before it
-            prefix = keywords.get("prefix") or keywords.get("url_prefix")
-            found.mounts.append((named(node.func.value), named(node.args[0]), text(prefix), replaces))
+            given = keywords(node)
+            replaces = "url_prefix" in given  # Flask's is instead of the blueprint's own, FastAPI's before it
+            prefix = given.get("prefix") or given.get("url_prefix")
+            found.mounts.append(
+                (declared.qualified(node.func.value), declared.qualified(node.args[0]), text(prefix), replaces)
+            )
     for scope, function in _functions(tree.body, ""):
         for decorator in function.decorator_list:
             if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
                 continue
-            keywords = _keywords(decorator)
-            path = decorator.args[0] if decorator.args else keywords.get("path") or keywords.get("rule")
-            methods = _methods(decorator.func.attr, keywords.get("methods"))
+            given = keywords(decorator)
+            path = decorator.args[0] if decorator.args else given.get("path") or given.get("rule")
+            methods = _methods(decorator.func.attr, given.get("methods"))
             if methods and path is not None:
                 route = Route(module, f"{module}.{scope}", methods, text(path), _request_parameters(function))
-                returned = keywords.get("response_model") or function.returns
-                found.handlers.append((named(decorator.func.value), route, _Payload(function, returned)))
+                returned = given.get("response_model") or function.returns
+                found.handlers.append((declared.qualified(decorator.func.value), route, _Payload(function, returned)))
     return found
 
 
@@ -334,7 +316,7 @@ def _request_parameters(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tup
         argument.arg
         for argument, default in _arguments(function)
         if argument.arg not in ("self", "cls")
-        and not (isinstance(default, ast.Call) and _DEPENDENCIES.search(_dotted(default.func)))
+        and not (isinstance(default, ast.Call) and _DEPENDENCIES.search(dotted(default.func)))
         and not (argument.annotation is not None and _DEPENDENCIES.search(ast.unparse(argument.annotation)))
     )
 
@@ -369,14 +351,12 @@ def _constants(tree: ast.Module) -> dict[str, str]:
     }
 
 
-def _keywords(call: ast.Call) -> dict[str, ast.expr]:
-    return {k.arg: k.value for k in call.keywords if k.arg}
-
-
-def _dotted(node: ast.expr) -> str:
-    if isinstance(node, ast.Attribute):
-        return f"{_dotted(node.value)}.{node.attr}"
-    return node.id if isinstance(node, ast.Name) else ""
+def _is_dependency(node: ast.expr) -> bool:
+    """``Annotated[User, Depends(current_user)]``"""
+    if not isinstance(node, ast.Subscript) or dotted(node.value).rpartition(".")[2] != "Annotated":
+        return False
+    metadata = node.slice.elts[1:] if isinstance(node.slice, ast.Tuple) else []
+    return any(isinstance(m, ast.Call) and _DEPENDENCIES.fullmatch(dotted(m.func).rpartition(".")[2]) for m in metadata)
 
 
 def _path(path: str) -> str:
