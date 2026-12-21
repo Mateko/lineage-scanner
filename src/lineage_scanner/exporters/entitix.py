@@ -61,7 +61,6 @@ from functools import reduce
 from graphlib import CycleError, TopologicalSorter
 from pathlib import PurePosixPath
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 from lineage_scanner.analysis.code.alembic import TITLE as MIGRATIONS
 from lineage_scanner.analysis.code.model import MODULE_SCOPE
@@ -85,6 +84,7 @@ from lineage_scanner.domain.models import (
     SchemaField,
     SourceLocation,
 )
+from lineage_scanner.domain.naming import split_url
 from lineage_scanner.exporters.areas import Material, divided, folders
 from lineage_scanner.exporters.base import ExportContext, Exporter, inventory
 from lineage_scanner.naming import ACRONYMS, singular, words
@@ -552,7 +552,7 @@ class _Endpoint:
         (``/api``) are no part of the path; a placeholder that ends a segment (``/branches${query}``) is its query.
         """
         host = "" if dataset.namespace == "endpoint" else _system(dataset.namespace)
-        hostname = (urlsplit(dataset.namespace).hostname or "") if host else ""
+        hostname = (split_url(dataset.namespace).hostname or "") if host else ""
         if hostname in _LOCAL_HOSTS:
             host = ""  # a server running locally: the code base's own
         elif hostname and _EXAMPLE_HOSTS.search(hostname):
@@ -1267,7 +1267,7 @@ def _data_sources(datasets: Iterable[Dataset], described: str) -> list[Row]:
 def _address(namespace: str) -> tuple[str | None, int | None]:
     if "://" not in namespace:
         return None, None
-    parts = urlsplit(namespace)
+    parts = split_url(namespace)
     try:
         return parts.hostname, parts.port
     except ValueError:  # not a port number

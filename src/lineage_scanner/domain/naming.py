@@ -14,7 +14,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Final
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from lineage_scanner.domain.cloud import engine_table, from_arn, from_sqs_url, is_arn
 from lineage_scanner.domain.models import Dataset, DatasetKind
@@ -137,6 +137,17 @@ def normalize_path(value: str) -> str | None:
     return normalized if is_absolute or not normalized.startswith("/") else normalized[1:]
 
 
+def split_url(url: str) -> SplitResult:
+    """``urlsplit`` for addresses with code in them, where brackets are no IPv6 host (``{apis[0].port}``)."""
+    try:
+        return urlsplit(url)
+    except ValueError:
+        scheme, _, rest = url.partition("://")
+        location = re.split(r"[?#]", rest, maxsplit=1)[0]
+        netloc, slash, path = location.replace("[", ".").replace("]", "").partition("/")
+        return SplitResult(scheme.lower(), netloc, slash + path, "", "")
+
+
 def templatize_url_path(path: str) -> str:
     """Replace ids in URL paths so ``/users/42`` and ``/users/7`` merge."""
     segments = []
@@ -229,7 +240,7 @@ class DatasetResolver:
         return Dataset(f"{canonical}://{bucket}", key.rstrip("/") or "/", DatasetKind.OBJECT_STORE)
 
     def _api(self, scheme: str, rest: str) -> Dataset | None:
-        parts = urlsplit(f"{scheme}://{rest}")
+        parts = split_url(f"{scheme}://{rest}")
         host = parts.netloc.rsplit("@", 1)[-1].lower()
         if not host:
             return None

@@ -44,6 +44,7 @@ _FAKE_AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built at runtime so secret scanne
         ("gs://bucket/path/file.parquet", "gs://bucket/path/file.parquet", "object_store"),
         ("abfss://raw@acct.dfs.core.windows.net/x", "abfss://raw@acct.dfs.core.windows.net/x", "object_store"),
         ("https://API.vendor.com/v1/users/42/orders?x=1", "https://api.vendor.com/v1/users/{id}/orders", "api"),
+        ("http://localhost:{apis[0].port}/items/7?x=[1]", "http://localhost:{apis.0.port}/items/{id}", "api"),
         ("kafka://broker:9092/ticks", "kafka://broker:9092/ticks", "stream"),
         ("file:///tmp/a.csv", "file:///tmp/a.csv", "file"),
     ],

@@ -752,7 +752,10 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   the tables it queries itself or through functions of its module, not through services of other modules, nor through
   Prisma, Sequelize, TypeORM or Mongoose. Paths given as regular expressions, routes registered in loops or by functions
   of the code base (NodeBB's `setupPageRoute(app, path, ...)`), and what middleware reads are not followed; a prefix only
-  the running program knows is left out. Fastify, Koa and NestJS routes are listed as they are declared.
+  the running program knows is left out. A framework of the code base's own over Express (Unleash's `Controller` with
+  `this.route({ method, path, handler })`) is not followed. Fastify, Koa and NestJS routes are listed as they are declared.
+- A number in a path is an id (`/users/42` is `/users/{id}`), also where it is a version: `/api/2014/classes` and
+  `/api/2024/classes` are one endpoint.
 - Which column is which field of an API is told by their names (`group_name` is the `name` of `groups`), where data flow
   says that rows reach the endpoint. A field computed or renamed in code has no column, and an update whose handler
   loads its row through a helper that says nothing of its model (no `-> Check` annotation) is taken to change the table

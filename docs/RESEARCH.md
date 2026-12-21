@@ -1235,7 +1235,10 @@ actual, uptime-kuma, cypress-realworld-app, 5e-srd-api, express, mealie, redash,
 ol-data-platform, dbt_shopify, terraform-google-bigquery, mall, memos, eShop and monica. That found what the five above had not:
 one identity for all routers a factory makes (1,092 routes of 5e-srd-api instead of 136), an evaluation of parameters given
 to each other that did not end (actual), and, in 0.4.0 already, 14 files lost to errors inside sqlglot or to a Dagster
-asset with an unknown key, and an order of columns that changed with every run. Registrations counted with a regular
+asset with an unknown key, two files of directus lost to an address with an index in it (`${apis[0].port}`), and an order
+of columns that changed with every run. All output files of the 23 repositories are now the same without a cache, with
+one and with another hash seed. Of the 136 routes of 5e-srd-api 90 are listed: `/api/2014` and `/api/2024` are both
+`/api/{id}`, as a number in a path is an id. Registrations counted with a regular
 expression in the files that name Express are all explained: 68 of actual, 38 of uptime-kuma, 34 of
 cypress-realworld-app, 273 of directus, 180 of Flowise; NodeBB's two missing ones are in a loop. Unleash wraps Express in
 a `Controller` with a `route({ method, path, handler })` of its own, which is not followed.
