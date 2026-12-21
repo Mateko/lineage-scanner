@@ -401,3 +401,55 @@ def test_long_chains_and_large_recursive_rings(tmp_path: Path) -> None:
         ("warehouse://deep", "file://out/deep.parquet"),
         ("file://ring_seed.csv", "file://out/ring.csv"),
     }
+
+
+def test_the_graph_knows_what_a_module_calls_of_others(tmp_path: Path) -> None:
+    files = {
+        "etl/lake.py": LAKE,
+        "etl/__init__.py": "from etl.lake import load_prices",
+        "etl/schema.py": """
+            class Mutation:
+                @classmethod
+                def field(cls):
+                    return cls
+        """,
+        "jobs/__init__.py": "",
+        "jobs/daily.py": """
+            import etl
+            from etl.schema import Mutation
+
+
+            def run(df):
+                Mutation.field()  # a method its class has
+                return etl.load_prices()  # re-exported by the package
+        """,
+        "jobs/weekly.py": """
+            from etl.lake import Lake
+
+
+            def run():
+                return Lake()
+        """,
+        "jobs/hourly.py": """
+            from etl.schema import Mutation
+
+
+            class Hourly(Mutation):
+                pass
+
+
+            def run():
+                Hourly.field()  # a method it inherits
+        """,
+    }
+    graph = _scan(tmp_path, files).graph
+    daily, hourly = (
+        next(j.id for j in graph.jobs.values() if j.name == f"jobs/{name}.py") for name in ("daily", "hourly")
+    )
+    assert graph.uses[daily] == ("etl.lake.load_prices", "etl.schema.Mutation.field"), "through etl/__init__.py"
+    assert graph.calls[daily] == ("etl.lake.load_prices",), "field() does nothing with data"
+    assert hourly not in graph.calls and hourly not in graph.uses, "a class of its own module, run as it is"
+    weekly = next(j.id for j in graph.jobs.values() if j.name == "jobs/weekly.py")
+    assert graph.uses[weekly] == ("etl.lake.Lake",) and weekly not in graph.calls, (
+        "it creates a class, calls none of it"
+    )

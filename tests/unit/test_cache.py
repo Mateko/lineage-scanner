@@ -339,3 +339,54 @@ def test_cli_reports_cache_reuse(tmp_path: Path) -> None:
     outcome = CliRunner().invoke(app, arguments)
     assert outcome.exit_code == 0, outcome.output
     assert "5 reused / 0 extracted, schemas reused" in outcome.output
+
+
+SHOP = {
+    "shop/__init__.py": "",
+    "shop/models.py": """
+        from django.db import models
+
+
+        class Check(models.Model):
+            name = models.CharField(max_length=80)
+
+
+        class Order(models.Model):
+            name = models.CharField(max_length=80)
+    """,
+    "shop/lookup.py": """
+        from django.shortcuts import get_object_or_404
+
+        from shop.models import Check, Order
+
+
+        def find(code) -> Check:
+            return get_object_or_404(Check, pk=code)
+    """,
+    "shop/views.py": """
+        from django.http import JsonResponse
+
+        from shop.lookup import find
+
+
+        def rename(request, code):
+            row = find(code)
+            row.name = request.POST["name"]
+            row.save()
+            return JsonResponse({})
+    """,
+}
+
+
+def test_the_rows_a_helper_returns_are_a_fact_its_callers_depend_on(tmp_path: Path) -> None:
+    root, cache = tmp_path / "repo", tmp_path / "cache"
+    _write(root, SHOP)
+
+    def updated(result: ScanResult) -> set[str]:
+        return {a.dataset.name for a in result.graph.accesses if a.attributes.get("statement") == "UPDATE"}
+
+    assert updated(_scan(root, cache)) == {"shop_check"}
+    _write(root, {"shop/lookup.py": SHOP["shop/lookup.py"].replace("-> Check", "-> Order")})
+    result = _scan(root, cache)
+    assert updated(result) == {"shop_order"}, "the view is read again: what find() returns changed"
+    assert _graph(result) == _graph(Scanner(ScanConfig(load_plugins=False)).scan(root))

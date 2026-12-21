@@ -214,6 +214,7 @@ class _Run:
             for param in function.params:
                 state.variables[param] = frozenset({_Param(scope, param)})
         handlers = self._application.handlers.get(scope, ())
+        served = frozenset(handler.endpoint for handler in handlers)  # a request is answered by its own response
         for handler in handlers:
             for name in handler.inputs:
                 state.variables[name] = state.variables.get(name, _EMPTY) | {handler.endpoint}
@@ -231,7 +232,7 @@ class _Run:
                 self._summaries[scope].returns |= returned
                 for handler in handlers:
                     if handler.response is not None:
-                        self._record_write(handler.response, returned - {handler.endpoint}, scope)
+                        self._record_write(handler.response, returned - served, scope)
 
     def _on_call(self, call: CallSite, scope: str, state: _ScopeState, function: FunctionDef | None) -> None:
         if call.id in self._application.queries:

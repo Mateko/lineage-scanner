@@ -139,7 +139,8 @@ class CodeModel:
     dags: tuple[Dag, ...] = ()
     """Airflow DAGs defined by the module (Python frontend)."""
     entry_point: bool = False
-    """The module runs when it is executed (``if __name__ == "__main__"``, Python frontend)."""
+    """The module runs by itself (``if __name__ == "__main__"``, a command of Django's ``manage.py``; Python
+    frontend)."""
 
     def events(self) -> list[Event]:
         merged: list[Event] = [*self.calls, *self.assignments, *self.returns]

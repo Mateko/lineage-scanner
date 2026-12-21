@@ -289,6 +289,32 @@ def test_a_resource_in_the_scope_of_another_is_an_api_of_its_own_where_paths_go_
     }, "an action stays with its resource; a URL of placeholders and a host for examples are no API"
 
 
+def test_what_is_done_to_an_item_stays_with_its_resource_whichever_module_serves_it() -> None:
+    api, pages = Job("proj", "app/api.py", "python"), Job("proj", "app/pages.py", "python")
+    slack, members = Job("proj", "app/slack.py", "python"), Job("proj", "app/members.py", "python")
+    served = [
+        (api, "checks", "checks"), (pages, "checks/{code}/remove", "remove"), (pages, "checks/{code}/name", "name"),
+        (api, "projects", "projects"), (slack, "projects/{code}/add_slack", "add_slack"),
+        (members, "projects/{code}/members", "members"), (pages, "integrations/{code}/verify/{token}", "verify"),
+        (pages, "integrations", "integrations"),
+    ]  # fmt: skip
+    accesses = [
+        _access(Dataset("endpoint", path, DatasetKind.API), AccessMode.REFERENCE, job, http_method="GET",
+                role="server", scope=scope)
+        for job, path, scope in served
+    ]  # fmt: skip
+    results = [ExtractionResult(job.name, "python", [job], [a for a in accesses if a.job == job]) for job in
+               (api, pages, slack, members)]  # fmt: skip
+    document = entitix_document(_graph(*results), CONTEXT)
+    endpoints = {e["name"]: e["description"].partition(", found by")[0] for e in document["entities"]}
+    assert endpoints == {
+        "checks API": "The API of the code base, endpoints /checks, /checks/{code}/name, /checks/{code}/remove",
+        "integrations API": "The API of the code base, endpoints /integrations, /integrations/{code}/verify/{token}",
+        "members API": "The API of the code base, endpoint /projects/{code}/members",
+        "projects API": "The API of the code base, endpoints /projects, /projects/{code}/add_slack",
+    }, "an action or a part of an item is no resource; rows another module serves are"
+
+
 _HANDLERS = ("list_users", "update_user", "delete_user", "ping")  # in the order of the module
 
 
@@ -301,6 +327,8 @@ def _served(path: str, scope: str, method: str, job: Job) -> Access:
 def test_where_the_code_base_serves_an_api_its_processes_are_what_the_requests_do() -> None:
     client, server = Job("proj", "ui/api.ts", "typescript"), Job("proj", "app/api/users.py", "python")
     service, worker = Job("proj", "app/mail.py", "python"), Job("proj", "app/worker.py", "python", entry_point=True)
+    resolver = Job("proj", "app/graphql.py", "python")  # no handler calls it: it handles requests of its own
+    store = Job("proj", "app/store.py", "python")  # lends a function to the worker
     migration = Job("proj", "db.a1", "python", "db/versions/a1.py", parent="db")
     migrations = Job("proj", "db", "python", "db/versions/a1.py", title="Database migrations")
     users, logs = (Dataset("warehouse", name, DatasetKind.TABLE) for name in ("users", "logs"))
@@ -316,6 +344,9 @@ def test_where_the_code_base_serves_an_api_its_processes_are_what_the_requests_d
         _access(logs, AccessMode.WRITE, server, scope="delete_user", statement="INSERT"),
         _access(users, AccessMode.READ, service),
         _access(users, AccessMode.READ, worker, columns="email"),
+        _access(users, AccessMode.WRITE, resolver, statement="UPDATE", columns="email"),
+        _access(users, AccessMode.READ, store, columns="email", scope="emails"),
+        _access(users, AccessMode.WRITE, store, statement="UPDATE", columns="email", scope="purge"),
         _access(users, AccessMode.WRITE, migration, statement="UPDATE"),
     ]
     name = ColumnMapping("name", "name")
@@ -325,17 +356,24 @@ def test_where_the_code_base_serves_an_api_its_processes_are_what_the_requests_d
         replace(_flow(item, logs, server), scope="update_user"),  # a log of the change
         replace(_flow(users, every, server), scope="list_users", columns=(name, ColumnMapping("total", "id"))),
     ]
-    jobs = [client, server, service, worker, migrations, migration]
+    jobs = [client, server, service, worker, resolver, store, migrations, migration]
     fields = (SchemaField("id", "integer", False), SchemaField("name", "string", False), SchemaField("total"))
     graph = _graph(ExtractionResult("x", "python", jobs, accesses, flows)).with_schemas([
         DatasetSchema(users, (SchemaField("id", "INTEGER", False, True), SchemaField("name"), SchemaField("email"))),
         DatasetSchema(every, fields),
     ])  # fmt: skip
+    graph = replace(
+        graph,
+        uses={server.id: ("app.mail.Mailer",), resolver.id: ("app.mail.send",)},  # what the handlers create or call
+        calls={worker.id: ("app.store.emails",)},  # a function of app/store.py: what it does, the worker does
+    )
     document = entitix_document(graph, CONTEXT)
     assert {p["name"]: [s["name"] for s in p["steps"]] for p in document["processes"]} == {
         "Manage users · proj": ["List users", "Update user", "Delete user"],
+        "Graphql · proj": ["graphql.py"],
+        "Store · proj": ["Purge"],
         "Worker · proj": ["worker.py"],
-    }, "no client, no module that lends functions, no migration, no request that touches no data"
+    }, "no client, no module or function that is lent, no migration, no request that touches no data"
     imported = import_document(document)
     assert imported.errors == [] and not imported.skipped
     by_step = {

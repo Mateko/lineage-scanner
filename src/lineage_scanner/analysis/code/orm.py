@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Final
 
-from lineage_scanner.analysis.code.application import OrmModel
+from lineage_scanner.analysis.code.application import OrmModel, Returned
 from lineage_scanner.analysis.code.model import Argument, Assignment, CallSite, CodeModel, Return
 from lineage_scanner.domain.linkage import DJANGO_DETECTOR, ORM_DETECTOR
 from lineage_scanner.domain.models import (
@@ -130,6 +130,15 @@ class _Rows:
         return self.read is None or self.read.whole
 
 
+@dataclass(frozen=True, slots=True)
+class View:
+    """What ``self`` serves in a method of a view of Django: the view's model, and the columns ``self.get_object()``
+    looks its row up by (Django REST framework's ``lookup_field``)."""
+
+    model: OrmModel
+    lookup: tuple[str, ...]
+
+
 @dataclass(slots=True)
 class OrmUses:
     """The accesses of a module through its models, and how taint passes through its queries."""
@@ -155,8 +164,18 @@ class OrmInterpreter:
         path: str,
         resolver: DatasetResolver,
         model_of: Callable[[str], OrmModel | None],
+        views: Mapping[str, View] | None = None,
+        returned_of: Callable[[str], Returned | None] | None = None,
+        generic: frozenset[str] = frozenset(),
     ) -> None:
         self._code = code
+        self._views = views or {}
+        """Methods of views (``ItemViewSet.archive``) -> what ``self`` serves in them."""
+        self._returned_of = returned_of
+        self._generic = generic
+        """Classes of views whose queries a framework runs (Django REST framework's ``list`` of ``queryset``)."""
+        self._bound = {next(iter(a.inputs)) for a in code.assignments if len(a.inputs) == 1}
+        """Calls whose result is assigned to a name: those that may return a row."""
         self._job = job
         self._path = path
         self._resolver = resolver
@@ -170,9 +189,11 @@ class OrmInterpreter:
         self._reads: dict[tuple[str, int, int], _Read] = {}  # by table and position: a chain is one expression
         self._targets: dict[str, OrmModel | None] = {}
         self._keyed: set[int] = set()  # calls of Django's ORM: a row given to them is its key
+        self._functions: set[str] = set()
         self.uses = OrmUses()
 
     def run(self) -> OrmUses:
+        self._functions = {"", *(f.scope for f in self._code.functions)}  # "": the module, run as it is imported
         for function in self._code.functions:
             for parameter, annotation in function.annotations:
                 models = (self._model(name) for name in _IDENTIFIER.findall(annotation))
@@ -227,8 +248,10 @@ class OrmInterpreter:
             read.escapes = True
 
     def _finish(self, read: _Read) -> None:
-        """The access of a query, once every use of it is known."""
-        if read.executed:
+        """The access of a query, once every use of it is known (a Django query of the body of a view whose actions
+        the framework does, ``queryset = Check.objects.all()``, is lazy: those actions run it, as their routes say)."""
+        lazy = read.call.scope in self._generic and read.call.scope not in self._functions
+        if read.executed or (read.model.framework is Framework.DJANGO and lazy):
             return
         used = () if read.whole and read.escapes else tuple(read.columns or read.condition) or read.model.key
         self._record(read.call, read.model, "SELECT", used, tuple(read.condition))
@@ -246,6 +269,10 @@ class OrmInterpreter:
         if model is not None:  # Item.model_validate(item_in, update={"owner_id": ...}): a new row from data
             self._record(call, model, "INSERT")
             self._calls[call.id] = _Rows(model, new=True)
+            return
+        returned = self._returned(call)
+        if returned is not None:  # check = get_check(request, code): the row a function of the code base returns
+            self._calls[call.id] = _Rows(returned.model, one=True, pair=returned.first)
             return
         if self._django_start(call, head, method):
             self.uses.explained.add(call.id)
@@ -459,7 +486,11 @@ class OrmInterpreter:
 
     # ------------------------------------------------------------- Django
     def _django_start(self, call: CallSite, head: str, method: str) -> bool:
-        """``Check.objects.<method>``, ``check.ping_set.<method>``, ``get_object_or_404(Check, ...)``."""
+        """``Check.objects.<method>``, ``check.ping_set.<method>``, ``get_object_or_404(Check, ...)``, a query of the
+        view in a method of a view."""
+        view = self._views.get(call.scope)
+        if view is not None and self._view_query(call, head, method, view):
+            return True
         owner, _, attribute = head.rpartition(".")
         model = self._model(owner) if owner and "()" not in owner else None
         if model is not None and model.framework is Framework.DJANGO:
@@ -486,6 +517,31 @@ class OrmInterpreter:
             self._django(call, "get" if method != "get_list_or_404" else "filter", found, None)
             return True
         return False
+
+    def _returned(self, call: CallSite) -> Returned | None:
+        """The row a call of a function of the code base returns, as the function's annotation says."""
+        if self._returned_of is None or call.id not in self._bound or call.via_attribute:
+            return None
+        if not _IDENTIFIER.fullmatch(call.callee):
+            return None
+        return self._returned_of(self._code.imports.get(call.callee, call.callee))
+
+    def _view_query(self, call: CallSite, head: str, method: str, view: View) -> bool:
+        """``self.get_queryset()`` and ``self.queryset``: a query of the view's model, as its manager's would be;
+        ``self.get_object()``: the row of it the request names; ``self.filter_queryset(query)``: that query."""
+        if head == "self.queryset" or (head == "self" and method == "get_queryset"):
+            self._django(call, "all" if head == "self" else method, _Rows(view.model), None)
+            return True
+        if head == "self" and method == "get_object":
+            self._django(call, "get", _Rows(view.model, condition=view.lookup), None)
+            return True
+        rows = self._argument_rows(call) if head == "self" and method == "filter_queryset" else None
+        if rows is None or rows.model is not view.model:
+            return False
+        first = call.arguments[0]
+        self.uses.queries[call.id] = next(iter(first.inputs)) if first.inputs else first.expression.strip()
+        self._calls[call.id] = rows
+        return True
 
     def _related(self, model: OrmModel, attribute: str) -> _Rows | None:
         """The rows of another model a row reaches by ``attribute`` (``check.ping_set``, ``order.tags``)."""

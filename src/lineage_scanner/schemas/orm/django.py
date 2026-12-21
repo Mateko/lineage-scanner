@@ -180,6 +180,7 @@ class Site(models.Model):
 """,
 }
 """The models of ``django.contrib`` code bases use, as Django 6 declares them (their auto fields are ``AutoField``)."""
+_SETTINGS: Final = ("AUTH_USER_MODEL", "DEFAULT_AUTO_FIELD", "ROOT_URLCONF")
 _SWAPPED: Final = "django.contrib.auth.models.User"
 DJANGO_HINT: Final = (
     r"from\s+django\.db\s+import\s[^\n]*\bmodels\b|import\s+django\.db\.models\b|django\.contrib\.\w+\.models"
@@ -212,6 +213,8 @@ class DjangoSettings:
     """App package -> the ``default_auto_field`` of its configuration."""
     installed: Mapping[str, str] = field(default_factory=dict)
     """The apps of ``django.contrib`` the settings name (``django.contrib.auth``) -> the file of those settings."""
+    root_urlconf: str = ""
+    """``ROOT_URLCONF``: the module whose ``urlpatterns`` route the project's requests."""
 
     @classmethod
     def of(cls, modules: Iterable[PythonModule]) -> DjangoSettings:
@@ -228,7 +231,7 @@ class DjangoSettings:
             for statement in module.tree.body:
                 if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                     target = statement.targets[0]
-                    if isinstance(target, ast.Name) and target.id in ("AUTH_USER_MODEL", "DEFAULT_AUTO_FIELD"):
+                    if isinstance(target, ast.Name) and target.id in _SETTINGS:
                         found.setdefault(target.id, string(statement.value))
                 elif isinstance(statement, ast.ClassDef) and any(last(b) == "AppConfig" for b in statement.bases):
                     name = string(assigned(statement.body, "name"))
@@ -239,7 +242,7 @@ class DjangoSettings:
                             auto_fields[name] = auto.rpartition(".")[2]
         user = found.get("AUTH_USER_MODEL") or "auth.User"
         auto = (found.get("DEFAULT_AUTO_FIELD") or "BigAutoField").rpartition(".")[2]
-        return cls(user, auto, labels, auto_fields, installed)
+        return cls(user, auto, labels, auto_fields, installed, found.get("ROOT_URLCONF", ""))
 
 
 @dataclass(slots=True)

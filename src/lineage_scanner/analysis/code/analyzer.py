@@ -17,29 +17,34 @@ between steps 3 and 4: an endpoint is written with what its handler returns, and
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Final
 
-from lineage_scanner.analysis.code.application import ApplicationFacts, Route
+from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel
 from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
 from lineage_scanner.analysis.code.dataflow import ApplicationContext, DataflowAnalyzer, Handler, LinkContext
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
 from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
 from lineage_scanner.analysis.code.orchestration import attribute_tasks
-from lineage_scanner.analysis.code.orm import OrmInterpreter, OrmUses
+from lineage_scanner.analysis.code.orm import OrmInterpreter, OrmUses, View
+from lineage_scanner.analysis.code.route import Route, Save
 from lineage_scanner.analysis.code.rules.engine import ResolvedTarget, RuleEngine, RuleMatch
 from lineage_scanner.analysis.code.rules.model import AssignmentRule, ModeStrategy
 from lineage_scanner.analysis.sql.detection import looks_like_sql
 from lineage_scanner.analysis.sql.mapper import SqlContext, SqlFindings, SqlLineageMapper
-from lineage_scanner.domain.linkage import TemplateAccess, placeholders
+from lineage_scanner.domain.linkage import DJANGO_DETECTOR, TemplateAccess, placeholders
 from lineage_scanner.domain.models import (
+    COLUMNS_ATTRIBUTE,
+    CONDITION_ATTRIBUTE,
     PARAMETERS_ATTRIBUTE,
     SERVER_ROLE,
     SUMMARY_ATTRIBUTE,
     Access,
     AccessMode,
+    ColumnMapping,
     Confidence,
     Dataset,
     DatasetKind,
@@ -47,6 +52,7 @@ from lineage_scanner.domain.models import (
     ExtractionResult,
     Flow,
     Job,
+    SchemaField,
     SourceLocation,
     freeze_attributes,
 )
@@ -54,6 +60,10 @@ from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
 
 ROUTE_DETECTOR: Final = "web.route"
+GENERIC_VIEW_DETECTOR: Final = "django.view"
+"""Flows a framework makes: of the actions it handles for a view of a model (Django REST framework's
+``ModelViewSet``), and of the rows forms and serializers save."""
+_PATH_PARAMETER: Final = re.compile(r"\{(\w+)\}")
 _ANSWERING: Final = frozenset({"GET", "HEAD"})
 """Methods whose response is data - and ``POST``, where the handler changes nothing (a search). What a change returns
 acknowledges it."""
@@ -156,7 +166,14 @@ class CodeAnalyzer:
         if facts is None or model.language != "python":
             return OrmUses()
         module = module_name(path)
-        return OrmInterpreter(model, job, path, self._resolver, lambda name: facts.model(name, module)).run()
+        views = _views(model, facts, module) if any(f.class_name for f in model.functions) else {}
+        generic = frozenset(
+            r.function.removeprefix(f"{module}.").rpartition(".")[0] for r in facts.routes(module) if r.statement
+        )
+        return OrmInterpreter(
+            model, job, path, self._resolver, lambda name: facts.model(name, module), views,
+            lambda name: facts.returned(name, module), generic,
+        ).run()  # fmt: skip
 
     def _application_context(
         self, model: CodeModel, job: Job, path: str, orm: OrmUses, result: ExtractionResult
@@ -172,6 +189,9 @@ class CodeAnalyzer:
         changing.update(a.attributes["scope"] for a in orm.accesses if a.mode.writes)
         for route in facts.routes(module):
             function = functions.get(route.function)
+            if function is None and route.model:
+                self._generic_action(route, facts.model(route.model, module), job, path, result)
+                continue
             endpoint = self._resolver.resolve(route.path, DatasetKind.API) if function is not None else None
             if function is None or endpoint is None:
                 continue
@@ -179,10 +199,61 @@ class CodeAnalyzer:
             result.accesses.extend(served)
             if route.fields:
                 result.schemas.append(DatasetSchema(endpoint, route.fields, path, ROUTE_DETECTOR))
+            for save in route.saves:
+                self._saved(save, endpoint, facts.model(save.model, module), function.scope, job, path, result)
+                changing.add(function.scope)
+            if route.statement and route.model:  # super().list(...): what the framework does, for the route's view
+                located = replace(route, line=function.line)
+                self._generic_action(located, facts.model(route.model, module), job, path, result, served=True)
+                changing.update({function.scope} if route.statement != "SELECT" else ())
             answering = _ANSWERING if function.scope in changing else _ANSWERING | {"POST"}
             response = next((a for a in served if a.attributes["http_method"] in answering), None)
             handlers[function.scope].append(Handler(endpoint, frozenset(route.inputs), response))
         return ApplicationContext(handlers, orm.assignments, orm.queries)
+
+    def _generic_action(
+        self,
+        route: Route,
+        model: OrmModel | None,
+        job: Job,
+        path: str,
+        result: ExtractionResult,
+        *,
+        served: bool = False,
+    ) -> None:
+        """An action of a view the framework handles (Django REST framework's ``list``): its endpoint, what it runs on
+        the view's model, and the flow between them - from the table to what it returns, or from what it is sent
+        (``served``: a method of the code base that runs the action serves the endpoint)."""
+        endpoint = self._resolver.resolve(route.path, DatasetKind.API)
+        table = self._resolver.table(model.table) if model is not None else None
+        if endpoint is None or model is None or table is None:
+            return
+        scope = route.function.removeprefix(f"{route.module}.")
+        location = SourceLocation(path, route.line)
+        if not served:
+            action = FunctionDef(scope, scope.rpartition(".")[2], line=route.line)
+            result.accesses.extend(_served(endpoint, method, action, job, path, route) for method in route.methods)
+            if route.fields:
+                result.schemas.append(DatasetSchema(endpoint, route.fields, path, ROUTE_DETECTOR))
+        statement = route.statement
+        sent = route.response if statement == "SELECT" else route.request if statement in ("INSERT", "UPDATE") else ()
+        condition = tuple(
+            dict.fromkeys(c for f in route.parameters if (c := model.column(f.name) or _key(f.name, model)) is not None)
+        )
+        copy = _Copy(endpoint, table, model, statement, sent, condition)
+        copy.record(job, location, scope, route.function.rpartition(".")[2], result)
+
+    def _saved(
+        self, save: Save, endpoint: Dataset, model: OrmModel | None, scope: str, job: Job, path: str,
+        result: ExtractionResult,
+    ) -> None:  # fmt: skip
+        """A row a handler saves through a form or a serializer, from the fields it is filled with."""
+        table = self._resolver.table(model.table) if model is not None else None
+        if model is None or table is None:
+            return
+        condition = model.key if save.statement == "UPDATE" else ()
+        copy = _Copy(endpoint, table, model, save.statement, save.fields, condition)
+        copy.record(job, SourceLocation(path, save.line), scope, "save", result)
 
     def _module_of(self, model: CodeModel, path: str) -> str | None:
         """Module name when cross-module linking applies (Python files of an indexed project)."""
@@ -447,6 +518,72 @@ def _served(endpoint: Dataset, method: str, function: FunctionDef, job: Job, pat
             }
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _Copy:
+    """What a framework copies between an endpoint and the table of a model: the rows a generic action reads,
+    inserts, updates or deletes, or those a form or a serializer saves - field by field, each the column of its name
+    (``product`` is ``product_id``)."""
+
+    endpoint: Dataset
+    table: Dataset
+    model: OrmModel
+    statement: str
+    fields: tuple[SchemaField, ...]
+    """What the endpoint returns (``SELECT``), or what it is sent."""
+    condition: tuple[str, ...]
+
+    def record(self, job: Job, location: SourceLocation, scope: str, action: str, result: ExtractionResult) -> None:
+        reads = self.statement == "SELECT"
+        pairs = {c: f.name for f in self.fields if (c := self.model.column(f.name)) is not None}
+        columns = ("*",) if self.statement == "DELETE" else tuple(pairs)
+        named = self.model.name.rpartition(".")[2]
+        attributes = {"scope": scope, "statement": self.statement, "model": named}
+        if columns:
+            attributes[COLUMNS_ATTRIBUTE] = ",".join(columns)
+        if self.condition:
+            attributes[CONDITION_ATTRIBUTE] = ",".join(self.condition)
+        mode = AccessMode.READ if reads else AccessMode.WRITE
+        result.accesses.append(Access(
+            self.table, mode, job, location, DJANGO_DETECTOR, Confidence.HIGH, evidence(f"{named}: {action}"),
+            freeze_attributes(attributes),
+        ))  # fmt: skip
+        if pairs:
+            source, target = (self.table, self.endpoint) if reads else (self.endpoint, self.table)
+            mapped = tuple(ColumnMapping(f, c) if reads else ColumnMapping(c, f) for c, f in pairs.items())
+            result.flows.append(Flow(
+                source, target, job, location, GENERIC_VIEW_DETECTOR, Confidence.HIGH, mapped, scope,
+            ))  # fmt: skip
+
+
+def _key(name: str, model: OrmModel) -> str | None:
+    """The column a path parameter of a generic action names: ``pk`` is the model's key."""
+    return model.key[0] if name == "pk" and model.key else None
+
+
+def _views(code: CodeModel, facts: ApplicationFacts, module: str) -> dict[str, View]:
+    """The methods of the module's views of Django -> the model of their view, and the columns ``self.get_object()``
+    looks a row up by: those the last parameter of the method's route names, else the key. A class whose routes are
+    of several models (a base of views) is the view of none."""
+    models: dict[str, set[str]] = defaultdict(set)
+    lookups: dict[str, set[str]] = defaultdict(set)
+    for route in facts.routes(module):
+        if route.model:
+            scope = route.function.removeprefix(f"{module}.")
+            models[scope.rpartition(".")[0]].add(route.model)
+            lookups[scope].add((_PATH_PARAMETER.findall(route.path) or [""])[-1])
+    found: dict[str, View] = {}
+    for function in code.functions:
+        names = models.get(function.class_name or "", set())
+        model = facts.model(next(iter(names)), module) if function.is_method and len(names) == 1 else None
+        if model is None:
+            continue
+        given = lookups.get(function.scope, set())
+        parameter = given.pop() if len(given) == 1 else ""
+        named = (model.column(parameter) or _key(parameter, model)) if parameter else None
+        found[function.scope] = View(model, (named,) if named else model.key)
+    return found
 
 
 def _transfer_flows(accesses: list[Access]) -> list[Flow]:

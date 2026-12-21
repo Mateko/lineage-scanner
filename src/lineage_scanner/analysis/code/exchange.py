@@ -27,8 +27,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final
 
-from lineage_scanner.analysis.code.application import Route
 from lineage_scanner.analysis.code.modules import module_name
+from lineage_scanner.analysis.code.route import Route
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import (
     SERVER_ROLE,
@@ -81,14 +81,16 @@ def with_exchanged_columns(graph: LineageGraph, routes: RoutesOf) -> LineageGrap
 
 
 def _with_columns(graph: LineageGraph, routes: RoutesOf) -> LineageGraph:
-    handlers: dict[tuple[str, str], list[int]] = defaultdict(list)
+    handlers: dict[tuple[str, str, str], list[int]] = defaultdict(list)  # a handler of two paths: each its own
     for index, flow in enumerate(graph.flows):
-        if not flow.columns and _ends(flow) is not None and flow.scope and flow.job.source_path.endswith(".py"):
-            handlers[(flow.job.source_path, flow.scope)].append(index)
+        ends = _ends(flow)
+        if not flow.columns and ends is not None and flow.scope and flow.job.source_path.endswith(".py"):
+            endpoint = flow.target if ends == "response" else flow.source
+            handlers[(flow.job.source_path, flow.scope, endpoint.id)].append(index)
     if not handlers:
         return graph
     flows = list(graph.flows)
-    for (path, scope), indices in handlers.items():
+    for (path, scope, _), indices in handlers.items():
         module = module_name(path)
         route = next((r for r in routes(module) if r.function == f"{module}.{scope}"), None)
         if route is None:

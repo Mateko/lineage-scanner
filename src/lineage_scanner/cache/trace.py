@@ -19,9 +19,10 @@ import hashlib
 from collections.abc import Iterable
 from typing import Final
 
-from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel, Route, application_digest
+from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel, Returned, application_digest
 from lineage_scanner.analysis.code.dagster_io import AssetStorage, DagsterStorage, storage_digest
 from lineage_scanner.analysis.code.modules import ModuleResolver
+from lineage_scanner.analysis.code.route import Route
 from lineage_scanner.analysis.iac.terraform import ModuleInstance, TerraformSymbols, Value
 from lineage_scanner.analysis.iac.terraform import digest as value_digest
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaLookup
@@ -36,6 +37,7 @@ LISTING: Final = "listing"
 DAGSTER: Final = "dagster"
 MODEL: Final = "orm-model"
 ROUTES: Final = "routes"
+RETURNS: Final = "returned-row"
 
 type Trace = tuple[tuple[str, str, str], ...]
 """``(fact, query, answer digest)`` triples, sorted."""
@@ -155,7 +157,8 @@ class TracedDagster:
 
 
 class TracedApplication:
-    """:class:`ApplicationFacts` that record every model and the routes of every module they are asked about."""
+    """:class:`ApplicationFacts` that record every model, the routes of every module and the row of every function
+    they are asked about."""
 
     __slots__ = ("_application", "_recorder")
 
@@ -171,6 +174,11 @@ class TracedApplication:
     def routes(self, module: str) -> tuple[Route, ...]:
         found = self._application.routes(module)
         self._recorder.record(ROUTES, module, application_digest(found))
+        return found
+
+    def returned(self, function: str, importer: str) -> Returned | None:
+        found = self._application.returned(function, importer)
+        self._recorder.record(RETURNS, _module_query(function, importer), application_digest(found))
         return found
 
 
@@ -219,6 +227,9 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
         return application_digest(facts.application.model(name, importer))
     if fact == ROUTES and facts.application is not None:
         return application_digest(facts.application.routes(query))
+    if fact == RETURNS and facts.application is not None:
+        function, _, importer = query.partition("\x00")
+        return application_digest(facts.application.returned(function, importer))
     files = facts.files or facts.terraform
     if fact == FILE and files is not None:
         return _text_digest(files.read(query))

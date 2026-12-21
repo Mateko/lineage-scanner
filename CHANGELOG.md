@@ -21,8 +21,33 @@
   `get_object_or_404(...)`, `get_or_create`, `update`, `delete`, `bulk_create`, `check.save(update_fields=[...])`,
   related managers (`check.ping_set.create(...)`, `order.tags.add(tag)`), and `self` in the methods of a model. A lookup
   through a relation reads the table it joins; a row given to a query is a use of its key.
+- Django's routes, read from its URLconfs as Django resolves them from `ROOT_URLCONF`: `path`, `re_path`, `include` of
+  a module, a list or a router's `urls`, names relative to the folder of `manage.py`, a prefix from the settings
+  (`BASE_PATH`) as empty. Function views (the methods of `require_POST`, `api_view` and of what their body tells apart),
+  class-based views, the generic views of Django and Django REST framework with the methods they handle, and the
+  viewsets of its routers with their list and detail routes, `lookup_field` and `@action`s are endpoints the code base
+  serves (`role=server`): NetBox has 932 routes, its REST API with the paths Django serves (`/api/dcim/sites/{id}`).
+- What the framework does for a route reads or writes the view's model (detector `django.view`): `list`, `retrieve`,
+  `create`, `update`, `destroy` and `ListView` ... `DeleteView`, with the fields of the view's serializer (`fields`,
+  `"__all__"` in DRF's order, `exclude`, read- and write-only fields) or form (`form_class`, `fields`) as the endpoint's
+  attributes and their columns (`product_id>product`); also where a method all views share ends in `super().list(...)`.
+- What Django's views are sent: the forms and serializers they fill from the request, the keys they read of
+  `request.POST`, `request.data` and `request.GET`, the Pydantic models they validate and what the functions they hand
+  the request to read; `form.save()`, `serializer.save()` and `perform_create` insert or update the rows of their
+  model. In a view's methods `self.get_object()` reads a row by the route's lookup and `self.get_queryset()` the table.
+- A function annotated to return rows of a model (`-> Check`, `Check | None`, `tuple[Check, bool]`) returns rows of
+  it: what its callers set and save is an update of that table, not a guess of the resource's (20 updates of the
+  Entitix repository).
+- Django's management commands run by themselves (`entry_point`).
 
 ### Changed
+- The Entitix file leaves out what modules lend - the modules the handlers reach, the functions other modules call -,
+  not every module that is no handler: Saleor's mutations, tasks and commands are processes, the loaders, resolvers
+  and utilities other modules call are not (379 processes instead of 631).
+- What is done to an item stays with its resource in the Entitix file whichever module serves it
+  (`projects/{code}/add_slack` is of the `projects API`), and so does a part of it a module of many pages serves.
+- A function that handles several endpoints answers each with its own request only: polar has 52 flows fewer from a
+  path of a handler to another path of it.
 - The imports and classes of a module are found by walking its statements, not every node of its tree.
 - Co-occurrence no longer guesses that a table read before rows are written through an ORM is their source: a scan of
   healthchecks has 8 flows instead of 193, polar 284 guesses fewer.

@@ -17,8 +17,9 @@ from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import Any, Final
 
-from lineage_scanner.analysis.code.application import OrmModel, Route
+from lineage_scanner.analysis.code.application import OrmModel, Returned
 from lineage_scanner.analysis.code.dagster_io import AssetStorage
+from lineage_scanner.analysis.code.route import Route, Save
 from lineage_scanner.analysis.sql.catalog import RelationSchema, SchemaOrigin
 from lineage_scanner.domain.linkage import (
     AccessRef,
@@ -73,8 +74,10 @@ _DATACLASSES: Final[dict[str, type[Any]]] = {
         RelationSchema,
         AssetStorage,
         OrmModel,
+        Returned,
         Relation,
         Route,
+        Save,
         SchemaField,
         DatasetSchema,
     )

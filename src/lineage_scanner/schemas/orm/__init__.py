@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Final
 
-from lineage_scanner.analysis.code.declarations import PythonModule, class_declarations
+from lineage_scanner.analysis.code.declarations import Declarations, DeclaredClass, PythonModule, class_declarations
 from lineage_scanner.analysis.code.modules import ModuleIndex
 from lineage_scanner.analysis.sql.analyzer import SqlAnalyzer
 from lineage_scanner.analysis.sql.catalog import RelationSchema
@@ -23,8 +23,8 @@ from lineage_scanner.schemas.orm.model import DeclaredModel, Framework, Relation
 from lineage_scanner.schemas.orm.sqlalchemy import core_tables, sqlalchemy_models
 
 __all__ = [
-    "DJANGO_HINT", "DeclaredModel", "Framework", "OrmSchemaProvider", "Relation", "orm_models", "orm_modules",
-    "orm_relations",
+    "DJANGO_HINT", "DeclaredModel", "DjangoSettings", "Framework", "OrmSchemaProvider", "Relation", "orm_models",
+    "orm_modules", "orm_relations",
 ]  # fmt: skip
 
 _HINT: Final = re.compile(
@@ -62,9 +62,13 @@ def orm_modules(sources: Iterable[tuple[str, str]]) -> list[PythonModule]:
     return with_builtins(module for module in parsed if module is not None)
 
 
-def orm_models(modules: Sequence[PythonModule], index: ModuleIndex | None = None) -> Iterator[DeclaredModel]:
+def orm_models(
+    modules: Sequence[PythonModule],
+    index: ModuleIndex | None = None,
+    classes: Declarations[DeclaredClass] | None = None,
+) -> Iterator[DeclaredModel]:
     """The classes of ``modules`` that are tables, and the tables of their many-to-many relations."""
-    classes = class_declarations(modules, index)
+    classes = classes or class_declarations(modules, index)
     yield from sqlalchemy_models(classes)
     yield from django_models(classes, DjangoSettings.of(modules))
 

@@ -117,7 +117,8 @@ class PythonFrontend:
         model.imports = imports.aliases
         if isinstance(tree, ast.Module):
             model.dags = _workflows(tree, source, path, model.diagnostics)
-            model.entry_point = PurePosixPath(path).name == "__main__.py" or any(map(_is_main_guard, tree.body))
+            main = PurePosixPath(path).name == "__main__.py" or any(map(_is_main_guard, tree.body))
+            model.entry_point = main or _is_command(path, tree)
         return model
 
     @staticmethod
@@ -727,6 +728,14 @@ def _workflows(tree: ast.Module, source: str, path: str, diagnostics: list[str])
     if "alembic" in source:
         found.extend(parse_migrations(tree, path))
     return tuple(found)
+
+
+def _is_command(path: str, tree: ast.Module) -> bool:
+    """A command of Django's ``manage.py``: the class ``Command`` of a module of ``<app>/management/commands/`` whose
+    name does not start with ``_``."""
+    parts = PurePosixPath(path).parts
+    named = len(parts) >= 3 and parts[-3:-1] == ("management", "commands") and not parts[-1].startswith("_")
+    return named and any(isinstance(n, ast.ClassDef) and n.name == "Command" for n in tree.body)
 
 
 def _is_main_guard(node: ast.stmt) -> bool:

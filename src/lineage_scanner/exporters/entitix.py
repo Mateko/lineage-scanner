@@ -65,6 +65,7 @@ from urllib.parse import urlsplit
 
 from lineage_scanner.analysis.code.alembic import TITLE as MIGRATIONS
 from lineage_scanner.analysis.code.model import MODULE_SCOPE
+from lineage_scanner.analysis.code.modules import module_name
 from lineage_scanner.discovery.files import is_migration_path, is_sample_path, is_test_path
 from lineage_scanner.domain.graph import LineageGraph
 from lineage_scanner.domain.models import (
@@ -86,7 +87,7 @@ from lineage_scanner.domain.models import (
 )
 from lineage_scanner.exporters.areas import Material, divided, folders
 from lineage_scanner.exporters.base import ExportContext, Exporter, inventory
-from lineage_scanner.naming import ACRONYMS
+from lineage_scanner.naming import ACRONYMS, singular, words
 
 WHOLE: Final = "*"
 """The column that stands for a whole dataset that declares no column."""
@@ -133,6 +134,15 @@ _STATEMENT_USAGES: Final = {"UPDATE": "UPDATE", "MERGE": "UPDATE", "DELETE": "DE
 
 # APIs: their resources
 _API_MOUNTS: Final = frozenset({"api", "rest"})
+_ACTIONS: Final = frozenset({
+    "add", "remove", "delete", "create", "edit", "update", "set", "get", "list", "test", "verify", "pause", "resume",
+    "enable", "disable", "toggle", "transfer", "copy", "move", "archive", "unarchive", "restore", "cancel", "approve",
+    "reject", "publish", "unpublish", "subscribe", "unsubscribe", "invite", "accept", "decline", "join", "leave",
+    "start", "stop", "sync", "refresh", "import", "export", "upload", "download", "send", "mark", "reset", "confirm",
+    "close", "reopen", "lock", "unlock", "assign", "unassign", "link", "unlink", "bulk", "clone", "duplicate", "save",
+    "apply", "search", "preview", "run", "retry", "rename", "merge", "reorder", "clear", "count", "unsub",
+})  # fmt: skip
+"""Verbs a segment of a path starts with where it names what is done to an item."""
 """Leading segments of a path under which a server mounts its API."""
 _VERSION: Final = re.compile(r"v\d+(?:\.\d+)*", re.IGNORECASE)
 _PARAMETER: Final = re.compile(r"\$?\{[^{}]*\}|:\w+|<[^<>]*>")
@@ -366,23 +376,24 @@ def _activity(graph: LineageGraph, handlers: _Handlers, apis: _Apis) -> LineageG
 
     Migrations change the schema, once: they are no process. Where the code base serves an API, its operations are the
     processes. What a handler exchanges between its endpoint and the tables is what it does: the attributes it stores,
-    or else those it returns. The checks, logs and notifications around that are left out, and so are the modules that
-    only lend functions to the handlers, and the clients that call the API.
+    or else those it returns. The checks, logs and notifications around that are left out, and so is what modules
+    lend to others (:func:`_lending`), and the clients that call the API.
     """
     migrations = {j.id for j in graph.jobs.values() if j.title == MIGRATIONS}
     skipped = {j.id for j in graph.jobs.values() if j.id in migrations or f"{j.namespace}::{j.parent}" in migrations}
     skipped.update({a.job.id for a in graph.accesses if is_migration_path(a.location.path)})
     skipped.update({f.job.id for f in graph.flows if is_migration_path(f.location.path)})
-    if handlers:
-        skipped.update(
-            job.id
-            for job in graph.jobs.values()
-            if job.language == "python" and not (job.parent or job.entry_point or job.id in handlers.jobs)
-        )
+    lent = _lending(graph, handlers.jobs)
+    kept = {j.id for j in graph.jobs.values() if j.parent or j.entry_point or j.id in handlers.jobs}
+
+    def own(job: str, scope: str) -> bool:  # done by the job, not by those it lends a function to
+        return job in kept or (job, scope) not in lent
+
     accesses = [
         a
         for a in graph.accesses
         if a.job.id not in skipped
+        and own(a.job.id, a.attributes.get("scope", ""))
         and (handlers.essential(a) if a.job.id in handlers.jobs else not (handlers and apis.is_own(a.dataset)))
     ]
     changing = {(f.job.id, f.scope) for f in graph.flows if f.columns and f.source.kind is DatasetKind.API}
@@ -390,6 +401,7 @@ def _activity(graph: LineageGraph, handlers: _Handlers, apis: _Apis) -> LineageG
         f
         for f in graph.flows
         if f.job.id not in skipped
+        and own(f.job.id, f.scope)
         and (
             handlers.exchanges(f) and (f.source.kind is DatasetKind.API or (f.job.id, f.scope) not in changing)
             if f.job.id in handlers.jobs
@@ -397,6 +409,50 @@ def _activity(graph: LineageGraph, handlers: _Handlers, apis: _Apis) -> LineageG
         )
     ]
     return replace(graph, accesses=accesses, flows=flows)
+
+
+@dataclass(frozen=True, slots=True)
+class _Lent:
+    """What modules lend to others: what it does is done by its callers (ADR-63)."""
+
+    modules: frozenset[str]
+    """The jobs of the modules the handlers reach - services, repositories, models -, through the classes they create
+    too: what they do is part of the requests."""
+    functions: Mapping[str, frozenset[str]]
+    """By job, the functions and methods of its module other modules call, tests aside (``CronRepository.sync``), as
+    ``LineageGraph.calls`` lists them: what they do is part of what their callers do."""
+
+    def __contains__(self, use: tuple[str, str]) -> bool:
+        job, scope = use
+        return job in self.modules or scope in self.functions.get(job, ())
+
+
+def _lending(graph: LineageGraph, handlers: Iterable[str]) -> _Lent:
+    """What the Python modules lend to the handlers and to each other. A class created by a module that is no handler
+    may yet be run by a framework (a mutation of GraphQL, a task of a queue), as may a module no one calls: they do
+    what they do by themselves, but for the functions others call, whose work the linker carries into the callers."""
+    jobs = {module_name(j.source_path): j.id for j in graph.jobs.values() if j.language == "python" and not j.parent}
+
+    def of(name: str) -> tuple[str, str]:  # the job of the module a name is of (the longest), and the name in it
+        module = name.rpartition(".")[0]
+        while module and module not in jobs:
+            module = module.rpartition(".")[0]
+        return (jobs[module], name.removeprefix(f"{module}.")) if module else ("", "")
+
+    functions: dict[str, set[str]] = defaultdict(set)
+    for caller, called in graph.calls.items():
+        if not is_test_path(graph.jobs[caller].source_path):
+            for job, function in map(of, called):
+                if job and job != caller:
+                    functions[job].add(function)
+    pending = list(handlers)
+    reached = set(pending)
+    while pending:
+        for job, _ in map(of, graph.uses.get(pending.pop(), ())):
+            if job and job not in reached:
+                reached.add(job)
+                pending.append(job)
+    return _Lent(frozenset(reached), {job: frozenset(scopes) for job, scopes in functions.items()})
 
 
 class _Handlers:
@@ -547,20 +603,35 @@ class _Endpoint:
 
     def nests(self) -> str:
         """The resource under the scope of another (``/shops/{id}/<resource>/...``) where the path goes on
-        below it, else ``""``."""
+        below it, else ``""``: ``verify`` of ``integrations/{id}/verify/{token}`` and ``add_github`` of
+        ``projects/{id}/add_github/save`` are what is done to the item, ``export`` of
+        ``teams/{id}/export/templates`` a part of the API."""
         route = self.route
         scoped = len(route) >= 4 and _is_static(route[0]) and not _is_static(route[1]) and _is_static(route[2])
-        return route[2] if scoped else ""
+        rows = _is_static(route[3]) and not _is_action(route[3]) if scoped else False
+        return route[2] if scoped and (rows or not _is_action(route[2])) else ""
 
 
 def _argument(segment: str) -> str:
     """The name of a parameter in a path: ``{user_id}``, ``${user.id}``, ``:id``, ``<int:id>``."""
-    words = re.findall(r"[A-Za-z_]\w*", segment.rpartition(":")[2] if segment.startswith("<") else segment)
-    return "_".join(words[-2:] if len(words) > 1 and len(words[-1]) < 3 else words[-1:])
+    parts = re.findall(r"[A-Za-z_]\w*", segment.rpartition(":")[2] if segment.startswith("<") else segment)
+    return "_".join(parts[-2:] if len(parts) > 1 and len(parts[-1]) < 3 else parts[-1:])
 
 
 def _is_static(segment: str) -> bool:
     return bool(segment) and not _PARAMETER.fullmatch(segment)
+
+
+def _is_collection(segment: str) -> bool:
+    """A segment that names rows (``orders``, ``issue_comments``), not what is done to one (``remove``,
+    ``add_members``) nor a part of it (``name``)."""
+    named = words(segment)
+    return bool(named) and not _is_action(segment) and singular(named[-1]) != named[-1]
+
+
+def _is_action(segment: str) -> bool:
+    """A segment that says what is done (``verify``, ``add_slack``)."""
+    return next(iter(words(segment)), "") in _ACTIONS
 
 
 class _Apis:
@@ -568,7 +639,10 @@ class _Apis:
 
     A segment that follows the scope of another resource (``shops/{shopId}/orders``) is a resource of
     its own where some endpoint goes on below it (``.../orders/{id}``); where none does, it is an action or a
-    part of the scope's resource (``notifications/{id}/read``) - unless the server has a module of its own for it.
+    part of the scope's resource (``notifications/{id}/read``) - unless another module than the resource's serves it,
+    and it names rows or that module serves nothing else (``teams/{id}/dashboard``). What is done to an
+    item (``checks/{code}/remove``, ``projects/{code}/add_slack``) stays with the item whichever module serves it, and
+    so does a part of it (``checks/{code}/name``) that a module of many pages serves.
 
     A call of an endpoint the code base serves is a call of that endpoint, as its route names it: the web client's
     ``/users/{userId}`` is the ``/users/{user_id}`` of the server.
@@ -595,11 +669,15 @@ class _Apis:
         for endpoint, module in at.items():
             if len(endpoint.route) < 3:
                 scopes[(endpoint.host, endpoint.route[0])].add(module)
+        areas: dict[str, set[tuple[str, ...]]] = defaultdict(set)  # what each module serves: its part of the API
+        for endpoint, module in at.items():
+            scoped = len(endpoint.route) >= 3 and not _is_static(endpoint.route[1])
+            areas[module].add((endpoint.host, *endpoint.route[: 3 if scoped else 1]))
         for endpoint, module in at.items():
             route = endpoint.route
-            if len(route) == 3 and not _is_static(route[1]) and _is_static(route[2]):
+            if len(route) == 3 and not _is_static(route[1]) and _is_static(route[2]) and not _is_action(route[2]):
                 owners = scopes.get((endpoint.host, route[0]), {module})
-                if module not in owners:
+                if module not in owners and (_is_collection(route[2]) or len(areas[module]) == 1):
                     nested[endpoint.host].add(route[2])
         self._nested = {host: frozenset(resources) for host, resources in nested.items()}
 
@@ -961,8 +1039,8 @@ def _title(names: Iterable[str]) -> str:
 
 
 def _phrase(names: Iterable[str]) -> str:
-    words = [w for name in names for w in _WORDS.findall(name)]
-    return " ".join(w.upper() if w.lower() in ACRONYMS else w.lower() for w in words)
+    found = [w for name in names for w in _WORDS.findall(name)]
+    return " ".join(w.upper() if w.lower() in ACRONYMS else w.lower() for w in found)
 
 
 def _action(scope: str) -> str:

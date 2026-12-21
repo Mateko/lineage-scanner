@@ -99,8 +99,8 @@ and transferable between worker processes.
   Entitix.~~ (see section 18)
 * ~~The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; routes linked to the tables
   their handlers use; an API as an entity per resource.~~ (see section 19) ~~SQLModel models, mixins of other
-  modules.~~ (see section 22) ~~Django models and their queries.~~ (see section 23) Remaining: Django and Express
-  routes.
+  modules.~~ (see section 22) ~~Django models and their queries.~~ (see section 23) ~~Django routes.~~ (see section
+  24) Remaining: Express routes.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -1054,3 +1054,141 @@ loaded or given (those of `update_fields`), and what is set on a new row before 
 methods `self` is a row of it. *Consequences:* a query through a custom method of a manager (`Check.objects.alive()`)
 is a read of the whole table; rows reached through a foreign key (`check.project.name`) are no read of its table.
 
+
+## 24. Django's routes, and what its frameworks do for them
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| [Django 6.1, URL dispatcher](https://docs.djangoproject.com/en/6.1/topics/http/urls/) | Resolving starts at the URLconf `ROOT_URLCONF` names, at its `urlpatterns` of `path()` and `re_path()`; `include()` takes a module's dotted path, a module or a list of patterns and hands the rest of the path to them. Dotted paths are importable names, so relative to the folder `manage.py` puts on `sys.path`. |
+| [Django 6.1, Generic editing views](https://docs.djangoproject.com/en/6.1/ref/class-based-views/generic-editing/) and `django/views/generic/edit.py` | `CreateView`, `UpdateView` and `FormView` handle `GET`, `POST` and `PUT` ("PUT is a valid HTTP verb for creating (with a known URL) or editing an object", `put()` calls `post()`); `DeleteView` `GET`, `POST` and `DELETE`. `ModelFormMixin.get_form_class` uses `form_class`, else a form of `fields` of the model, and refuses both. |
+| `django/forms/forms.py` (`DeclarativeFieldsMetaclass`) | A form's fields are those of its bases first: it walks `reversed(new_class.__mro__)`. |
+| [Django 6.1, Custom management commands](https://docs.djangoproject.com/en/6.1/howto/custom-management-commands/) and `django/core/management/__init__.py` | A command is a module of an app's `management/commands/` defining `Command`; `find_commands` skips packages and names starting with `_`. |
+| [DRF 3.18, Routers](https://www.django-rest-framework.org/api-guide/routers/) and `rest_framework/routers.py` | `SimpleRouter.routes`: `^{prefix}{trailing_slash}$` for `list` and `create`, `^{prefix}/{lookup}{trailing_slash}$` for `retrieve`, `update`, `partial_update` and `destroy`, and the routes of `@action` below either with its `url_path`; `DefaultRouter` adds an API root and format suffixes. |
+| [DRF 3.18, Generic views](https://www.django-rest-framework.org/api-guide/generic-views/) and `rest_framework/{generics,mixins}.py` | `get_object()` filters `filter_queryset(get_queryset())` by `lookup_field` with the URL's `lookup_url_kwarg`; `perform_create` and `perform_update` call `serializer.save()`, `partial_update` calls `update`, `perform_destroy` deletes the row. |
+| [DRF 3.18, ModelSerializer](https://www.django-rest-framework.org/api-guide/serializers/#modelserializer) and `rest_framework/serializers.py` | Without `Meta.fields`, or with `"__all__"`, the fields are `[pk] + declared + model fields + forward relations` (`get_default_field_names`); `save()` updates the instance it was given, else creates one. |
+| healthchecks, NetBox, paperless-ngx, Plane, Saleor (heads of 2026-12-20) | How Django code routes. healthchecks: function views, 30 integrations each a module of its own that serves `projects/<uuid:code>/add_<name>/` (29 of them). NetBox: 146 `router.register(...)` of viewsets that share `list`, `retrieve`, `create`, `update` and `destroy` of base classes (`ExportTemplatesMixin.list` ends in `super().list(...)`), models imported with `import *` in 9 API modules, `include("dcim.urls")` relative to `netbox/`, and every route below `path(settings.BASE_PATH, include(_patterns))`. paperless-ngx: 21 viewsets on routers. Plane: 394 `as_view()` of API views with methods of their own. Saleor: one GraphQL view; its mutations are no routes. healthchecks has 16 management commands, NetBox 17, Saleor 21. |
+
+### Verified hands-on (Django 6.1.4, Django REST framework 3.18.3)
+
+A project of our own of two apps - a `ModelViewSet` with an `@action`, a `ReadOnlyModelViewSet` with `lookup_field`,
+a `ListCreateAPIView`, an `APIView` that saves a partial serializer, an `@api_view`, function views reading
+`request.POST`, `request.GET` and handing the body to a helper, a `ListView`, a `DetailView`, a `CreateView` with
+`fields`, an `UpdateView` with a `form_class`, forms deriving from forms, a `ModelForm` - was resolved by Django's
+own `get_resolver()`: the scanner's routes are its routes, path for path and method for method, except the format
+suffix routes and the API root of the router, which serve the same data. `serializer.fields` and
+`get_form_class()().fields` list the fields the scanner reads, in its order (`id, total, code, quantity, product` for
+`fields = "__all__"`; `title, body` of the `form_class`). A second project puts its code below `src/` as NetBox does,
+with `path(settings.BASE_PATH, include(_patterns))`, `include("inventory.api.urls")`, models re-exported with
+`import *` and one mixin `list` ending in `super().list(...)` for two viewsets: Django resolves
+`api/inventory/sites/` and `api/inventory/racks/`, and the two requests run `SELECT "inventory_site"."id",
+"inventory_site"."name"` and `SELECT "inventory_rack"."id", "inventory_rack"."site_id", "inventory_rack"."name"` - the
+columns of the flows the scanner gives (`site_id>site`). The code of the cloned projects was not run.
+
+Measured at the heads of 2026-12-20, against the commit before, both with the parsers of tree-sitter (an operation is
+a route with one of its methods):
+
+| Repository | Served operations | Endpoint-table flows (with columns) | Entitix processes | Entitix mappings |
+|---|---|---|---|---|
+| healthchecks | 0 -> 224 | 2 -> 260 (18) | 92 -> 39 | 1,142 -> 302 |
+| NetBox | 0 -> 934 | 0 -> 308 (139) | 317 -> 259 | 2,173 -> 3,434 |
+| paperless-ngx | 0 -> 89 | 1 -> 67 (14) | 123 -> 30 | 1,967 -> 205 |
+| Plane | 0 -> 705 | 36 -> 1,017 (356) | 498 -> 88 | 11,612 -> 4,128 |
+| Saleor | 0 -> 7 | 14 -> 16 (0) | 631 -> 379 | 8,724 -> 4,521 |
+
+NetBox's REST API is 856 of its 932 routes, with the paths Django serves (`/api/dcim/sites/{id}`); 875 routes know the
+model of their view, and 282 run an action of the framework, 141 of them through a method all viewsets share. Only 76
+of its pages are routes, the others built by `get_model_urls(...)`. Most of healthchecks' pages render templates, so
+their flows have no columns. The processes that are left are what the requests do, a resource each (`Manage checks ·
+healthchecks`), the management commands and the modules that work by themselves: Saleor keeps its mutations and
+tasks, without the methods other mutations call (`Order fulfill` keeps `Clean input`, `Order cancel` its `Perform
+mutation`), and leaves 262 modules whose every function others call - 103 data loaders, 34 utilities, 18 resolvers,
+helpers. Four steps on the way were wrong and are not in the result: a handler of 137 endpoints (NetBox's `list`)
+answered each with the requests of all (35,303 flows); a `queryset` of a class body skipped as lazy in every view took
+NetBox's 822 reads of classes that are no views (filter sets, tables); taking every module that is no handler for one
+that lends functions made Saleor 12 processes and NetBox 19; and leaving out a whole module another calls a function of
+took Saleor's `Order fulfill`, `Order cancel`, `Transaction create` and seven other mutations with it.
+
+On the FastAPI repositories little changes. The template's file is the same. In the Entitix repository 20 updates
+whose handlers load their row through a helper annotated with its model (`-> Item`) are flows of data flow, of
+high confidence, instead of guesses of `web.resource`; its 114 entities and 44 processes stay. polar loses 52 flows
+from the path of a handler to another of the same handler (a router mounted under `/v1/checkouts` and
+`/v1/checkouts/custom`) and has 167 processes instead of 104: tasks, crons, invariant checks and scripts no handler
+calls; the endpoints of its back office, whose sub-application the routes of FastAPI do not follow; and a few
+repositories and services whose methods are called on a local variable (`repository.get(...)`) or on the instance a
+call creates (`CronRepository(session).sync(...)`), which the linker does not follow. dispatch has three processes
+more, clients and plugins it loads by name.
+
+A scan takes, median of five: Saleor 10.7 s instead of 10.5 s, NetBox 9.09 s instead of 8.00 s, Plane 6.53 s instead
+of 5.81 s, healthchecks 1.95 s instead of 1.76 s; polar 17.4 s instead of 16.8 s and the Entitix repository 3.13 s
+instead of 3.15 s. The time is the pre-pass, which runs before the files are read in parallel: on Plane it takes
+1.28 s instead of 0.30 s, as routes need the views, serializers and forms - 365 of Plane's modules besides those of its
+models, 252 of them read for `rest_framework` alone, and 203 of NetBox's. A method is walked once, and read once for the
+routes that share it (NetBox's `list` serves 137); before that Plane's pre-pass took 2.18 s.
+
+### ADR-58: Django's routes are read from its URLconfs, as Django resolves them
+*Context:* Django declares routes in data - lists of patterns, includes by dotted name, routers that register
+viewsets - not with decorators on the handlers. *Decision:* the URLconfs are read from `ROOT_URLCONF`, or from every
+URLconf no other includes, with `ast`: `path`, `re_path`, `include` of a module, a list or a router's `urls`,
+`i18n_patterns`; dotted names are modules of the repository by their ending, as `manage.py`'s folder makes them; a
+prefix from the settings is empty, as `BASE_PATH` is by default. A view is a function, a class's `as_view()` or a
+viewset, with the methods and actions its bases of any module give it; Django's generic views and DRF's routers
+handle the methods and actions they define in Django 6.1 and DRF 3.18. *Consequences:* patterns built by functions
+(`get_model_urls`) and in loops are not followed; format suffixes and a router's API root are left out; a view whose
+bases are in a module the pre-pass does not read (it names neither Django nor DRF) is taken to be the framework's.
+
+### ADR-59: What a framework does for a route is a use of the view's model
+*Context:* most routes of Django REST framework and many of Django have no handler in the code base: `list`, `create`,
+`UpdateView` run on the view's `queryset` or `model`, with the fields of its serializer or form. *Decision:* such an
+action is an access of the model's table with the statement it runs, and a flow between the table and the endpoint
+whose columns are the serializer's or form's fields, matched by name and foreign key (detector `django.view`). A
+method of the code base that ends in the framework's action (`super().list(...)`) runs it on the model of each view it
+serves. In a view's methods `self.get_object()` reads a row by the route's lookup, `self.get_queryset()` the table;
+a `queryset` of the class body is run by the actions, not where it is written. *Consequences:* what a `get_queryset`
+override or a filter backend narrows is the whole table; a field computed by a `SerializerMethodField` has no column.
+
+### ADR-60: What a view is sent and saves is read from its forms, serializers and request
+*Context:* a Django view is handed an `HttpRequest`, not a typed body: what it is sent is in the forms and serializers
+it fills and the keys it reads. *Decision:* a view is sent the fields of the forms and serializers of the code base it
+fills from the request (`data=` of a serializer, the first argument of a form), the keys it reads of `request.POST`,
+`request.data` and `request.GET` (query parameters), and what the module functions it hands them to read, three calls
+deep; it returns the serializer data it returns. `form.save()`, `serializer.save()` and `perform_create` insert, or
+update where the form or serializer was given a row. *Consequences:* a key read by a function of another module, or
+more than three calls deep, is not part of the request.
+
+### ADR-61: A function annotated to return rows of a model returns rows of it
+*Context:* handlers load their row through helpers (`get_check_or_404(code)`), so what they change looked like a
+variable of unknown origin, and ADR-50 guessed the table of the resource. *Decision:* a top-level function annotated
+`-> Check`, `Check | None`, `Optional["Check"]` or `tuple[Check, ...]` returns a row of `Check` (the first element of the
+tuple); setting its attributes and saving it is an update of that table by its key. *Consequences:* a helper without
+an annotation is still guessed (`web.resource`); one that returns a query of many rows is read as one row.
+
+### ADR-62: Django's management commands run by themselves
+*Context:* `manage.py <command>` runs the `Command` of an app's `management/commands/<command>.py`; nothing in the code
+base calls it. *Decision:* such a module is an entry point (`Job.entry_point`), as Django finds it: not a package, not
+named with a leading `_`, defining `Command`. *Consequences:* it is a process of the Entitix file even where the code
+base serves an API.
+
+### ADR-63: What a module lends is done by its callers
+*Context:* ADR-51 meant to leave out "the modules that only lend functions to the handlers", but implemented it as
+every module that is no handler, which left Saleor 12 processes: its mutations of GraphQL, tasks and commands are
+modules no handler calls. *Decision:* the graph keeps the names of other modules each module calls (`uses`: functions,
+classes, inherited methods, through re-exports) and, of those, the functions whose summaries the linker carries into
+it (`calls`). The modules the handlers reach through `uses` are part of the requests: no process. Of any other module,
+the functions another module of the code base calls, no test, are no step of its own: what they do is done, and
+linked, where they are called. What is left of a module is its process; a class created by another module
+(`AttributeCreate.Field()` of a schema) or a method a framework calls is its own. *Consequences:* a module whose
+functions are called on a local variable (`repository.get(...)`) or on the instance a call creates
+(`CronRepository(session).sync()`), and that no handler reaches, stays a process; a function that a lent function has
+another function of its module do stays a step.
+
+### ADR-64: What is done to an item stays with its resource
+*Context:* ADR-45 made a segment below an item a resource of its own where another module serves it, so
+healthchecks' integrations, each a module, made `add_slack API`, `add_github API` and the like out of
+`projects/{code}/add_slack`. *Decision:* a segment that says what is done (`add_slack`, `verify`, `remove`: its first
+word is a verb of a short list) stays with its item, unless a collection follows it (`export/templates`); a segment
+another module serves is a resource when it names rows (`members`) or the module serves nothing else
+(`teams/{id}/dashboard`), not when a module of many pages serves it (`checks/{code}/name`).
+*Consequences:* a resource named by a verb and served alone (`teams/{id}/import`) is a resource only where
+rows follow it.

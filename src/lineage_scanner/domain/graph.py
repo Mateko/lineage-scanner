@@ -53,6 +53,12 @@ class LineageGraph:
     files_scanned: int = 0
     schemas: dict[str, DatasetSchema] = field(default_factory=dict)
     """The fields of datasets, by dataset id, where a schema declares them."""
+    uses: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """The names of other Python modules of the project a job calls - functions, classes, methods they inherit -,
+    qualified and through the packages that re-export them, by the job's id. Not part of ``lineage.json``."""
+    calls: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """Of those, the functions and methods whose summaries the linker carries into the job (no class it creates, no
+    method a class inherits from a library: a framework may run them)."""
 
     # -------------------------------------------------------------- queries
     @cached_property
@@ -124,6 +130,8 @@ class LineageGraph:
             diagnostics=list(self.diagnostics),
             files_scanned=self.files_scanned,
             schemas={k: v for k, v in self.schemas.items() if k in used},
+            uses=dict(self.uses),
+            calls=dict(self.calls),
         )
 
     def with_schemas(self, schemas: Iterable[DatasetSchema]) -> LineageGraph:
@@ -171,6 +179,9 @@ class LineageGraphBuilder:
         self._diagnostics: list[Diagnostic] = []
         self._schemas: list[DatasetSchema] = []
         self._files = 0
+        self._summarised: set[str] = set()  # the functions whose summaries the modules export
+        self._exports: dict[str, dict[str, str]] = {}  # by module: the names it imports -> what they are
+        self._called: dict[str, set[str]] = defaultdict(set)  # by job: the project names it calls
 
     def add(self, result: ExtractionResult) -> LineageGraphBuilder:
         self._files += 1
@@ -190,6 +201,11 @@ class LineageGraphBuilder:
             self._register(schema.dataset)
             self._schemas.append(schema)
         self._diagnostics.extend(result.diagnostics)
+        if result.linkage is not None:
+            self._summarised.update(function.name for function in result.linkage.functions)
+            self._exports[result.linkage.module] = dict(result.linkage.exports)
+            for call in result.linkage.calls:
+                self._called[call.job.id].add(call.target)
         return self
 
     def add_all(self, results: Iterable[ExtractionResult]) -> LineageGraphBuilder:
@@ -209,6 +225,7 @@ class LineageGraphBuilder:
         canonical = self._datasets
         accesses = [replace(a, dataset=canonical[a.dataset.id]) for a in self._accesses]
         flows = [replace(f, source=canonical[f.source.id], target=canonical[f.target.id]) for f in self._flows.values()]
+        uses, calls = self._calls()
         return LineageGraph(
             datasets=dict(sorted(canonical.items())),
             jobs=dict(sorted(self._jobs.items())),
@@ -216,7 +233,30 @@ class LineageGraphBuilder:
             flows=sorted(flows, key=lambda f: (f.source.id, f.target.id, f.job.id)),
             diagnostics=self._diagnostics,
             files_scanned=self._files,
+            uses=uses,
+            calls=calls,
         ).with_schemas(sorted(self._schemas, key=lambda s: (s.dataset.id, s.source)))
+
+    def _calls(self) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+        """``uses`` and ``calls`` of the graph."""
+        uses: dict[str, tuple[str, ...]] = {}
+        calls: dict[str, tuple[str, ...]] = {}
+        for job, names in sorted(self._called.items()):
+            uses[job] = tuple(sorted({self._resolved(name) for name in names}))
+            if summarised := tuple(name for name in uses[job] if name in self._summarised):
+                calls[job] = summarised
+        return uses, calls
+
+    def _resolved(self, name: str, hops: int = 0) -> str:
+        """What ``name`` is, through the imports of the packages it is re-exported by (as the linker follows them)."""
+        if name in self._summarised or hops > _MAX_EXPORT_HOPS:
+            return name
+        parts = name.split(".")
+        for cut in range(len(parts) - 1, 0, -1):
+            alias = self._exports.get(".".join(parts[:cut]), {}).get(parts[cut])
+            if alias is not None:
+                return self._resolved(".".join([alias, *parts[cut + 1 :]]), hops + 1)
+        return name
 
     # ------------------------------------------------------------ internals
     def _register(self, dataset: Dataset) -> None:
@@ -277,3 +317,6 @@ def _unique_datasets(accesses: Iterable[Access]) -> list[Dataset]:
 
 def _access_sort_key(access: Access) -> tuple[str, int, str, str]:
     return (access.location.path, access.location.line, access.dataset.id, access.mode.value)
+
+
+_MAX_EXPORT_HOPS: Final = 8  # as the linker follows them

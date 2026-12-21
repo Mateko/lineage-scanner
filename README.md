@@ -81,9 +81,14 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   `Item.model_validate(item_in)`, `item.sqlmodel_update(data)` - becomes
   reads, inserts, updates and deletes of the tables and columns the code names. Django's ORM is read alike:
   `Check.objects.filter(project__owner=user)`, `get_object_or_404(...)`, `check.ping_set.create(...)`,
-  `check.save(update_fields=[...])`, `order.tags.add(tag)`, with the tables their lookups join. So a table is linked to the
+  `check.save(update_fields=[...])`, `order.tags.add(tag)`, with the tables their lookups join. Django's routes are read
+  from its URLconfs, as Django resolves them from `ROOT_URLCONF`: function and class-based views, the generic views of
+  Django and of Django REST framework, and the viewsets registered with its routers. What the framework does for them -
+  `list`, `create`, `UpdateView` - reads or writes the view's model with the fields of its serializer or form, and so do
+  `form.save()`, `serializer.save()` and `self.get_object()` in the code's own views. So a table is linked to the
   endpoints that return it, through service modules too, and an endpoint to the tables a request changes - field by
-  field: the Pydantic models and returned dictionaries of the handlers are the attributes of the API.
+  field: the Pydantic models, serializers, forms and returned dictionaries of the handlers are the attributes of the
+  API.
 - **Infrastructure and orchestration.** Airflow, Dagster and Prefect workflows, AWS Step Functions and dag-factory
   YAML become jobs per task, ordered like the scheduler orders them. CloudFormation / SAM templates (intrinsics resolved), Kubernetes
   resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
@@ -177,7 +182,7 @@ for flow in graph.flows_between("warehouse://raw.trades", "warehouse://mart.dail
 | Spark | DataFrameReader/Writer in Python/Scala/Java (`read.format().load`, `saveAsTable`, `insertInto`, JDBC, Delta, temp views, `spark.sql`) |
 | Databases | SQLAlchemy, DB-API drivers, JDBC, Spring/JPA (`@Table`, `@Query`), Hibernate, MyBatis XML, EF Core, Dapper, ADO.NET, Go `database/sql`/pgx/gorm, sqlx/diesel, ActiveRecord, PDO/mysqli, DBI (R), LibPQ (Julia), MongoDB, Redis, Elasticsearch, Cassandra, Neo4j, InfluxDB, kdb+, ArcticDB |
 | Cloud storage | S3 (boto3, AWS SDK v3 / Go), GCS, Azure Blob, fsspec/s3fs/smart_open, `s3://`/`gs://`/`abfss://` literals, BigQuery load jobs |
-| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI / Swagger specs (with the fields of request and response bodies); exposed endpoints are marked: the routes of FastAPI and Flask `role=server`, with their full path, those of Express and Spring `role=provides` |
+| APIs | requests, httpx, aiohttp, urllib, fetch, axios, got, Spring RestTemplate/WebClient, OkHttp, HttpClient (.NET), Go net/http, reqwest, Faraday, Guzzle, httr, gRPC, WebSockets, GraphQL, OpenAPI / Swagger specs (with the fields of request and response bodies); exposed endpoints are marked: the routes of FastAPI, Flask and Django (URLconfs, Django REST framework routers) `role=server`, with their full path, those of Express and Spring `role=provides` |
 | Streaming | Kafka (kafka-python, confluent, aiokafka, KafkaJS, Spring `@KafkaListener`, segmentio, sarama, rdkafka), RabbitMQ/AMQP, SQS, SNS, Kinesis, Pub/Sub, Service Bus, AsyncAPI 2 / 3 specs (with the fields of message payloads, JSON Schema or Avro) |
 | Market data / trading | Bloomberg (blpapi, xbbg, Rblpapi), Refinitiv/LSEG, yfinance, FRED, Nasdaq Data Link, pandas-datareader, Alpha Vantage, Tiingo, Polygon, Databento, OpenBB, quantmod, QuantConnect, backtrader, zipline, WRDS, CCXT, Alpaca, IBKR, QuickFIX |
 | Files | `open()`, pathlib, Java IO/NIO, Kotlin `File().readText`, Node `fs`, .NET `File.*`, Go `os`, Rust `std::fs`, R/Julia/MATLAB readers and writers |
@@ -579,7 +584,9 @@ own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own i
   orders` when requests change nothing -, with a step per request that exchanges data with the tables: `List orders`,
   `Create order`, `Delete order`. A workflow (Airflow DAG, Dagster or Prefect workflow, Step Functions state machine) is a
   process of its tasks, any other module that moves data a process of its functions (`Load prices · platform` of
-  `etl/load_prices.py`). The repository in the name keeps the processes of several repositories in one organization apart;
+  `etl/load_prices.py`, a task of a queue, a mutation of GraphQL, a Django management command) - but for what it lends:
+  the services and repositories the handlers reach, and the functions another module calls, are part of what their
+  callers do. The repository in the name keeps the processes of several repositories in one organization apart;
 - what each step reads, creates, updates and deletes - by the HTTP method, the SQL statement or the ORM call -, column by
   column: `Create order` creates `orders.code` from `code` of the `orders API`. Only that: not the permissions a request
   checks or the log it keeps, nor the client that sends it. That is
@@ -733,11 +740,16 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   as an argument (`db.query(model)`) is a dynamic source, and rows loaded through a SQLAlchemy relationship
   (`user.orders`) or a Django foreign key (`check.project.name`) are no read of its table; Django's related managers
   (`check.ping_set.all()`) are.
-- Routes: FastAPI and Flask, with literal prefixes; Django, aiohttp, Express and Spring routes are listed as they are
-  declared, without the flows of their handlers.
+- Routes: FastAPI, Flask and Django, with literal prefixes (a Django prefix from the settings, `path(settings.BASE_PATH,
+  ...)`, is taken to be empty, as it is by default). Django's URL patterns built by a function (NetBox's
+  `get_model_urls(...)`) are not followed, nor the format suffixes and the API root of a router; the resolvers of
+  GraphQL are no routes. A view whose bases are in a module that names neither Django nor Django REST framework is taken
+  to be handled by the framework. aiohttp, Express and Spring routes are listed as they are declared, without the flows of
+  their handlers.
 - Which column is which field of an API is told by their names (`group_name` is the `name` of `groups`), where data flow
   says that rows reach the endpoint. A field computed or renamed in code has no column, and an update whose handler
-  loads its row through a helper is taken to change the table its resource is created in.
+  loads its row through a helper that says nothing of its model (no `-> Check` annotation) is taken to change the table
+  its resource is created in.
 - Columns of views and models inferred from their queries have names, not types: types are not propagated through
   SQL. Payload fields are the top-level ones (a nested object is one field, typed by its schema's name);
   `$ref`s into other files are not followed.

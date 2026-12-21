@@ -224,8 +224,34 @@ flowchart LR
 * **`dataflow`** treats a handler as code that reads its endpoint (the request parameters) and writes it (what it
   returns). Filter arguments choose rows and are no data of the result, so of their taint only parameters and
   endpoints pass a query. What a handler returns is data of the endpoint for `GET`, and for `POST` only when it
-  changes nothing (a search): a change that returns the changed row reads nothing for the caller. Handlers that call
-  services in other modules are linked like any other function.
+  changes nothing (a search): a change that returns the changed row reads nothing for the caller. A function that
+  handles several endpoints (a router mounted twice, a method all viewsets share) answers each with its own request
+  only. Handlers that call services in other modules are linked like any other function; what a module calls of others
+  is kept for the exporters (`LineageGraph.uses`, and `calls` of the functions whose summaries the linker carries).
+
+### Django's routes
+
+`django_routes` reads the URLconfs of a Django project from `ROOT_URLCONF`, or from every URLconf no other includes:
+`path`, `re_path`, `include` of a module, a list or a router's `urls`, `i18n_patterns`, the names of `include` and of
+the settings relative to the folder of `manage.py` (`include("dcim.urls")` of `netbox/dcim/urls.py`, through
+`ModuleIndex.resolve_module`). A view is a function, a class's `as_view()` or a viewset a router registers; `_View`
+walks its bases across modules for its methods, its `@action`s, the classes of the frameworks it derives from and
+attributes such as `queryset`, `serializer_class`, `lookup_field`, `form_class` (ADR-58). A `Route` (`route.py`) holds,
+besides the path, methods and fields, the model of the view, the statement of an action the framework does (`list`:
+`SELECT`, `perform_create`: `INSERT`, `UpdateView`: `UPDATE`; also where a method of the code base delegates to it
+with `super().list(...)`) and the `Save`s of the forms and serializers a method fills from the request (ADR-59,
+ADR-60). `_payload` reads what a method is sent and returns: forms and serializers it fills, keys of `request.POST`,
+`request.data`, `request.GET`, Pydantic models it validates, and the module functions it hands the request to. Routes
+share methods (NetBox's one `list` serves 137), so a method is read once per serializer and a function walked once.
+
+`analyzer._generic_action` and `_saved` turn an action and a save into an access of the model's table and a flow with
+explicit column mappings (`_Copy`, detector `django.view`): the serializer's or form's fields are the endpoint's,
+matched to the columns by name and foreign key (`product_id>product`). `_views` tells `orm.OrmInterpreter` the model of
+each view (`View`) so that `self.get_object()` is a read by the column the route's last parameter names, and
+`self.get_queryset()` a read of the table; a class-body `queryset` of a view whose actions the framework does is run by
+those actions, not where it is written. `ApplicationIndex.returned` names the functions annotated to return rows of a
+model (`-> Check`, `Check | None`, `tuple[Check, bool]`), so their results are rows the caller reads and saves (ADR-61).
+Management commands are entry points (`frontends.python_ast._is_command`, ADR-62).
 * **`domain.linkage.carries`** keeps rows written through an ORM from being copies of the rows read before them in the
   same function: between two tables only SQL says so. Co-occurrence inference follows it too (ADR-56).
 
@@ -485,15 +511,16 @@ nothing is skipped or rejected.
   and the code uses or a schema declares, through `LineageGraph.restricted`.
 * **Entities.** `_entity_names` names them (ADR-39): `_label` gives what a dataset is called in its system, datasets of
   one label and one system become one entity, and labels shared by several systems get `_system` as a qualifier.
-  `_Apis` gives an endpoint its resource, which is its entity (ADR-45), and `_Routes` matches the calls of a client to
-  the routes the code base serves.
+  `_Apis` gives an endpoint its resource, which is its entity (ADR-45; what is done to an item stays with it, ADR-64), and
+  `_Routes` matches the calls of a client to the routes the code base serves.
 * **Columns.** `_Attributes` merges the fields declared for the datasets of an entity - for an API those of its endpoints,
   or else the parameters of its calls (ADR-49). `_columns` writes them first, in their order and with their details (data
   types cut to Entitix's 100 characters), then the other columns of its mappings, and `*` (type `ALL`) only where
   nothing else stands for the whole.
 * **Activity.** `_activity` leaves what the processes do (ADR-51): of a handler the fields it stores, else those it returns,
-  and the rows it deletes; no migrations, no clients of the served API, no modules that only lend functions
-  (`Job.entry_point` tells those that run by themselves).
+  and the rows it deletes; no migrations, no clients of the served API, nothing lent (ADR-63): `_lending` follows
+  `LineageGraph.uses` from the handlers to the modules they reach, and leaves out of other modules the functions others
+  call (`LineageGraph.calls`), tests aside. `Job.entry_point` tells the modules that run by themselves.
 * **Processes.** `_Steps._add_operations` names the processes of an API and its requests, `_process_titles` the others,
   with more of the path where two would share a name; `_processes` keeps those some mapping uses (ADR-40).
 * **Uses.** `_access_usage` gives a use its operation (`READ`, `WRITE`, `UPDATE`, `DELETE`) from the HTTP method or the

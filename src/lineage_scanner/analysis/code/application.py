@@ -26,24 +26,34 @@ from typing import Final, Protocol
 from lineage_scanner.analysis.code.declarations import (
     Declarations,
     PythonModule,
+    class_declarations,
     dotted,
     keywords,
 )
+from lineage_scanner.analysis.code.django_routes import DJANGO_ROUTING_HINT, django_routes
 from lineage_scanner.analysis.code.modules import ModuleIndex, is_package
 from lineage_scanner.analysis.code.payload_models import (
-    Fields,
     Find,
     annotated_field,
     payload_classes,
     payload_fields,
     returned_keys,
 )
+from lineage_scanner.analysis.code.route import Route
 from lineage_scanner.domain.models import SchemaField, unique_fields
-from lineage_scanner.schemas.orm import DJANGO_HINT, DeclaredModel, Framework, Relation, orm_models, orm_modules
+from lineage_scanner.schemas.orm import (
+    DJANGO_HINT,
+    DeclaredModel,
+    DjangoSettings,
+    Framework,
+    Relation,
+    orm_models,
+    orm_modules,
+)
 
 _HINT: Final = re.compile(
     r"__tablename__|APIRouter|FastAPI|Blueprint|Flask\s*\(|include_router|register_blueprint|pydantic|BaseModel"
-    r"|sqlmodel|SQLModel|Column\s*\(|mapped_column|Mapped\[|Depends\b|" + DJANGO_HINT
+    r"|sqlmodel|SQLModel|Column\s*\(|mapped_column|Mapped\[|Depends\b|" + DJANGO_HINT + "|" + DJANGO_ROUTING_HINT
 )
 _ROUTERS: Final = frozenset({"FastAPI", "APIRouter", "Flask", "Blueprint"})
 _ROUTING: Final = re.compile(r"(?:FastAPI|APIRouter|Flask|Blueprint)\b|include_router|register_blueprint")
@@ -86,30 +96,6 @@ class OrmModel:
         return next((r for r in self.relations if name == (r.lookup if lookup else r.attribute)), None)
 
 
-@dataclass(frozen=True, slots=True)
-class Route:
-    module: str
-    function: str
-    """Qualified name of the handler (``app.api.users.list_users``)."""
-    methods: tuple[str, ...]
-    path: str
-    inputs: tuple[str, ...] = ()
-    """Parameters that carry the request: path and query parameters, the body."""
-    parameters: Fields = ()
-    """The path and query parameters, as attributes of the API."""
-    request: Fields = ()
-    """The fields of the body."""
-    response: Fields = ()
-    """The fields of what the handler returns."""
-    summary: str = ""
-    """The first line of the handler's docstring."""
-
-    @property
-    def fields(self) -> Fields:
-        """The attributes of the endpoint: what it returns and is sent."""
-        return unique_fields((*self.response, *self.request))
-
-
 class ApplicationFacts(Protocol):
     """What code analysis asks about the application a module belongs to."""
 
@@ -117,11 +103,22 @@ class ApplicationFacts(Protocol):
 
     def routes(self, module: str) -> tuple[Route, ...]: ...
 
+    def returned(self, function: str, importer: str) -> Returned | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Returned:
+    """The row a function returns, as its annotation says (``-> Check``; ``-> tuple[Check, bool]``: the first of
+    a tuple)."""
+
+    model: OrmModel
+    first: bool = False
+
 
 class ApplicationIndex:
     """The models and routes of a repository (picklable; shipped to worker processes)."""
 
-    __slots__ = ("_exports", "_models", "_routes")
+    __slots__ = ("_exports", "_models", "_returns", "_routes")
 
     def __init__(
         self,
@@ -129,12 +126,14 @@ class ApplicationIndex:
         models: Iterable[OrmModel] = (),
         routes: Iterable[Route] = (),
         exports: Iterable[tuple[str, str]] = (),
+        returns: Iterable[tuple[str, str, bool]] = (),
     ) -> None:
         self._exports = dict(exports)
         self._models = Declarations({m.name: m for m in models}, modules, self._exports)
         self._routes: dict[str, list[Route]] = defaultdict(list)  # by module
         for route in routes:
             self._routes[route.module].append(route)
+        self._returns = Declarations({f: (model, first) for f, model, first in returns}, modules, self._exports)
 
     @classmethod
     def build(cls, sources: Iterable[tuple[str, str]], paths: Iterable[str]) -> ApplicationIndex:
@@ -143,17 +142,29 @@ class ApplicationIndex:
         wanted = ((path, source) for path, source in sources if is_package(path) or _HINT.search(source))
         modules = orm_modules(wanted)
         exports = {name: target for module in modules for name, target in module.exports}
-        models = [OrmModel.of(model) for model in orm_models(modules, index)]
+        classes = class_declarations(modules, index)
+        declared = list(orm_models(modules, index, classes))
+        models = [OrmModel.of(model) for model in declared]
         payloads = {p.name: p for m in modules for p in payload_classes(m.tree, m.name, m.aliases)}
         routing = [_module_routes(module) for module in modules]
-        routes = _Routing(routing, index, exports).routes(Declarations(payloads, index, exports).find)
-        return cls(index, models, routes, sorted(exports.items()))
+        find = Declarations(payloads, index, exports).find
+        routes = _Routing(routing, index, exports).routes(find)
+        if any("urlpatterns" in module.source for module in modules):
+            tables = Declarations({model.name: model for model in declared}, index, exports)
+            root = DjangoSettings.of(modules).root_urlconf
+            routes.extend(django_routes(modules, classes, tables, index, root, find))
+        rows = Declarations({model.name: model for model in models}, index, exports)
+        returns = sorted(_returned_rows(modules, rows))
+        return cls(index, models, routes, sorted(exports.items()), returns)
 
     @property
-    def entries(self) -> tuple[tuple[OrmModel, ...], tuple[Route, ...], tuple[tuple[str, str], ...]]:
+    def entries(
+        self,
+    ) -> tuple[tuple[OrmModel, ...], tuple[Route, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str, bool], ...]]:
         """What the index holds besides the modules (for the scan cache)."""
         routes = tuple(route for owned in self._routes.values() for route in owned)
-        return tuple(self._models.values()), routes, tuple(self._exports.items())
+        returns = tuple((function, model, first) for function, (model, first) in self._returns.items())
+        return tuple(self._models.values()), routes, tuple(self._exports.items()), returns
 
     def model(self, name: str, importer: str) -> OrmModel | None:
         """The model a qualified name stands for in the module ``importer`` (re-exports are followed)."""
@@ -162,6 +173,12 @@ class ApplicationIndex:
     def routes(self, module: str) -> tuple[Route, ...]:
         """The routes the functions of ``module`` handle."""
         return tuple(self._routes.get(module, ()))
+
+    def returned(self, function: str, importer: str) -> Returned | None:
+        """The row the function a name stands for in ``importer`` returns (``check = get_check(request, code)``)."""
+        found = self._returns.find(function, importer) if self._returns else None
+        model = self._models.get(found[0]) if found is not None else None
+        return Returned(model, found[1]) if model is not None and found is not None else None
 
 
 # ------------------------------------------------------------------------------------------------ routes
@@ -369,6 +386,39 @@ def _path(path: str) -> str:
     """``/users/{user_id:int}`` and Flask's ``/users/<int:user_id>`` are ``/users/{user_id}``."""
     named = _CONVERTER.sub(lambda m: "{" + (m.group(1) or m.group(2)) + "}", path)
     return "/" + re.sub(r"/{2,}", "/", named).strip("/")
+
+
+def _returned_rows(modules: Iterable[PythonModule], models: Declarations[OrmModel]) -> Iterator[tuple[str, str, bool]]:
+    """``(function, model, first)`` of the functions of ``modules`` annotated to return a row of a model."""
+    for module in modules:
+        for statement in module.tree.body:
+            if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef) and statement.returns is not None:
+                annotation, first = _returned(statement.returns)
+                named = module.qualified(annotation) if isinstance(annotation, ast.Name | ast.Attribute) else ""
+                model = models.find(named, module.name) if named else None
+                if model is not None:
+                    yield f"{module.name}.{statement.name}", model.name, first
+
+
+def _returned(annotation: ast.expr) -> tuple[ast.expr, bool]:
+    """What a return annotation names a row of: ``Check``, ``Check | None``, ``Optional[Check]``, ``"Check"``, the first
+    of ``tuple[Check, bool]`` (``True``)."""
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        try:
+            annotation = ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return annotation, False
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        sides = [
+            a for a in (annotation.left, annotation.right) if not (isinstance(a, ast.Constant) and a.value is None)
+        ]
+        return _returned(sides[0]) if len(sides) == 1 else (annotation, False)
+    if isinstance(annotation, ast.Subscript) and dotted(annotation.value).rpartition(".")[2] in ("Optional",):
+        return _returned(annotation.slice)
+    if isinstance(annotation, ast.Subscript) and dotted(annotation.value).rpartition(".")[2] in ("tuple", "Tuple"):
+        elements = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+        return (elements[0], True) if elements else (annotation, False)
+    return annotation, False
 
 
 def application_digest(answer: object) -> str:

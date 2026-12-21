@@ -102,7 +102,8 @@ def annotated_field(name: str, annotation: ast.expr | None, default: ast.expr | 
 
 
 def returned_keys(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Fields:
-    """The keys of the dicts a function returns - one, a list of them, ``jsonify(...)`` -, but for mere answers."""
+    """The keys of the dicts a function returns - one, a list of them, ``jsonify(...)``, ``JsonResponse(...)`` -, but
+    for mere answers."""
     names: dict[str, None] = {}
     for node in ast.walk(function):
         if isinstance(node, ast.Return) and node.value is not None:
@@ -121,6 +122,8 @@ def _keys(node: ast.expr) -> Iterator[str]:
         yield from (k.arg for k in node.keywords if k.arg and k.arg != "status_code")
         for argument in node.args[:1]:
             yield from _keys(argument)
+    elif isinstance(node, ast.Call) and _last(node.func) in ("JsonResponse", "Response") and node.args:
+        yield from _keys(node.args[0])  # Django's and Django REST framework's: the data, then options
 
 
 def _model_fields(model: PayloadModel, find: Find, depth: int = 0) -> Fields:
