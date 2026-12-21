@@ -1,6 +1,6 @@
 [project]
 name = "lineage-scanner"
-version = "0.3.0"
+version = "0.4.0"
 description = "Static data-source discovery and column-level data lineage for polyglot codebases (Python, SQL, JVM, JS/TS, Go, .NET, R, notebooks, configs, IaC)."
 readme = "README.md"
 license = "MIT"

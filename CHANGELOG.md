@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-12-21
 
 ### Added
 - SQLModel classes with `table=True` are tables: named after the class unless they have a `__tablename__`, with the
