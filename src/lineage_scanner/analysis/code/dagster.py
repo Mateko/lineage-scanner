@@ -63,6 +63,11 @@ class _Asset:
     upstream: tuple[str, ...]
     group: str
 
+    @property
+    def name(self) -> str:
+        """Its first key; the name of its function where the key is not known statically (``key=IMPORTED_KEY``)."""
+        return self.keys[0] if self.keys else self.function.name
+
 
 def parse_definitions(tree: ast.Module) -> tuple[Dag, ...]:
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)}
@@ -230,9 +235,9 @@ def _groups(assets: dict[str, _Asset]) -> Iterator[Dag]:
         tasks = []
         for asset in members:
             line = asset.function.lineno
-            upstream_tasks = sorted({local[u].keys[0] for u in asset.upstream if u in local} - {asset.keys[0]})
+            upstream_tasks = sorted({local[u].name for u in asset.upstream if u in local} - {asset.name})
             tasks.append(Task(
-                asset.keys[0], (decorated_span(asset.function),), tuple(upstream_tasks),
+                asset.name, (decorated_span(asset.function),), tuple(upstream_tasks),
                 inlets=tuple(AssetRef(key, line, NAMESPACE) for key in asset.upstream),
                 outlets=tuple(AssetRef(key, line, NAMESPACE) for key in asset.keys),
             ))  # fmt: skip

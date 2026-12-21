@@ -158,3 +158,21 @@ def test_prefect_flows(analyze_code: AnalyzeCode) -> None:
 def test_modules_without_workflows_are_untouched(analyze_code: AnalyzeCode) -> None:
     result = analyze_code("import pandas as pd\n# prefect and dagster are mentioned only\npd.read_csv('a.csv')\n")
     assert {job.name for job in result.jobs} == {"snippet"}
+
+
+def test_an_asset_whose_key_is_not_known_statically_is_named_after_its_function() -> None:
+    source = """
+        from dagster import asset
+        from project.keys import ARCHIVE_KEY
+
+        @asset(key=ARCHIVE_KEY)
+        def archive(): ...
+
+        @asset(deps=[ARCHIVE_KEY])
+        def report(raw): ...
+
+        @asset
+        def raw(): ...
+    """
+    dags = parse_definitions(ast.parse(dedent(source)))
+    assert _upstream(dags, "default") == {"archive": (), "report": ("raw",), "raw": ()}

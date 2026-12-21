@@ -53,7 +53,7 @@ _CLAUSES: Final = (
 _NAVIGATION: Final = (exp.Lag, exp.Lead, exp.FirstValue, exp.LastValue, exp.NthValue)
 """Window functions sqlglot models as aggregates although they read a single value of another row."""
 # sqlglot raises a wide range of internal errors on exotic input; lineage is best effort.
-_LINEAGE_ERRORS: Final = (SqlglotError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError)
+SQLGLOT_ERRORS: Final = (SqlglotError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +102,7 @@ class ColumnLineageResolver:
         qualified, scope, schema = prepared
         try:
             nodes = lineage(None, qualified, schema=schema, dialect=dialect, scope=scope, trim_selects=False)
-        except _LINEAGE_ERRORS:
+        except SQLGLOT_ERRORS:
             return QueryColumns(output_columns=_output_columns(qualified))
         result: list[SqlColumnLineage] = []
         for index, projection in enumerate(qualified.selects):
@@ -133,7 +133,7 @@ class ColumnLineageResolver:
         for candidate in [mapping, {}] if mapping else [{}]:
             try:
                 schema = ensure_schema(candidate, dialect=dialect)
-            except _LINEAGE_ERRORS:
+            except SQLGLOT_ERRORS:
                 continue
             prepared = self._qualify(query, schema, dialect)
             if prepared is not None:
@@ -155,7 +155,7 @@ class ColumnLineageResolver:
                     identify=False,
                 )
                 scope = build_scope(qualified)
-            except _LINEAGE_ERRORS:
+            except SQLGLOT_ERRORS:
                 continue
             if scope is not None and isinstance(qualified, exp.Query):
                 return qualified, scope, schema
@@ -215,7 +215,7 @@ class _Clauses:
             return []
         try:
             node = to_node(column, scope, self._dialect, schema=self._schema, trim_selects=False)
-        except _LINEAGE_ERRORS:
+        except SQLGLOT_ERRORS:
             return []
         return [source for leaf, _ in _leaf_paths(node) if (source := _base_column(leaf)) is not None]
 
@@ -327,7 +327,9 @@ def _leaf_paths(root: Node) -> Iterator[tuple[Node, tuple[Node, ...]]]:
         if not current.downstream:
             yield current, path
         elif len(path) < _MAX_LINEAGE_DEPTH:
-            stack.extend((child, (*path, child)) for child in current.downstream)
+            # sqlglot collects them in a set: without an order of ours, each run would list columns in another one.
+            children = sorted(current.downstream, key=lambda child: child.name, reverse=True)
+            stack.extend((child, (*path, child)) for child in children)
 
 
 def _own_columns(clause: exp.Expr | None, select: exp.Select) -> Iterable[exp.Column]:

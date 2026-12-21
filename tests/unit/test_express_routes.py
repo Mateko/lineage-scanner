@@ -149,6 +149,78 @@ def test_typescript_classes_aliases_and_wrapped_handlers() -> None:
     }
 
 
+def test_each_call_of_a_factory_makes_a_router_of_its_own() -> None:
+    found = _routes(
+        app="""
+            const express = require('express');
+            const { simple, Crud } = require('./simple');
+            const app = express();
+            const list = (req, res) => res.json([]);
+            const cats = simple(list);
+            cats.get('/purr', list);
+            app.use('/cats', cats);
+            app.use('/dogs', simple((req, res) => res.json({})));
+            const one = new Crud();
+            one.router.put('/only', list);
+            app.use('/one', one.router);
+            app.use('/two', new Crud().router);
+        """,
+        simple="""
+            const express = require('express');
+            exports.simple = (handler) => {
+              const router = express.Router();
+              router.get('/', handler);
+              return router;
+            };
+            exports.Crud = class Crud {
+              constructor() { this.router = express.Router(); this.router.post('/', this.create); }
+              create(req, res) { res.json({}); }
+            };
+        """,
+    )
+    assert _served(found) == {
+        "GET /cats/purr": "app.js.list",
+        "GET /cats": "",  # each call gives another handler
+        "GET /dogs": "",
+        "PUT /one/only": "app.js.list",
+        "POST /one": "simple.js.Crud.create",
+        "POST /two": "simple.js.Crud.create",
+    }
+
+
+def test_values_defined_by_each_other_end() -> None:
+    calls = "\n".join(f"f{i}(b, a); f{i}(a, b);" for i in range(12))
+    functions = "\n".join(f"function f{i}(a, b) {{ f{(i + 1) % 12}(b, a); f{(i + 5) % 12}(a, b); }}" for i in range(12))
+    found = express_routes({
+        "app.js": f"const app = require('express')();\nlet a = b; let b = a;\n{functions}\n{calls}\n"
+        "app.get('/x', a);\nfunction g(p, q) { f0(p, q); app.get('/y', p); }\ng(a, b);",
+    })  # fmt: skip
+    assert _served(found) == {"GET /x": "", "GET /y": ""}
+
+
+def test_the_application_of_a_singleton() -> None:
+    found = _routes(
+        main="""
+            const { Server } = require("./server");
+            const app = Server.getInstance().app;
+            app.get("/", (req, res) => res.send(""));
+        """,
+        server_ts="""
+            import express from "express";
+            export class Server {
+              static instance: Server | null = null;
+              app!: express.Express;
+              static getInstance(): Server {
+                if (Server.instance == null) { Server.instance = new Server(); }
+                return Server.instance;
+              }
+              constructor() { this.app = express(); }
+            }
+        """,
+    )
+    assert _served(found) == {"GET /": "main.js.<lambda:4>"}
+
+
 def test_what_a_handler_is_sent_and_answers() -> None:
     (route,) = _routes(
         app="""

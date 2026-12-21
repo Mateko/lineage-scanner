@@ -5,9 +5,9 @@ another module (``app.use("/users", users)``) and the handler is often a functio
 handlers are values here, followed through ``require`` and ``import``, exports, variables, members of objects and
 classes, and functions that return a router (``createRouter(deps)``) or are given one (``require("./routes")(app)``).
 
-Reading starts at the modules that name Express and loads others only as those lead to them. Modules are parsed with
-tree-sitter, never run; without its grammar an application has no routes here, and its calls stay the plain
-``endpoint.js`` findings of the rules.
+Reading starts at the modules that name Express or register paths, and loads others only as those lead to them. Modules
+are parsed with tree-sitter, never run; without its grammar an application has no routes here, and its calls stay the
+plain ``endpoint.js`` findings of the rules.
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 EXPRESS_HINT: Final = re.compile(r"""['"]express['"]""")
+_REGISTERS: Final = re.compile(r"""\.(?:get|post|put|patch|delete|all|use|route)\(\s*['"`]/""")
+"""What a module may do to an application another one creates, without naming Express."""
 _EXTENSIONS: Final = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _TYPESCRIPT: Final = frozenset({".ts", ".tsx", ".mts", ".cts"})
 _ALIAS: Final = re.compile(r"^(?:@/|~/|#/?|(?=src/))")
@@ -58,6 +60,8 @@ _TRANSPARENT: Final = frozenset({
 })  # fmt: skip
 _REPLIES: Final = frozenset({"json", "jsonp", "send"})
 _MAX_DEPTH: Final = 24
+_MAX_SOURCE: Final = 512 * 1024
+"""Longer modules are bundles."""
 _MAX_MOUNTS: Final = 8
 
 
@@ -76,6 +80,8 @@ class _Router:
     module: str
     at: tuple[int, int, str]
     given: bool = False
+    made: tuple[tuple[str, tuple[int, int, str]], ...] = ()
+    """The calls that made it, where a function or a class creates it: each call another router."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +97,8 @@ class _Instance:
     module: _Module
     node: Node
     """The class."""
+    made: tuple[str, tuple[int, int, str]] | None = None
+    """The ``new`` that creates it (``None``: ``this``, any instance)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +159,11 @@ class ExpressRoutes:
 
 def express_routes(sources: Mapping[str, str]) -> ExpressRoutes:
     """The routes the JavaScript and TypeScript modules ``sources`` (path, content) register."""
-    seeds = [path for path, source in sources.items() if EXPRESS_HINT.search(source) and not is_test_path(path)]
-    return _Application(sources).routes(sorted(seeds)) if seeds else ExpressRoutes()
+    code = {p: source for p, source in sources.items() if len(source) <= _MAX_SOURCE and not is_test_path(p)}
+    if not any(EXPRESS_HINT.search(source) for source in code.values()):
+        return ExpressRoutes()
+    seeds = [path for path, source in code.items() if EXPRESS_HINT.search(source) or _REGISTERS.search(source)]
+    return _Application(code).routes(sorted(seeds))
 
 
 class _Application:
@@ -167,9 +178,12 @@ class _Application:
         self._handlers: list[tuple[_Router, Route]] = []
         self._calls: list[tuple[str, int, _Router]] = []
         self._known: dict[tuple[str, tuple[int, int, str]], _Value | None] = {}
+        self._guessed: dict[tuple[str, tuple[int, int, str]], _Value | None] = {}  # without loading modules
         self._loads = True
-        self._arguments: dict[_Router, tuple[_Module, Node]] = {}
-        """What a parameter is given, besides routers."""
+        self._instances: dict[_Router, dict[_Router, None]] = defaultdict(dict)
+        """A router as the function or the class that creates it knows it -> the routers its calls made."""
+        self._arguments: dict[_Router, dict[tuple[str, tuple[int, int, str]], tuple[_Module, Node]]] = defaultdict(dict)
+        """What a parameter is given, besides routers, by the argument."""
         self._registrations: list[tuple[_Module, _Router, tuple[str, ...], int, Node, list[Node]]] = []
         """Verbs called on a router, read when it is known what the parameters around them are given."""
 
@@ -195,7 +209,12 @@ class _Application:
         return ExpressRoutes(tuple(dict.fromkeys(found)), tuple(sorted(lines)))
 
     def _prefixes(self, router: _Router, seen: tuple[_Router, ...] = ()) -> Iterator[str]:
+        instances = [r for r in self._instances.get(router, ()) if r not in seen]
+        for instance in instances:
+            yield from self._prefixes(instance, (*seen, router))
         parents = [m for m in self._mounts.get(router, ()) if m[0] not in seen and len(seen) < _MAX_MOUNTS]
+        if instances and not parents:
+            return
         if not parents and not router.given:  # a parameter nothing is known to be given to is no router
             yield ""
         for parent, at in parents:
@@ -255,6 +274,7 @@ class _Application:
     def _given(self, module: _Module, call: Node, arguments: list[Node]) -> None:
         """A router given to a function or a class of the code base is the router its parameter is."""
         named = [(i, a) for i, a in enumerate(arguments) if a.type in ("identifier", "member_expression", "this")]
+        self._guessed.clear()
         self._loads = False  # most arguments are no router: no reason to read the module they come from
         routers = [(i, r) for i, a in named if (r := self._router(module, a)) is not None]
         self._loads = True
@@ -274,9 +294,8 @@ class _Application:
                 self._mounts[child][(router, "")] = None
         for index, argument in enumerate(arguments[: len(parameters)]):
             if index not in dict(routers) and parameters[index].type == "identifier":
-                self._arguments.setdefault(
-                    _Router(value.module.path, node_key(parameters[index]), given=True), (module, argument)
-                )
+                parameter = _Router(value.module.path, node_key(parameters[index]), given=True)
+                self._arguments[parameter][(module.path, node_key(argument))] = (module, argument)
 
     def _route_call(self, module: _Module, node: Node) -> tuple[Node, Node] | None:
         """The router and the path of ``router.route(path)``, below the verbs chained to it."""
@@ -335,13 +354,13 @@ class _Application:
         """What an expression stands for, where it is a router or leads to one or to a handler."""
         node = _bare(node)
         key = (module.path, node_key(node))
-        if key in self._known:
-            return self._known[key]
+        known = self._known if self._loads else self._guessed
+        if key in known:
+            return known[key]
         if depth > _MAX_DEPTH:
             return None
-        value = self._read(module, node, depth + 1)
-        if self._loads and depth == 0:  # else what a module not loaded, or the depth, hides is not known
-            self._known[key] = value
+        known[key] = None  # what is defined by itself stands for nothing; each expression is read once
+        known[key] = value = self._read(module, node, depth + 1)
         return value
 
     def _read(self, module: _Module, node: Node, depth: int) -> _Value | None:
@@ -375,8 +394,11 @@ class _Application:
             return self._member(value, found.name, depth) if value else None
         if isinstance(found, _Parameter):
             parameter = _Router(module.path, node_key(found.node), given=True)
-            given = self._arguments.get(parameter)
-            return self._value(*given, depth) if given is not None else parameter
+            given = self._arguments.get(parameter, {})
+            values = {self._value(*argument, depth) for argument in given.values()}
+            if len(values) > 1:  # what each call gives is another value
+                return None
+            return next(iter(values), parameter)
         return self._value(module, found, depth) if found is not None else None
 
     def _made(self, module: _Module, node: Node, depth: int) -> _Value | None:
@@ -396,18 +418,30 @@ class _Application:
         value = self._value(module, callee, depth)
         if isinstance(value, _External) and value.name in _FACTORIES:
             return _Router(module.path, node_key(node))
-        for argument in reversed(arguments) if node.type == "call_expression" else ():
-            if _bare(argument).type in _FUNCTIONS:  # const list = asyncHandler(async (req, res) => ...)
-                return _Code(module, _bare(argument))
-        if not isinstance(value, _Code):
-            return None
-        if value.node.type in _CLASSES:
-            return _Instance(value.module, value.node)
-        if value.node.type in _FUNCTIONS:
-            for returned in _returned(value.node):
-                if (result := self._value(value.module, returned, depth)) is not None:
-                    return result
-        return None
+        result: _Value | None = None
+        if isinstance(value, _Code) and value.node.type in _CLASSES:
+            result = _Instance(value.module, value.node, (module.path, node_key(node)))
+        elif isinstance(value, _Code) and value.node.type in _FUNCTIONS:
+            results = (self._value(value.module, returned, depth) for returned in _returned(value.node))
+            result = next((r for r in results if r is not None), None)
+            result = self._own(result, value.module, value.node, (module.path, node_key(node)))
+        if result is None or isinstance(result, _Code):
+            for argument in reversed(arguments):
+                if _bare(argument).type in _FUNCTIONS:  # const list = asyncHandler(async (req, res) => ...)
+                    return _Code(module, _bare(argument))
+        return result
+
+    def _own(
+        self, value: _Value | None, module: _Module, node: Node, call: tuple[str, tuple[int, int, str]]
+    ) -> _Value | None:
+        """The router a call made, where ``node`` - a function, a class - creates one each time."""
+        if not isinstance(value, _Router) or value.given or value.module != module.path:
+            return value
+        if not (node.start_byte <= value.at[0] and value.at[1] <= node.end_byte) or len(value.made) >= _MAX_MOUNTS:
+            return value
+        made = replace(value, made=(*value.made, call))
+        self._instances[value][made] = None
+        return made
 
     def _member(self, value: _Value, name: str, depth: int) -> _Value | None:
         if isinstance(value, _External):
@@ -415,7 +449,8 @@ class _Application:
         if isinstance(value, _Namespace):
             return self._exported(value.module, name, depth)
         if isinstance(value, _Instance):
-            return self._field(value, name, depth)
+            found = self._field(value, name, depth)
+            return self._own(found, value.module, value.node, value.made) if value.made is not None else found
         if isinstance(value, _Code) and value.node.type in ("object", *_FUNCTIONS):
             given = value.module.members.get(_owner(value.node), {}).get(name)
             if given is not None:
@@ -427,8 +462,8 @@ class _Application:
                 if pair.type == "method_definition" and _text(pair.child_by_field_name("name")) == name:
                     return _Code(value.module, pair)
                 if pair.type == "pair" and _text(pair.child_by_field_name("key")).strip("'\"") == name:
-                    found = pair.child_by_field_name("value")
-                    return self._value(value.module, found, depth) if found is not None else None
+                    member = pair.child_by_field_name("value")
+                    return self._value(value.module, member, depth) if member is not None else None
         if isinstance(value, _Code) and value.node.type in _CLASSES:  # a static member
             return self._field(_Instance(value.module, value.node), name, depth)
         return None
@@ -446,8 +481,11 @@ class _Application:
                     return next((r for r in results if r is not None), None)
                 return _Code(value.module, member)
             given = member.child_by_field_name("value")
-            if given is not None:
-                return self._value(value.module, given, depth)
+            if given is not None and (found := self._value(value.module, given, depth)) is not None:
+                return found
+        static = value.module.members.get(_text(value.node.child_by_field_name("name")), {}).get(name)
+        if static is not None and (found := self._value(value.module, static, depth)) is not None:
+            return found  # Server.instance = new Server()
         for right in value.module.fields.get(node_key(value.node), {}).get(name, ()):
             if (found := self._value(value.module, right, depth)) is not None:
                 return found

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 from lineage_scanner.analysis.sql import RelationSchema, SchemaCatalog, SqlAnalyzer
@@ -232,3 +236,32 @@ def test_an_empty_string_in_double_quotes_is_no_column() -> None:
     assert column_lineage("INSERT INTO t SELECT a.id FROM a WHERE TRIM(a.name) != \"\"") == {
         ("id", "a.id", "IDENTITY"), ("", "a.name", "FILTER"),
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("error", [IndexError, AttributeError, TypeError])
+def test_a_failure_inside_the_sql_parser_is_no_failure_of_the_file(
+    error: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise error("inside sqlglot")
+
+    monkeypatch.setattr("lineage_scanner.analysis.sql.analyzer.sqlglot.parse_one", fail)
+    analysis = SqlAnalyzer().analyze("insert into t select a from s")
+    assert [(s.sources, s.targets) for s in analysis.statements] == [(("s",), ("t",))]
+    assert analysis.errors
+
+
+def test_columns_are_listed_in_the_same_order_in_every_run() -> None:
+    script = (
+        "from lineage_scanner.analysis.sql import SqlAnalyzer;"
+        "a = SqlAnalyzer().analyze('insert into t select concat(e, d, c, b, a) as x from s');"
+        "print([c.source_column for c in a.statements[0].columns])"
+    )
+    runs = {
+        subprocess.run(
+            [sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True, text=True, check=True,
+        ).stdout
+        for seed in range(4)
+    }  # fmt: skip
+    assert runs == {"['a', 'b', 'c', 'd', 'e']\n"}

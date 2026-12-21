@@ -22,10 +22,10 @@ from typing import Final
 import sqlglot
 from sqlglot import TokenType, exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.errors import ErrorLevel, SqlglotError
+from sqlglot.errors import ErrorLevel
 
 from lineage_scanner.analysis.sql.catalog import SchemaLookup
-from lineage_scanner.analysis.sql.columns import ColumnLineageResolver, SqlColumnLineage, table_name
+from lineage_scanner.analysis.sql.columns import SQLGLOT_ERRORS, ColumnLineageResolver, SqlColumnLineage, table_name
 from lineage_scanner.analysis.sql.templating import TemplateInfo, render_template
 from lineage_scanner.domain.models import SchemaField
 from lineage_scanner.domain.naming import normalize_table_name
@@ -242,7 +242,7 @@ class SqlAnalyzer:
         """Split into statements, keeping the 1-based start line of each."""
         try:
             tokens = Dialect.get_or_raise(self._dialect).tokenize(sql)
-        except (SqlglotError, ValueError):
+        except SQLGLOT_ERRORS:
             return _naive_split(sql)
         chunks: list[tuple[str, int]] = []
         start: int | None = None
@@ -265,7 +265,7 @@ class SqlAnalyzer:
         for dialect in self._dialects:
             try:
                 parsed = sqlglot.parse_one(text, read=dialect, error_level=ErrorLevel.RAISE)
-            except (SqlglotError, ValueError, RecursionError):
+            except SQLGLOT_ERRORS:  # text that only looks like SQL makes its parser fail in many ways
                 continue
             if parsed is not None and not isinstance(parsed, exp.Command):
                 return parsed, dialect

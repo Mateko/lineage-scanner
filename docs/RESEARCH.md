@@ -1230,11 +1230,22 @@ Flowise's migrations 202 flows between tables that exchange nothing; 30 are left
 and on Flowise; it took 4.5 s while it built a code model of every module it read. A scan of directus takes about 9.5 s
 instead of 8.2 s (two runs each).
 
+Before the release the whole scanner was run on 18 repositories no measurement had used, cloned for it: Unleash, wiki.js,
+actual, uptime-kuma, cypress-realworld-app, 5e-srd-api, express, mealie, redash, django-oscar, telemetry-airflow,
+ol-data-platform, dbt_shopify, terraform-google-bigquery, mall, memos, eShop and monica. That found what the five above had not:
+one identity for all routers a factory makes (1,092 routes of 5e-srd-api instead of 136), an evaluation of parameters given
+to each other that did not end (actual), and, in 0.4.0 already, 14 files lost to errors inside sqlglot or to a Dagster
+asset with an unknown key, and an order of columns that changed with every run. Registrations counted with a regular
+expression in the files that name Express are all explained: 68 of actual, 38 of uptime-kuma, 34 of
+cypress-realworld-app, 273 of directus, 180 of Flowise; NodeBB's two missing ones are in a loop. Unleash wraps Express in
+a `Controller` with a `route({ method, path, handler })` of its own, which is not followed.
+
 ### ADR-65: Routers are values, followed from the modules that name Express
 *Context:* Express has no declarations: a route is a call on an object that another module mounts, and its handler is a
 value too. *Decision:* the pre-pass evaluates expressions as far as they lead to a router or a function, on the syntax
 trees of tree-sitter. A parameter is a router of its own, mounted without a prefix on each router it is given; one nothing
-is known to be given to has no routes. A handler is the function a wrapper is given, not what the wrapper returns.
+is known to be given to has no routes. Each call of a function, and each `new` of a class, that creates a router makes
+another one, which has the routes registered inside and its own. A handler that is another function in each call is unknown. A handler is the function a wrapper is given, not what the wrapper returns.
 Applications of tests are left out. *Consequences:* routes registered in loops or by helpers of the code base are not
 found, and stay findings of `endpoint.js`; without the grammar of tree-sitter there are no routes.
 

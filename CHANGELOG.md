@@ -19,6 +19,13 @@
 - A table whose rows only choose what is deleted (`DELETE FROM posts WHERE user_id IN (${ids})`) is no source of the
   table they are deleted from.
 
+### Fixed
+- A file with text that only looks like SQL no longer loses its lineage where the parser of sqlglot fails on it with an
+  error of its own (`IndexError`, `AttributeError`): the statement is read by the fallback, as other unparsable ones.
+- A module with a Dagster asset whose key is not known statically (`key=IMPORTED_KEY`) no longer fails: the asset is
+  named after its function.
+- Columns are listed in the same order in every run; reports of the same code are the same.
+
 ## 0.4.0 - 2026-12-21
 
 ### Added
