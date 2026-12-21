@@ -121,7 +121,7 @@ _MERMAID_SHAPES: Final[dict[DatasetKind, tuple[str, str]]] = {
 
 def _lineage_datasets(graph: LineageGraph, limit: int) -> list[Dataset]:
     ids = {d.id for f in graph.flows for d in (f.source, f.target)}
-    ranked = sorted(ids, key=lambda i: -graph.flow_graph.degree(i))
+    ranked = sorted(ids, key=lambda i: (-graph.flow_graph.degree(i), i))
     return [graph.datasets[i] for i in sorted(ranked[:limit])]
 
 

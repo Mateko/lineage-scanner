@@ -251,12 +251,16 @@ def test_a_failure_inside_the_sql_parser_is_no_failure_of_the_file(
     assert analysis.errors
 
 
-def test_columns_are_listed_in_the_same_order_in_every_run() -> None:
-    script = (
-        "from lineage_scanner.analysis.sql import SqlAnalyzer;"
-        "a = SqlAnalyzer().analyze('insert into t select concat(e, d, c, b, a) as x from s');"
-        "print([c.source_column for c in a.statements[0].columns])"
-    )
+def test_reports_are_the_same_in_every_run() -> None:
+    script = """
+from lineage_scanner.analysis.sql import RelationSchema, SchemaCatalog, SqlAnalyzer
+
+read = SqlAnalyzer().analyze("insert into t select concat(e, d, c, b, a) as x from s").statements[0]
+print([c.source_column for c in read.columns])
+catalog = SchemaCatalog([RelationSchema("s", ("id",))])
+star = "insert into t select s.* from s where s.e = 1 and s.d = 1 and s.c = 1 and s.b = 1"
+print([c.source_column for c in SqlAnalyzer(catalog=catalog).analyze(star).statements[0].columns])
+"""
     runs = {
         subprocess.run(
             [sys.executable, "-c", script], env={**os.environ, "PYTHONHASHSEED": str(seed)},
@@ -264,4 +268,5 @@ def test_columns_are_listed_in_the_same_order_in_every_run() -> None:
         ).stdout
         for seed in range(4)
     }  # fmt: skip
-    assert runs == {"['a', 'b', 'c', 'd', 'e']\n"}
+    assert len(runs) == 1
+    assert runs.pop().startswith("['a', 'b', 'c', 'd', 'e']\n")

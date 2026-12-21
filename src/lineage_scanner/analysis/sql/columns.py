@@ -364,17 +364,17 @@ def _parts(table: exp.Table) -> tuple[str, ...]:
     return tuple(part.name for part in table.parts if isinstance(part, exp.Identifier))
 
 
-def _qualified_columns(query: exp.Query, tables: list[exp.Table]) -> dict[tuple[str, ...], set[str]]:
+def _qualified_columns(query: exp.Query, tables: list[exp.Table]) -> dict[tuple[str, ...], list[str]]:
     """Columns the query qualifies with a table's alias (``f.code`` -> ``oms.fills: {code}``)."""
     by_alias: dict[str, tuple[str, ...]] = {}
     for table in tables:
         by_alias.setdefault(table.alias_or_name.lower(), _parts(table))
-    columns: dict[tuple[str, ...], set[str]] = {}
+    columns: dict[tuple[str, ...], dict[str, None]] = {}  # in the order of the query
     for column in query.find_all(exp.Column):
         parts = by_alias.get(column.table.lower()) if column.table else None
         if parts is not None and not column.is_star:
-            columns.setdefault(parts, set()).add(column.name)
-    return columns
+            columns.setdefault(parts, {})[column.name] = None
+    return {parts: list(names) for parts, names in columns.items()}
 
 
 def _as_is(query: exp.Query) -> exp.Query:
