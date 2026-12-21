@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 HOMEPAGE = "https://entitix.tech"
 """Entitix, who develop lineage-scanner: OpenLineage ``producer`` URIs, reports and the HTTP user agent refer to it."""
 

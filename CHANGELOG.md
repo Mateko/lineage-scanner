@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-21
 
 ### Added
 - Express routes (JavaScript, TypeScript; needs the `treesitter` extra) with the path and methods they are served under:
@@ -24,7 +24,8 @@
   error of its own (`IndexError`, `AttributeError`): the statement is read by the fallback, as other unparsable ones.
 - A module with a Dagster asset whose key is not known statically (`key=IMPORTED_KEY`) no longer fails: the asset is
   named after its function.
-- Columns are listed in the same order in every run; reports of the same code are the same.
+- An address with an index in it (`http://localhost:${apis[0].port}/items`) no longer fails its file.
+- Columns and the nodes of a limited chart are in the same order in every run; reports of the same code are the same.
 
 ## 0.4.0 - 2026-12-21
 
