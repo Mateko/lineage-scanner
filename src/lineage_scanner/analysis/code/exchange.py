@@ -84,7 +84,7 @@ def _with_columns(graph: LineageGraph, routes: RoutesOf) -> LineageGraph:
     handlers: dict[tuple[str, str, str], list[int]] = defaultdict(list)  # a handler of two paths: each its own
     for index, flow in enumerate(graph.flows):
         ends = _ends(flow)
-        if not flow.columns and ends is not None and flow.scope and flow.job.source_path.endswith(".py"):
+        if not flow.columns and ends is not None and flow.scope:
             endpoint = flow.target if ends == "response" else flow.source
             handlers[(flow.job.source_path, flow.scope, endpoint.id)].append(index)
     if not handlers:

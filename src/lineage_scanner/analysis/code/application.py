@@ -1,4 +1,4 @@
-"""What a Python web application declares: the tables of its ORM models and the routes of its API.
+"""What a web application declares: the tables of its ORM models and the routes of its API.
 
 Both span modules - a model is imported from ``app.models``, a router is mounted under a prefix by another
 module -, so they are collected from the whole repository before extraction, as facts a file may consult:
@@ -9,7 +9,8 @@ module -, so they are collected from the whole repository before extraction, as 
   parameters that carry the request, not a dependency (``Depends(get_db)``, a session), and the fields of what it is
   sent and of what it returns (:mod:`lineage_scanner.analysis.code.payload_models`).
 
-Python is read with :mod:`ast`, so nothing is imported or run.
+Python is read with :mod:`ast`, so nothing is imported or run. The routes of Express applications (JavaScript,
+TypeScript) are read by :mod:`lineage_scanner.analysis.code.express_routes`.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from lineage_scanner.analysis.code.declarations import (
     keywords,
 )
 from lineage_scanner.analysis.code.django_routes import DJANGO_ROUTING_HINT, django_routes
+from lineage_scanner.analysis.code.express_routes import express_routes
 from lineage_scanner.analysis.code.modules import ModuleIndex, is_package
 from lineage_scanner.analysis.code.payload_models import (
     Find,
@@ -105,6 +107,8 @@ class ApplicationFacts(Protocol):
 
     def returned(self, function: str, importer: str) -> Returned | None: ...
 
+    def registered(self, module: str) -> tuple[int, ...]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class Returned:
@@ -118,7 +122,7 @@ class Returned:
 class ApplicationIndex:
     """The models and routes of a repository (picklable; shipped to worker processes)."""
 
-    __slots__ = ("_exports", "_models", "_returns", "_routes")
+    __slots__ = ("_exports", "_models", "_registered", "_returns", "_routes")
 
     def __init__(
         self,
@@ -127,17 +131,24 @@ class ApplicationIndex:
         routes: Iterable[Route] = (),
         exports: Iterable[tuple[str, str]] = (),
         returns: Iterable[tuple[str, str, bool]] = (),
+        registered: Iterable[tuple[str, int]] = (),
     ) -> None:
         self._exports = dict(exports)
         self._models = Declarations({m.name: m for m in models}, modules, self._exports)
         self._routes: dict[str, list[Route]] = defaultdict(list)  # by module
         for route in routes:
             self._routes[route.module].append(route)
+        self._registered: dict[str, list[int]] = defaultdict(list)  # by module
+        for module, line in registered:
+            self._registered[module].append(line)
         self._returns = Declarations({f: (model, first) for f, model, first in returns}, modules, self._exports)
 
     @classmethod
-    def build(cls, sources: Iterable[tuple[str, str]], paths: Iterable[str]) -> ApplicationIndex:
-        """The index of ``sources`` (path, content), among the Python files ``paths`` of the repository."""
+    def build(
+        cls, sources: Iterable[tuple[str, str]], paths: Iterable[str], scripts: Mapping[str, str] | None = None
+    ) -> ApplicationIndex:
+        """The index of ``sources`` (path, content), among the Python files ``paths`` of the repository, and of its
+        JavaScript and TypeScript modules ``scripts``."""
         index = ModuleIndex.from_paths(paths)
         wanted = ((path, source) for path, source in sources if is_package(path) or _HINT.search(source))
         modules = orm_modules(wanted)
@@ -155,16 +166,24 @@ class ApplicationIndex:
             routes.extend(django_routes(modules, classes, tables, index, root, find))
         rows = Declarations({model.name: model for model in models}, index, exports)
         returns = sorted(_returned_rows(modules, rows))
-        return cls(index, models, routes, sorted(exports.items()), returns)
+        express = express_routes(scripts or {})
+        return cls(index, models, [*routes, *express.routes], sorted(exports.items()), returns, express.registered)
 
     @property
     def entries(
         self,
-    ) -> tuple[tuple[OrmModel, ...], tuple[Route, ...], tuple[tuple[str, str], ...], tuple[tuple[str, str, bool], ...]]:
+    ) -> tuple[
+        tuple[OrmModel, ...],
+        tuple[Route, ...],
+        tuple[tuple[str, str], ...],
+        tuple[tuple[str, str, bool], ...],
+        tuple[tuple[str, int], ...],
+    ]:
         """What the index holds besides the modules (for the scan cache)."""
         routes = tuple(route for owned in self._routes.values() for route in owned)
         returns = tuple((function, model, first) for function, (model, first) in self._returns.items())
-        return tuple(self._models.values()), routes, tuple(self._exports.items()), returns
+        registered = tuple((module, line) for module, lines in self._registered.items() for line in lines)
+        return tuple(self._models.values()), routes, tuple(self._exports.items()), returns, registered
 
     def model(self, name: str, importer: str) -> OrmModel | None:
         """The model a qualified name stands for in the module ``importer`` (re-exports are followed)."""
@@ -173,6 +192,10 @@ class ApplicationIndex:
     def routes(self, module: str) -> tuple[Route, ...]:
         """The routes the functions of ``module`` handle."""
         return tuple(self._routes.get(module, ()))
+
+    def registered(self, module: str) -> tuple[int, ...]:
+        """The lines of ``module`` whose calls register the routes of an Express application, or mount a router."""
+        return tuple(self._registered.get(module, ()))
 
     def returned(self, function: str, importer: str) -> Returned | None:
         """The row the function a name stands for in ``importer`` returns (``check = get_check(request, code)``)."""

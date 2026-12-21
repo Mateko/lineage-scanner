@@ -5,7 +5,8 @@
   it consulted; it is reused when the key matches and the trace still verifies.
 * Per repository: the schema catalog changes rarely ("durable" input, as Salsa calls it) - it is reused as a
   whole while the files the schema providers read are unchanged; so are the Dagster index and the models and routes
-  of applications, while no Python file changes (any of them may configure a code location or mount a router).
+  of applications, while no Python file (for the routes: nor JavaScript or TypeScript file) changes (any of them may
+  configure a code location or mount a router).
 
 Cross-module linking and graph building are cheap and always run on the complete set of results.
 """
@@ -109,8 +110,8 @@ class ScanCache:
         self._pending.facts.append((SCHEMAS, key, payload))
 
     # ------------------------------------------------- Dagster, applications
-    def python_key(self, python: Iterable[SourceFile]) -> str:
-        return digest(self._context, *(f"{f.relative_path}={self._digests.get(f.relative_path, '')}" for f in python))
+    def modules_key(self, modules: Iterable[SourceFile]) -> str:
+        return digest(self._context, *(f"{f.relative_path}={self._digests.get(f.relative_path, '')}" for f in modules))
 
     def dagster(self, key: str) -> DagsterIndex | None:
         payload = self._store.fact(DAGSTER, key)

@@ -45,6 +45,8 @@ class Route:
     line: int = 0
     """Where the view of a generic action is declared."""
     saves: tuple[Save, ...] = ()
+    reply: str = ""
+    """The parameter a handler answers with (Express's ``res``); ``""``: it returns the response."""
 
     @property
     def fields(self) -> Fields:

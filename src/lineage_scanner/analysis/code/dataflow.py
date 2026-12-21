@@ -108,6 +108,8 @@ class ApplicationContext:
     """Writes by assignment (``user.name = ...``), by event id."""
     queries: Mapping[int, int | str | None] = field(default_factory=dict)
     """Calls that build a query -> the call or name they extend: their arguments choose rows."""
+    replies: Mapping[int, Sequence[Access]] = field(default_factory=dict)
+    """Calls a handler answers with (Express's ``res.json(rows)``) -> writing it to the endpoints it serves."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,9 @@ class _Run:
             state.calls[call.id] = self._query_taint(call, state, function)
             return
         incoming = self._taint(call.names, call.inputs, state, function)
+        served = frozenset(handler.endpoint for handler in self._application.handlers.get(scope, ()))
+        for reply in self._application.replies.get(call.id, ()):
+            self._record_write(reply, incoming - served, scope)
         callee_scope = self._resolve_local(call, function)
         if callee_scope is not None and callee_scope != scope:
             state.calls[call.id] = self._apply_summary(callee_scope, call, scope, state, function)

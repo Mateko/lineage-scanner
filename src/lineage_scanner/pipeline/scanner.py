@@ -137,7 +137,7 @@ class Scanner:
     def index_dagster(root: Path, files: list[SourceFile], cache: ScanCache | None = None) -> DagsterIndex:
         """Where the IO managers of the repository's Dagster code locations store each asset."""
         python = [f for f in files if f.language is Language.PYTHON]
-        key = cache.python_key(python) if cache is not None else ""
+        key = cache.modules_key(python) if cache is not None else ""
         index = cache.dagster(key) if cache is not None else None
         if index is None:
             sources = [(f.relative_path, text) for f in python if "dagster" in (text := f.read_text())]
@@ -148,13 +148,18 @@ class Scanner:
 
     @staticmethod
     def index_application(files: list[SourceFile], cache: ScanCache | None = None) -> ApplicationIndex:
-        """The ORM models and API routes the repository's Python modules declare."""
+        """The ORM models and API routes the repository's Python, JavaScript and TypeScript modules declare."""
         python = [f for f in files if f.language is Language.PYTHON]
+        scripts = [f for f in files if f.language in (Language.JAVASCRIPT, Language.TYPESCRIPT)]
         paths = [f.relative_path for f in python]
-        key = cache.python_key(python) if cache is not None else ""
+        key = cache.modules_key([*python, *scripts]) if cache is not None else ""
         index = cache.application(key, paths) if cache is not None else None
         if index is None:
-            index = ApplicationIndex.build(((f.relative_path, f.read_text()) for f in python), paths)
+            index = ApplicationIndex.build(
+                ((f.relative_path, f.read_text()) for f in python),
+                paths,
+                {f.relative_path: f.read_text() for f in scripts},
+            )
             if cache is not None:
                 cache.remember_application(key, index)
         return index

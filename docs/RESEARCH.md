@@ -100,7 +100,8 @@ and transferable between worker processes.
 * ~~The queries of an ORM (`session.query(User)`, `select(User)`) as reads of its tables; routes linked to the tables
   their handlers use; an API as an entity per resource.~~ (see section 19) ~~SQLModel models, mixins of other
   modules.~~ (see section 22) ~~Django models and their queries.~~ (see section 23) ~~Django routes.~~ (see section
-  24) Remaining: Express routes.
+  24) ~~Express routes.~~ (see section 25) Remaining: the ORMs of JavaScript (Prisma, Sequelize, TypeORM, Mongoose) and
+  its calls across modules.
 
 ## 5. Schema-aware and indirect column lineage (0.2)
 
@@ -1192,3 +1193,58 @@ another module serves is a resource when it names rows (`members`) or the module
 (`teams/{id}/dashboard`), not when a module of many pages serves it (`checks/{code}/name`).
 *Consequences:* a resource named by a verb and served alone (`teams/{id}/import`) is a resource only where
 rows follow it.
+
+## 25. Express's routes
+
+### Sources consulted
+
+| Source | Take-away |
+|---|---|
+| `express` 5.3.0, `lib/application.js` (`app.use`) | The first argument is the path unless it, or the first element of an array, is a function; every function after it, arrays flattened, is mounted under it. |
+| `router` 2.3.0, `index.js` | `router.route(path)` returns a route whose verbs chain; `router[method]` is `this.route(path)[method](...)` and returns the router; `all` answers every method; `listRoutes()` lists paths, methods and mounted routers. |
+| node-express-boilerplate, node-express-realworld-example-app, NodeBB, directus, Flowise (heads of 2026-12-21) | How Express code routes. Handlers are wrapped (`catchAsync(async (req, res) => ...)`), named in controllers and bound; NodeBB hands `app` and an object of controllers from function to function and sets the members of `module.exports` one by one; Flowise mounts its routers with 71 calls in one index. |
+
+### Verified hands-on (Express 5.3.0, router 2.3.0)
+
+A project of our own - nested routers, a mount behind middleware, two paths for one router, a prefix from a constant, a
+router factory, a module that is given `app`, `route().get().post()`, `all`, wrapped handlers, controllers - was listed by
+Express's own `listRoutes()`: the scanner's 24 operations are Express's, path for path and method for method (`all`
+counted as five methods, without the `HEAD` Express adds to `GET`). The code of the cloned projects was not run.
+
+Measured against 0.4.0, both with the parsers of tree-sitter:
+
+| Repository | Served operations | With their handler | Plain `endpoint.js` findings |
+|---|---|---|---|
+| node-express-boilerplate | 0 -> 15 | 13 | 14 -> 2 |
+| node-express-realworld-example-app | 0 -> 20 | 20 | 20 -> 0 |
+| NodeBB | 0 -> 78 | 77 | 118 -> 50 |
+| directus | 0 -> 273 | 273 | 328 -> 14 |
+| Flowise | 0 -> 326 | 325 | 399 -> 7 |
+
+None of them gains a flow between an endpoint and a table: their handlers call services of other modules, which query
+through Prisma, Mongoose, TypeORM or query builders. In the project above, whose handlers run SQL, all ten are there. So
+the ORMs of JavaScript and its calls across modules are what is missing next.
+
+One step on the way was wrong and is not in the result: following ids into `DELETE ... WHERE id IN (${ids})` gave
+Flowise's migrations 202 flows between tables that exchange nothing; 30 are left. The collector takes 0.9 s on directus
+and on Flowise; it took 4.5 s while it built a code model of every module it read. A scan of directus takes about 9.5 s
+instead of 8.2 s (two runs each).
+
+### ADR-65: Routers are values, followed from the modules that name Express
+*Context:* Express has no declarations: a route is a call on an object that another module mounts, and its handler is a
+value too. *Decision:* the pre-pass evaluates expressions as far as they lead to a router or a function, on the syntax
+trees of tree-sitter. A parameter is a router of its own, mounted without a prefix on each router it is given; one nothing
+is known to be given to has no routes. A handler is the function a wrapper is given, not what the wrapper returns.
+Applications of tests are left out. *Consequences:* routes registered in loops or by helpers of the code base are not
+found, and stay findings of `endpoint.js`; without the grammar of tree-sitter there are no routes.
+
+### ADR-66: A handler answers with a call
+*Context:* data flow knows what a function returns; an Express handler calls `res.json(rows)`, often in a callback.
+*Decision:* such calls write to the endpoints of the handler, unless they refuse (`res.status(404).json(...)`). The
+parameters of a callback are the result of the call it is given to (`(err, rows) => ...`), or what `then` and `map` are
+called on. *Consequences:* a response sent by a helper (`sendOk(res, rows)`) of another module is not seen.
+
+### ADR-67: Rows that choose what is deleted are no source
+*Context:* `DELETE FROM posts WHERE user_id IN (${ids})` depends on the rows of `users`, but copies nothing of them.
+*Decision:* a delete has no table as its source, in any language; the request that names the row stays one.
+*Consequences:* the dependency is not in the graph, only both accesses are.

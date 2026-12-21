@@ -56,9 +56,11 @@ def carries(source: Dataset, write: Access) -> bool:
     """Whether data-flow from ``source`` into ``write`` is a flow of data.
 
     An application reads rows to check and to refer to them (the parent of a new row, the user of the session)
-    far more than to copy them, so a table another table's rows are written after is no source of it.
+    far more than to copy them, so a table another table's rows are written after is no source of it. Nor is one
+    whose rows only say which others to delete (``DELETE FROM posts WHERE user_id IN ({ids})``).
     """
-    return not (write.detector in ORM_DETECTORS and source.kind is DatasetKind.TABLE)
+    chooses = write.detector in ORM_DETECTORS or write.attributes.get("statement", "").upper() == "DELETE"
+    return not (chooses and source.kind is DatasetKind.TABLE)
 
 
 def placeholders(text: str) -> tuple[str, ...]:

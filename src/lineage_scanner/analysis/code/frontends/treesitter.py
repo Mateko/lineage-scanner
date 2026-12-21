@@ -13,7 +13,7 @@ from __future__ import annotations
 import importlib
 import itertools
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final
@@ -28,6 +28,7 @@ from lineage_scanner.analysis.code.model import (
     CodeModel,
     FrontendError,
     FunctionDef,
+    Return,
     StringLiteral,
 )
 from lineage_scanner.discovery.languages import Language
@@ -73,6 +74,13 @@ _UI_ATTRIBUTES: Final = frozenset({
 """JSX attributes whose value is text the interface shows, never data the code uses."""
 _CLASSES: Final = frozenset({"class_declaration", "class", "abstract_class_declaration"})
 _JS_LANGUAGES: Final = frozenset({Language.JAVASCRIPT, Language.TYPESCRIPT})
+_VERBS: Final = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "all"})
+_MAX_WRAPPERS: Final = 4
+_REQUEST: Final = re.compile(r"_?req(?:uest)?")
+_ERROR: Final = re.compile(r"_*(?:e|er|err|error)?\d*|\w*(?:Err|Error)")
+"""The first parameter of a callback of Node.js (``(err, rows) => ...``)."""
+_ITERATES: Final = frozenset({"then", "map", "forEach", "filter", "flatMap", "find", "some", "every"})
+"""Methods that hand what they are called on, or its elements, to the function they are given."""
 _PARENS: Final = re.compile(r"\([^()]*\)")
 _IDENTIFIER_TYPES: Final = ("identifier", "simple_identifier", "variable_name", "constant", "name")
 _COMPOSITE_LITERALS: Final = frozenset({"composite_literal", "struct_expression"})
@@ -97,6 +105,41 @@ def _parser_for(language: Language) -> Parser | None:
     except (ImportError, AttributeError, ValueError, TypeError, OSError):
         return None
     return parser
+
+
+class SyntaxTree:
+    """A parsed module, and the scope each of its functions has in the :class:`CodeModel` of the module."""
+
+    __slots__ = ("_walker", "root")
+
+    def __init__(self, root: Node, walker: _Walker) -> None:
+        self.root = root
+        self._walker = walker
+
+    def scope(self, function: Node) -> str:
+        """The scope of a function: its own, or for a callback that of the function around it."""
+        names: list[str] = []
+        node: Node | None = function
+        while node is not None:
+            opened = self._walker.opened(node)
+            if opened is not None:
+                name, owner = opened
+                names.append(f"{owner}.{name}" if owner else name)
+            node = node.parent
+        return ".".join(reversed(names)) or MODULE_SCOPE
+
+
+def syntax_tree(source: str, language: Language) -> SyntaxTree | None:
+    """The syntax tree of a module (``None``: its grammar is not installed, or it cannot be parsed)."""
+    parser = _parser_for(language)
+    if parser is None:
+        return None
+    data = source.encode("utf-8")
+    try:
+        tree = parser.parse(data)
+    except (ValueError, RuntimeError):
+        return None
+    return SyntaxTree(tree.root_node, _Walker(data, language, []))
 
 
 class TreeSitterFrontend:
@@ -142,7 +185,7 @@ class _Walker:
         self._calls: dict[int, CallSite] = {}
         self._constants: dict[str, str] = {}
         self._scopes: list[str] = [MODULE_SCOPE]
-        self._scoped: set[tuple[int, int, str]] = set()  # function expressions that opened a scope
+        self._opened: set[tuple[int, int, str]] = set()  # functions that opened a scope
         self._js = language in _JS_LANGUAGES
         self._interpolations = [(re.compile(p), r) for p, r in profile_for(language).interpolations]
 
@@ -159,31 +202,51 @@ class _Walker:
             stack.extend((child, False) for child in reversed(node.children))
 
     def _enter(self, node: Node) -> None:
-        if _FUNCTION_LIKE.match(node.type):
-            name_node = node.child_by_field_name("name")
-            name = self._text(name_node) if name_node is not None else f"<lambda:{node.start_point[0] + 1}>"
-            owner = self._class_of(node) if self._js and node.type == "method_definition" else None
-            self._open(name, node, owner)
-        elif self._js and node.type in _BOUND_FUNCTIONS and (bound := self._bound_name(node)) is not None:
-            owner, _, name = bound.rpartition(".")
-            self._open(name, node, owner or None)
-            self._scoped.add(_key(node))
+        opened = self.opened(node)
+        if opened is not None:
+            self._open(*opened, node)
+        elif self._js and node.type in _BOUND_FUNCTIONS and node.is_named:
+            self._callback(node)
+        elif self._js and node.type == "for_in_statement":
+            self._each(node)
         elif self._is_string(node) and not (self._js and self._is_ui_text(node)):
             value = self._string(node)
             if value.strip():
                 self.model.literals.append(StringLiteral(value, node.start_point[0] + 1, self._scopes[-1]))
 
     def _exit(self, node: Node) -> None:
-        if (_FUNCTION_LIKE.match(node.type) or _key(node) in self._scoped) and len(self._scopes) > 1:
+        if node_key(node) in self._opened and len(self._scopes) > 1:
+            body = node.child_by_field_name("body") if self._js and node.type == "arrow_function" else None
+            if body is not None and body.type != "statement_block":
+                self._returned(body)
             self._scopes.pop()
+            return
+        if self._js and node.type == "return_statement":
+            if node.named_children and self._returns_of_scope(node):
+                self._returned(node.named_children[0])
             return
         arguments = self._arguments_node(node)
         if arguments is not None:
-            self._call(node, arguments)
+            if node.id not in self._calls:  # unless the callback it is given needed it before
+                self._call(node, arguments)
         elif node.type in _COMPOSITE_LITERALS:
             self._composite(node)
         elif _ASSIGNMENT_LIKE.search(node.type):
             self._assignment(node)
+
+    def opened(self, node: Node) -> tuple[str, str | None] | None:
+        """The scope a node opens, as its name and the class or object it is a member of (``None``: none)."""
+        if _FUNCTION_LIKE.match(node.type):
+            name_node = node.child_by_field_name("name")
+            name = self._text(name_node) if name_node is not None else f"<lambda:{node.start_point[0] + 1}>"
+            return name, self._class_of(node) if self._js and node.type == "method_definition" else None
+        if not self._js or node.type not in _BOUND_FUNCTIONS or not node.is_named:
+            return None
+        bound = self._bound_name(node)
+        if bound is not None:
+            owner, _, name = bound.rpartition(".")
+            return name, owner or None
+        return (self._handler_name(node), None) if _is_handler(node, self._text) else None
 
     def _is_ui_text(self, node: Node) -> bool:
         """A string a user interface shows: the value of a JSX attribute such as ``placeholder`` or ``title``."""
@@ -195,13 +258,76 @@ class _Walker:
         attribute = self._text(parent.children[0]).lower()
         return attribute in _UI_ATTRIBUTES or attribute.startswith("aria-")
 
-    def _open(self, name: str, node: Node, owner: str | None) -> None:
+    def _open(self, name: str, owner: str | None, node: Node) -> None:
         """Enter the scope of a function: ``name`` in the enclosing scope, ``owner.name`` for a member."""
         qualified = f"{owner}.{name}" if owner else name
         scope = qualified if self._scopes[-1] == MODULE_SCOPE else f"{self._scopes[-1]}.{qualified}"
         self._scopes.append(scope)
-        function = FunctionDef(scope=scope, name=name, line=node.start_point[0] + 1, class_name=owner)
+        params = tuple(self._parameter(p) for p in parameter_nodes(node)) if self._js else ()
+        function = FunctionDef(scope, name, params, node.start_point[0] + 1, owner)
+        self._opened.add(node_key(node))
         self.model.functions.append(function)
+
+    def _handler_name(self, node: Node) -> str:
+        """``<lambda:12>``, or the name a function expression has itself."""
+        return self._identifier(node.child_by_field_name("name")) or f"<lambda:{node.start_point[0] + 1}>"
+
+    # -------------------------------------------- JavaScript: parameters, callbacks, returns
+    def _parameter(self, node: Node) -> str:
+        names = [self._text(n) for n in pattern_names(node)]
+        return names[0] if len(names) == 1 and node.type != "object_pattern" else self._text(node)[:80]
+
+    def _assign(self, targets: Iterable[Node], value: _Value, line: int) -> None:
+        names = tuple(self._text(target) for target in targets)
+        for name in names:
+            self._constants.pop(name, None)
+        if names and (value.names or value.inputs):
+            self.model.assignments.append(Assignment(
+                next(self._seq), names, self._scopes[-1], frozenset(value.names), frozenset(value.inputs), line=line,
+            ))  # fmt: skip
+
+    def _callback(self, node: Node) -> None:
+        """What a function given to a call is given in turn: the rows of ``db.query(sql, (err, rows) => ...)``, what
+        ``then`` and ``map`` are called on. The call is read before the body of the function, which uses its result."""
+        container = node.parent
+        call = container.parent if container is not None and container.type == "arguments" else None
+        function = call.child_by_field_name("function") if call is not None else None
+        params = parameter_nodes(node)
+        if call is None or container is None or function is None or not params:
+            return
+        line = node.start_point[0] + 1
+        if len(params) > 1 and params[0].type != "object_pattern" and _ERROR.fullmatch(self._parameter(params[0])):
+            self._call(call, container, without=node)
+            made = self._calls.get(call.id)
+            if made is not None:
+                self._assign([n for p in params[1:] for n in pattern_names(p)], _Value(inputs={made.id}), line)
+            return
+        on = function.child_by_field_name("object") if function.type == "member_expression" else None
+        if on is not None and self._text(function.child_by_field_name("property")) in _ITERATES:
+            self._assign(pattern_names(params[0]), self._eval(on), line)
+
+    def _each(self, node: Node) -> None:
+        """``for (const row of rows)``"""
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and right is not None:
+            self._assign(pattern_names(left), _Value(names=self._identifiers(right)), node.start_point[0] + 1)
+
+    def _returned(self, node: Node) -> None:
+        value = self._eval(node)
+        if self._scopes[-1] != MODULE_SCOPE and (value.names or value.inputs):
+            self.model.returns.append(Return(
+                next(self._seq), self._scopes[-1], frozenset(value.names), frozenset(value.inputs),
+                node.start_point[0] + 1,
+            ))  # fmt: skip
+
+    def _returns_of_scope(self, node: Node) -> bool:
+        """Whether a ``return`` is of the function whose scope it is in, not of a callback in it."""
+        parent = node.parent
+        while parent is not None:
+            if parent.type in _BOUND_FUNCTIONS or _FUNCTION_LIKE.match(parent.type):
+                return node_key(parent) in self._opened
+            parent = parent.parent
+        return False
 
     def _class_of(self, node: Node) -> str | None:
         """The name of the class a method is defined in."""
@@ -219,6 +345,9 @@ class _Walker:
             node, parent = parent, parent.parent
         if parent is None:
             return None
+        first = parameter_nodes(node)[:1] if parent.type == "arguments" else []
+        if first and parent.parent is not None and _REQUEST.fullmatch(self._text(first[0])):
+            return self._bound_name(parent.parent)  # const list = asyncHandler(async (req, res) => ...)
         if parent.type == "variable_declarator" and parent.child_by_field_name("value") == node:
             return self._identifier(parent.child_by_field_name("name"))
         if parent.type == "pair" and parent.child_by_field_name("value") == node:
@@ -288,13 +417,13 @@ class _Walker:
                 return child
         return None
 
-    def _call(self, node: Node, arguments_node: Node) -> None:
+    def _call(self, node: Node, arguments_node: Node, without: Node | None = None) -> None:
         prefix = self._data[node.start_byte : arguments_node.start_byte].decode("utf-8", errors="replace")
         if not prefix.strip() or prefix.strip().endswith(("=>", "->")):
             return
         callee = _strip_parens(prefix)
         receiver = self._receiver_call(node, arguments_node)
-        arguments = tuple(self._arguments(arguments_node))
+        arguments = tuple(self._arguments(arguments_node, without))
         names = {callee.split(".", 1)[0]} if "." in callee else set()
         inputs: set[int] = set()
         if receiver is not None:
@@ -357,9 +486,11 @@ class _Walker:
                 best, best_end = call, child.end_byte
         return best
 
-    def _arguments(self, container: Node) -> Iterator[Argument]:
+    def _arguments(self, container: Node, without: Node | None = None) -> Iterator[Argument]:
         position = 0
         for child in container.named_children:
+            if child == without:
+                continue
             if child.type in {"comment", "line_comment", "block_comment"}:
                 continue
             keyword, value_node = self._split_argument(child)
@@ -405,6 +536,9 @@ class _Walker:
             result.text = text
             result.literals.append(text)
             result.static = "{" not in text
+            if self._js and not result.static:
+                result.names |= self._identifiers(node)
+                result.inputs |= {c.id for c in self._nested_calls(node)}
             return result
         call = self._calls.get(node.id)
         if call is not None:
@@ -435,6 +569,10 @@ class _Walker:
                 if self._is_string(child):
                     result.values.append(self._string(child))
                     result.literals.append(result.values[-1])
+                elif self._js:
+                    element = self._eval(child)
+                    result.names |= element.names
+                    result.inputs |= element.inputs
             return result
         if any(token in kind for token in ("object", "map", "dictionary", "hash", "composite_literal", "initializer")):
             self._collect_pairs(node, result)
@@ -474,6 +612,14 @@ class _Walker:
 
     def _collect_pairs(self, node: Node, result: _Value) -> None:
         for child in node.named_children:
+            if self._js and child.type == "shorthand_property_identifier":  # { name, email }
+                result.names.add(self._text(child))
+                continue
+            if self._js and child.type == "spread_element" and child.named_children:
+                spread = self._eval(child.named_children[0])
+                result.names |= spread.names
+                result.inputs |= spread.inputs
+                continue
             keyword, value_node = self._split_argument(child)
             if keyword is None and len(child.named_children) >= 2:
                 keyword = self._text(child.named_children[0]).strip("\"' ")
@@ -491,6 +637,8 @@ class _Walker:
     def _identifiers(self, node: Node) -> set[str]:
         names: set[str] = set()
         for child in _descendants(node, node.end_byte):
+            if self._js and child.type == "property_identifier":  # a member's name is no variable
+                continue
             if child.type in _IDENTIFIER_TYPES or child.type.endswith("identifier"):
                 names.add(self._text(child))
         return names
@@ -507,6 +655,9 @@ class _Walker:
             name_node = name_node.named_children[0]
         if value_node.type.endswith("list") and value_node.named_children:
             value_node = value_node.named_children[0]
+        if self._js and name_node.type in ("object_pattern", "array_pattern"):
+            self._assign(pattern_names(name_node), self._eval(value_node), node.start_point[0] + 1)
+            return
         target = normalize_callee(self._text(name_node).split(":")[0].strip())
         if not target or len(target) > 80:
             return
@@ -563,5 +714,49 @@ def _strip_parens(prefix: str) -> str:
     return normalize_callee(text.replace("\x00", "()"))
 
 
-def _key(node: Node) -> tuple[int, int, str]:
+def node_key(node: Node) -> tuple[int, int, str]:
     return node.start_byte, node.end_byte, node.type
+
+
+def parameter_nodes(function: Node) -> list[Node]:
+    """The parameters of a JavaScript or TypeScript function, without ``this`` and comments."""
+    single = function.child_by_field_name("parameter")  # row => ...
+    if single is not None:
+        return [single]
+    container = function.child_by_field_name("parameters")
+    found = [p for p in container.named_children if p.type != "comment"] if container is not None else []
+    patterns = [p.child_by_field_name("pattern") or p for p in found]  # TypeScript's have a type besides
+    return [p for p in patterns if p.type != "this"]
+
+
+def pattern_names(node: Node) -> list[Node]:
+    """The names a pattern binds: ``rows`` of ``{ rows }``, ``c`` of ``{ a: { b: c } }``, ``x`` of ``[x = 1]``."""
+    if node.type in ("identifier", "shorthand_property_identifier_pattern"):
+        return [node]
+    if node.type == "pair_pattern":
+        value = node.child_by_field_name("value")
+        return pattern_names(value) if value is not None else []
+    if node.type in ("assignment_pattern", "object_assignment_pattern"):
+        left = node.child_by_field_name("left")
+        return pattern_names(left) if left is not None else []
+    if node.type in ("object_pattern", "array_pattern", "rest_pattern"):
+        return [name for child in node.named_children for name in pattern_names(child)]
+    return []
+
+
+def _is_handler(node: Node, text: Callable[[Node | None], str]) -> bool:
+    """Whether a function is given to a call that registers a route (``router.get("/users", auth, handler)``,
+    ``router.route("/users").get(handler)``), itself or wrapped (``asyncHandler(handler)``)."""
+    for _ in range(_MAX_WRAPPERS):
+        parent = node.parent
+        while parent is not None and parent.type in ("array", *_WRAPPERS):
+            parent = parent.parent
+        call = parent.parent if parent is not None and parent.type == "arguments" else None
+        function = call.child_by_field_name("function") if call is not None else None
+        if parent is None or call is None or function is None:
+            return False
+        if function.type == "member_expression" and text(function.child_by_field_name("property")) in _VERBS:
+            first = parent.named_children[0]
+            return text(first).lstrip("['\"`").startswith("/") or ".route(" in text(function)
+        node = call
+    return False

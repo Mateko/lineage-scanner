@@ -205,7 +205,7 @@ and application pre-passes both read is parsed once per scan (`declarations.shar
 
 ```mermaid
 flowchart LR
-  P[Python files] --> AI[ApplicationIndex<br/>models + routes]
+  P[Python, JS, TS files] --> AI[ApplicationIndex<br/>models + routes]
   AI --> OI[OrmInterpreter<br/>queries, rows, statements]
   OI -- accesses --> DF[DataflowAnalyzer]
   AI -- handlers --> DF
@@ -254,6 +254,19 @@ model (`-> Check`, `Check | None`, `tuple[Check, bool]`), so their results are r
 Management commands are entry points (`frontends.python_ast._is_command`, ADR-62).
 * **`domain.linkage.carries`** keeps rows written through an ORM from being copies of the rows read before them in the
   same function: between two tables only SQL says so. Co-occurrence inference follows it too (ADR-56).
+
+### Express's routes
+
+`express_routes` evaluates the values routes are made of: a `_Router` is known by the call that creates it or by the
+parameter that is given one, and is followed through `require` and `import`, exports and re-exports, variables, members
+of objects, classes and instances, and what functions return. Reading starts at the modules that name `express` and loads
+others when a router, a mount or a handler leads there. Mounts are collected first; handlers are resolved when it is known
+what the parameters around them are given (ADR-65). `frontends.treesitter.SyntaxTree.scope` names the scope of a handler
+as the frontend does, so a `Route` and the `FunctionDef` of the code model are the same function.
+
+Handlers answer with a call, not a `return`: `Route.reply` is the parameter they answer with (`res`), and the analyzer
+gives `ApplicationContext.replies` the calls of `res.json(...)` and `res.send(...)` that write to the endpoint (ADR-66).
+`ApplicationIndex.registered` holds the lines a route or a mount explains, where the rule `endpoint.js` is silent.
 
 ### Fields and columns
 
@@ -474,7 +487,7 @@ flowchart LR
   proxies (`TracedCatalog`, `TracedModules`, `TracedTerraform`, `TracedDagster`, `TracedApplication`) that record each query - a
   relation name, a `(callee, importer)` pair, a Terraform symbol `(module, var.env)`, a file `file()` read, a
   directory `fileset()` listed, the storage of a Dagster asset `(key, path)`,
-  the ORM model a name stands for `(name, importer)`, the routes of a module - with a digest of the answer. A cached result is valid if the same queries give the same
+  the ORM model a name stands for `(name, importer)`, the routes of a module and the lines that register them - with a digest of the answer. A cached result is valid if the same queries give the same
   answers today, which gives early cutoff per relation, import and symbol: a new column in `raw.trades`
   re-extracts the readers of `raw.trades` only, a new module re-extracts the files whose imports it changes, a
   changed `terraform.tfvars` re-extracts the `.tf` files that use the variables it sets.

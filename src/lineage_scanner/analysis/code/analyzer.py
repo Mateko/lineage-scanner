@@ -25,8 +25,9 @@ from typing import Final
 from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel
 from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
 from lineage_scanner.analysis.code.dataflow import ApplicationContext, DataflowAnalyzer, Handler, LinkContext
+from lineage_scanner.analysis.code.express_routes import replies
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
-from lineage_scanner.analysis.code.model import Assignment, CodeModel, FunctionDef
+from lineage_scanner.analysis.code.model import MODULE_SCOPE, Assignment, CallSite, CodeModel, FunctionDef
 from lineage_scanner.analysis.code.modules import ModuleResolver, module_name
 from lineage_scanner.analysis.code.orchestration import attribute_tasks
 from lineage_scanner.analysis.code.orm import OrmInterpreter, OrmUses, View
@@ -60,6 +61,9 @@ from lineage_scanner.domain.naming import DatasetResolver
 from lineage_scanner.domain.redaction import evidence
 
 ROUTE_DETECTOR: Final = "web.route"
+_ENDPOINT_RULE: Final = "endpoint.js"
+"""The rule that finds the endpoints of JavaScript servers call by call, where no route explains them."""
+_JAVASCRIPT: Final = frozenset({"javascript", "typescript"})
 GENERIC_VIEW_DETECTOR: Final = "django.view"
 """Flows a framework makes: of the actions it handles for a view of a model (Django REST framework's
 ``ModelViewSet``), and of the rows forms and serializers save."""
@@ -109,12 +113,15 @@ class CodeAnalyzer:
         covered: set[Access] = set()
         consumed: set[str] = set()
         orm = self._orm_uses(model, job, path)
+        explained = self._registrations(model, path)
         for call in model.calls:
             if call.id in orm.explained:
                 continue
             seen: set[tuple[str, AccessMode]] = set()
             transfers: list[Access] = []
             for match in self._rules.match(call, model.language):
+                if call.line in explained and match.rule.id == _ENDPOINT_RULE:
+                    continue
                 findings = self._materialize(match, job, path)
                 fresh = [a for a in findings.accesses if (a.dataset.id, a.mode) not in seen]
                 seen.update((a.dataset.id, a.mode) for a in fresh)
@@ -175,20 +182,32 @@ class CodeAnalyzer:
             lambda name: facts.returned(name, module), generic,
         ).run()  # fmt: skip
 
+    def _registrations(self, model: CodeModel, path: str) -> frozenset[int]:
+        """The lines that register routes of an Express application: their endpoints are those routes."""
+        if self._application is None or model.language not in _JAVASCRIPT:
+            return frozenset()
+        return frozenset(self._application.registered(module_name(path)))
+
     def _application_context(
         self, model: CodeModel, job: Job, path: str, orm: OrmUses, result: ExtractionResult
     ) -> ApplicationContext | None:
         """How data moves through ORM models, and the handlers of routes (their endpoints join ``result``)."""
         facts = self._application
-        if facts is None or model.language != "python":
+        if facts is None or model.language not in ("python", *_JAVASCRIPT):
             return None
         module = module_name(path)
         functions = {f"{module}.{f.scope}": f for f in model.functions}
         handlers: dict[str, list[Handler]] = defaultdict(list)
         changing = {c.scope for c in model.calls if c.callee.rpartition(".")[2] in _COMMITS}
         changing.update(a.attributes["scope"] for a in orm.accesses if a.mode.writes)
+        if model.language in _JAVASCRIPT:
+            tables = (a for a in result.accesses if a.mode.writes and a.dataset.kind is DatasetKind.TABLE)
+            changing.update(a.attributes.get("scope", "") for a in tables)
+        answers: dict[int, list[Access]] = defaultdict(list)
         for route in facts.routes(module):
             function = functions.get(route.function)
+            if not route.function:  # its handler is not of the code base, or built while it runs
+                function = FunctionDef(MODULE_SCOPE, MODULE_SCOPE, line=route.line)
             if function is None and route.model:
                 self._generic_action(route, facts.model(route.model, module), job, path, result)
                 continue
@@ -208,8 +227,14 @@ class CodeAnalyzer:
                 changing.update({function.scope} if route.statement != "SELECT" else ())
             answering = _ANSWERING if function.scope in changing else _ANSWERING | {"POST"}
             response = next((a for a in served if a.attributes["http_method"] in answering), None)
-            handlers[function.scope].append(Handler(endpoint, frozenset(route.inputs), response))
-        return ApplicationContext(handlers, orm.assignments, orm.queries)
+            handlers[function.scope].append(
+                Handler(endpoint, frozenset(route.inputs), response if not route.reply else None)
+            )
+            if response is not None and route.reply:
+                for call in model.calls:
+                    if call.scope == function.scope and replies(call.callee, route.reply) and not _refuses(call):
+                        answers[call.id].append(response)
+        return ApplicationContext(handlers, orm.assignments, orm.queries, answers)
 
     def _generic_action(
         self,
@@ -555,6 +580,11 @@ class _Copy:
             result.flows.append(Flow(
                 source, target, job, location, GENERIC_VIEW_DETECTOR, Confidence.HIGH, mapped, scope,
             ))  # fmt: skip
+
+
+def _refuses(call: CallSite) -> bool:
+    """``res.status(404).json(...)``: an error, no data."""
+    return any(re.fullmatch(r"[45]\d\d", a.expression.strip()) for a in call.receiver_arguments)
 
 
 def _key(name: str, model: OrmModel) -> str | None:

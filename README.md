@@ -88,7 +88,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   `form.save()`, `serializer.save()` and `self.get_object()` in the code's own views. So a table is linked to the
   endpoints that return it, through service modules too, and an endpoint to the tables a request changes - field by
   field: the Pydantic models, serializers, forms and returned dictionaries of the handlers are the attributes of the
-  API.
+  API. Express applications (JavaScript, TypeScript) are read too: routers mounted across modules, handlers in
+  controllers, and the tables a handler queries itself.
 - **Infrastructure and orchestration.** Airflow, Dagster and Prefect workflows, AWS Step Functions and dag-factory
   YAML become jobs per task, ordered like the scheduler orders them. CloudFormation / SAM templates (intrinsics resolved), Kubernetes
   resources of the data operators (Strimzi, Kafka Connect, ACK, Crossplane, Config Connector, CloudNativePG) and
@@ -515,7 +516,8 @@ restores. A stored result is reused when
 
 The schema catalog is cached as a whole (four most recent versions) under a digest of the files the schema
 providers read, including dbt artifacts and seeds outside the scan, so code-only edits skip the schema
-pre-pass. The Dagster index is cached the same way, under a digest of the Python files. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
+pre-pass. The Dagster index is cached the same way, under a digest of the Python files,
+and the models and routes of applications under one of the Python, JavaScript and TypeScript files. Cross-module linking always runs on all results, which is why editing a shared helper re-extracts
 that one file and still updates every caller's lineage.
 
 | Repository | No cache | Cold cache | Warm | One file edited |
@@ -744,8 +746,13 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   ...)`, is taken to be empty, as it is by default). Django's URL patterns built by a function (NetBox's
   `get_model_urls(...)`) are not followed, nor the format suffixes and the API root of a router; the resolvers of
   GraphQL are no routes. A view whose bases are in a module that names neither Django nor Django REST framework is taken
-  to be handled by the framework. aiohttp, Express and Spring routes are listed as they are declared, without the flows of
-  their handlers.
+  to be handled by the framework. aiohttp and Spring routes are listed as they are declared, without the flows of their
+  handlers.
+- Express: routes need the `treesitter` extra; without it they are listed as they are declared. A handler is linked to
+  the tables it queries itself or through functions of its module, not through services of other modules, nor through
+  Prisma, Sequelize, TypeORM or Mongoose. Paths given as regular expressions, routes registered in loops or by functions
+  of the code base (NodeBB's `setupPageRoute(app, path, ...)`), and what middleware reads are not followed; a prefix only
+  the running program knows is left out. Fastify, Koa and NestJS routes are listed as they are declared.
 - Which column is which field of an API is told by their names (`group_name` is the `name` of `groups`), where data flow
   says that rows reach the endpoint. A field computed or renamed in code has no column, and an update whose handler
   loads its row through a helper that says nothing of its model (no `-> Check` annotation) is taken to change the table

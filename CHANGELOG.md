@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Express routes (JavaScript, TypeScript; needs the `treesitter` extra) with the path and methods they are served under:
+  `app.get`, `router.route(path).get(...).post(...)`, `all`, arrays of paths, routers mounted across modules with
+  `app.use(prefix, router)`, made by a function (`createRouter(deps)`), given to one (`require("./routes")(app)`) or
+  held by a class (`new UserRoutes().router`). They are endpoints the code base serves (`role=server`): directus has
+  273, Flowise 326.
+- A route's handler is found where it is written: inline, a function or a method of another module, wrapped
+  (`asyncHandler(list)`) or bound (`users.list.bind(users)`). It is linked to the tables it queries itself: the request
+  to what it writes, rows to `res.json(...)` and `res.send(...)`, awaited, in a callback or in `then`. What it reads of
+  `req.body`, `req.query` and `req.params`, and the object it answers with, are the attributes of the endpoint.
+- Data flow in JavaScript and TypeScript follows parameters and results of the module's functions, destructuring
+  (`const { rows } = await ...`), `{ name, email }`, spreads, arrays, template strings, callbacks and `for ... of`.
+
+### Changed
+- A table whose rows only choose what is deleted (`DELETE FROM posts WHERE user_id IN (${ids})`) is no source of the
+  table they are deleted from.
+
 ## 0.4.0 - 2026-12-21
 
 ### Added

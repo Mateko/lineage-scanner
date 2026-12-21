@@ -38,6 +38,7 @@ DAGSTER: Final = "dagster"
 MODEL: Final = "orm-model"
 ROUTES: Final = "routes"
 RETURNS: Final = "returned-row"
+REGISTERED: Final = "registered-routes"
 
 type Trace = tuple[tuple[str, str, str], ...]
 """``(fact, query, answer digest)`` triples, sorted."""
@@ -181,6 +182,11 @@ class TracedApplication:
         self._recorder.record(RETURNS, _module_query(function, importer), application_digest(found))
         return found
 
+    def registered(self, module: str) -> tuple[int, ...]:
+        found = self._application.registered(module)
+        self._recorder.record(REGISTERED, module, application_digest(found))
+        return found
+
 
 def traced(facts: RepositoryFacts, recorder: Recorder) -> RepositoryFacts:
     """``facts`` behind recording proxies."""
@@ -227,6 +233,8 @@ def _answer(fact: str, query: str, facts: RepositoryFacts) -> str | None:
         return application_digest(facts.application.model(name, importer))
     if fact == ROUTES and facts.application is not None:
         return application_digest(facts.application.routes(query))
+    if fact == REGISTERED and facts.application is not None:
+        return application_digest(facts.application.registered(query))
     if fact == RETURNS and facts.application is not None:
         function, _, importer = query.partition("\x00")
         return application_digest(facts.application.returned(function, importer))
