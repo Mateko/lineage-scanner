@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Final
 
+from lineage_scanner.analysis.code.dependencies import DEPENDENCY_DETECTOR
 from lineage_scanner.analysis.code.modules import module_name
 from lineage_scanner.analysis.code.route import Route
 from lineage_scanner.domain.graph import LineageGraph
@@ -82,26 +83,32 @@ def with_exchanged_columns(graph: LineageGraph, routes: RoutesOf) -> LineageGrap
 
 def _with_columns(graph: LineageGraph, routes: RoutesOf) -> LineageGraph:
     handlers: dict[tuple[str, str, str], list[int]] = defaultdict(list)  # a handler of two paths: each its own
+    given: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    """The attributes that are of a row the handler is given: of no other table."""
     for index, flow in enumerate(graph.flows):
         ends = _ends(flow)
+        if flow.detector == DEPENDENCY_DETECTOR:  # its columns are read from the code; where they are not, not guessed
+            given[(flow.job.source_path, flow.scope, flow.target.id)].update(c.target_column for c in flow.columns)
+            continue
         if not flow.columns and ends is not None and flow.scope:
             endpoint = flow.target if ends == "response" else flow.source
             handlers[(flow.job.source_path, flow.scope, endpoint.id)].append(index)
     if not handlers:
         return graph
     flows = list(graph.flows)
-    for (path, scope, _), indices in handlers.items():
+    for (path, scope, endpoint_id), indices in handlers.items():
         module = module_name(path)
         route = next((r for r in routes(module) if r.function == f"{module}.{scope}"), None)
         if route is None:
             continue
-        for answers, fields in ((True, route.response), (False, route.request)):
+        answered = tuple(f for f in route.response if f.name not in given[(path, scope, endpoint_id)])
+        for answers, fields in ((True, answered), (False, route.request)):
             own = {i: flows[i] for i in indices if (_ends(flows[i]) == "response") is answers}
             tables = {i: _table(f.source if answers else f.target, graph) for i, f in own.items()}
             about = next((_subject((f.target if answers else f.source).name) for f in own.values()), ())
             pairs = exchanged({i: t for i, t in tables.items() if t is not None}, fields, counts=answers, about=about)
             for index, matched in pairs.items():
-                flows[index] = replace(flows[index], columns=tuple(_mapping(c, a, answers) for c, a in matched))
+                flows[index] = replace(flows[index], columns=tuple(mapping(c, a, answers) for c, a in matched))
     return replace(graph, flows=flows)
 
 
@@ -151,7 +158,7 @@ def _with_resources(graph: LineageGraph, routes: RoutesOf) -> LineageGraph:
         route = next((r for r in routes(module) if r.function == f"{module}.{scope}"), None)
         pairs = exchanged({0: table}, route.request, counts=False).get(0) if route is not None else None
         if pairs:
-            columns = tuple(_mapping(column, attribute, answers=False) for column, attribute in pairs)
+            columns = tuple(mapping(column, attribute, answers=False) for column, attribute in pairs)
             flows.append(Flow(
                 access.dataset, resource, access.job, access.location, RESOURCE_DETECTOR, Confidence.MEDIUM, columns,
                 scope,
@@ -167,7 +174,7 @@ def _ends(flow: Flow) -> str | None:
     return "request" if kinds == (DatasetKind.API, DatasetKind.TABLE) else None
 
 
-def _mapping(column: str, attribute: str, answers: bool) -> ColumnMapping:
+def mapping(column: str, attribute: str, answers: bool) -> ColumnMapping:
     source, target = (column, attribute) if answers else (attribute, column)
     same = words(column) == words(attribute)
     return ColumnMapping(target, source, TransformationType.IDENTITY if same else TransformationType.TRANSFORMATION)

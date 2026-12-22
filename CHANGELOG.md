@@ -10,6 +10,9 @@
 - `--schema ddl.ndjson` reads the OpenLineage file of ddl-harvester. A table named without its database or schema gets the
   name and namespace it has there, where only one table can be meant.
 - `emit` sends `lineage.ndjson` as it is, and with `--batch` in one request.
+- A row a FastAPI dependency gives a handler (`user: User = Depends(get_current_user)`, `CurrentUser`) is followed to the
+  response, column by column: `GET /me` shows which columns of `users` it returns. A row returned whole has the attributes
+  of the response model, or all its columns where none is declared. Detector `web.dependency`, medium confidence.
 
 ### Changed
 - A scan writes `lineage.ndjson` by default instead of `lineage.entitix.json`.

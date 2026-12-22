@@ -31,6 +31,7 @@ from lineage_scanner.analysis.code.declarations import (
     dotted,
     keywords,
 )
+from lineage_scanner.analysis.code.dependencies import Answer, returned_rows
 from lineage_scanner.analysis.code.django_routes import DJANGO_ROUTING_HINT, django_routes
 from lineage_scanner.analysis.code.express_routes import express_routes
 from lineage_scanner.analysis.code.modules import ModuleIndex, is_package
@@ -159,13 +160,14 @@ class ApplicationIndex:
         payloads = {p.name: p for m in modules for p in payload_classes(m.tree, m.name, m.aliases)}
         routing = [_module_routes(module) for module in modules]
         find = Declarations(payloads, index, exports).find
-        routes = _Routing(routing, index, exports).routes(find)
+        rows = Declarations({model.name: model for model in models}, index, exports)
+        returns = sorted(_returned_rows(modules, rows))
+        given = _GivenModels(rows, Declarations({f: model for f, model, first in returns if not first}, index, exports))
+        routes = _Routing(routing, index, exports, given).routes(find)
         if any("urlpatterns" in module.source for module in modules):
             tables = Declarations({model.name: model for model in declared}, index, exports)
             root = DjangoSettings.of(modules).root_urlconf
             routes.extend(django_routes(modules, classes, tables, index, root, find))
-        rows = Declarations({model.name: model for model in models}, index, exports)
-        returns = sorted(_returned_rows(modules, rows))
         express = express_routes(scripts or {})
         return cls(index, models, [*routes, *express.routes], sorted(exports.items()), returns, express.registered)
 
@@ -214,7 +216,7 @@ class _ModuleRoutes:
     """``(router, the router mounted on it as the module names it, prefix, whether it replaces the router's own)``."""
     handlers: list[tuple[str, Route, _Payload]] = member(default_factory=list)
     """``(router, its route without the router's prefixes, what it exchanges)``."""
-    dependencies: list[str] = member(default_factory=list)
+    dependencies: dict[str, ast.expr] = member(default_factory=dict)
     """``CurrentUser = Annotated[User, Depends(current_user)]``: parameters so annotated are no part of a request."""
 
 
@@ -223,18 +225,43 @@ class _Payload:
     """What the signature of a handler says it exchanges."""
 
     function: ast.FunctionDef | ast.AsyncFunctionDef
-    response: ast.expr | None
+    answer: Answer
     """``response_model``, else the annotation of what the function returns."""
+
+    @property
+    def response(self) -> ast.expr | None:
+        return self.answer.annotation
+
+
+@dataclass(frozen=True, slots=True)
+class _GivenModels:
+    """The models of the rows dependencies give, by annotation or by what the function of the dependency returns."""
+
+    rows: Declarations[OrmModel]
+    returned: Declarations[str]
+
+    def of(self, annotation: ast.expr | None, dependency: ast.Call, module: PythonModule) -> OrmModel | None:
+        if annotation is not None:
+            named, _ = _returned(annotation)
+            found = self.rows.find(module.qualified(named), module.name)
+            if found is not None:
+                return found
+        given = dependency.args[0] if dependency.args else keywords(dependency).get("dependency")
+        name = self.returned.find(module.qualified(given), module.name) if given is not None else None
+        return self.rows.get(name) if name is not None else None
 
 
 class _Routing:
     """Composes the routes of every module with the prefixes their routers are mounted under."""
 
-    def __init__(self, found: list[_ModuleRoutes], modules: ModuleIndex, exports: Mapping[str, str]) -> None:
+    def __init__(
+        self, found: list[_ModuleRoutes], modules: ModuleIndex, exports: Mapping[str, str], given: _GivenModels
+    ) -> None:
         self._found = found
+        self._given = given
         routers = {name: prefix for routes in found for name, prefix in routes.routers.items()}
         self._routers = Declarations(routers, modules, exports)
-        dependencies = {name: name for routes in found for name in routes.dependencies}
+        dependencies = {name: (node, routes.module) for routes in found for name, node in routes.dependencies.items()}
         self._dependencies = Declarations(dependencies, modules, exports)
 
     def routes(self, find: Find) -> list[Route]:
@@ -264,10 +291,35 @@ class _Routing:
                 owner = routers.resolve(router, found.module.name)
                 if owner is not None:
                     route = _with_payload(self._requested(bare, payload, found.module), payload, found.module, find)
+                    rows = self._rows(payload.function, found.module)
+                    if rows:
+                        route = replace(
+                            route, rows=returned_rows(payload.function, rows, payload.answer, found.module, find)
+                        )
                     routes.extend(
                         replace(route, path=_path(prefix + route.path)) for prefix in dict.fromkeys(prefixes(owner))
                     )
         return routes
+
+    def _rows(self, function: ast.FunctionDef | ast.AsyncFunctionDef, module: PythonModule) -> dict[str, OrmModel]:
+        """The parameters of a handler a dependency gives a row of a model."""
+        found: dict[str, OrmModel] = {}
+        for argument, default in _arguments(function):
+            annotation, owner = argument.annotation, module
+            alias = self._dependencies.find(module.qualified(annotation), module.name) if annotation else None
+            if alias is not None:
+                annotation, owner = alias
+            dependency = default if _is_given(default) else None
+            if annotation is not None and _is_dependency(annotation):
+                assert isinstance(annotation, ast.Subscript)
+                assert isinstance(annotation.slice, ast.Tuple)
+                annotation, *metadata = annotation.slice.elts
+                dependency = next((m for m in metadata if _is_given(m)), dependency)
+            if isinstance(dependency, ast.Call):
+                model = self._given.of(annotation, dependency, owner)
+                if model is not None:
+                    found[argument.arg] = model
+        return found
 
     def _requested(self, route: Route, payload: _Payload, module: PythonModule) -> Route:
         """The route without the inputs that are dependencies under a name of the code base."""
@@ -315,7 +367,8 @@ def _module_routes(declared: PythonModule) -> _ModuleRoutes:
 
     for statement in tree.body:
         if isinstance(statement, ast.Assign) and _is_dependency(statement.value):
-            found.dependencies.extend(f"{module}.{t.id}" for t in statement.targets if isinstance(t, ast.Name))
+            named = (t.id for t in statement.targets if isinstance(t, ast.Name))
+            found.dependencies.update((f"{module}.{name}", statement.value) for name in named)
     for node in ast.walk(tree) if _ROUTING.search(declared.source) else ():
         if isinstance(node, ast.Assign | ast.AnnAssign) and isinstance(node.value, ast.Call):
             created = dotted(node.value.func).rpartition(".")[2]
@@ -343,7 +396,8 @@ def _module_routes(declared: PythonModule) -> _ModuleRoutes:
             if methods and path is not None:
                 route = Route(module, f"{module}.{scope}", methods, text(path), _request_parameters(function))
                 returned = given.get("response_model") or function.returns
-                found.handlers.append((declared.qualified(decorator.func.value), route, _Payload(function, returned)))
+                payload = _Payload(function, Answer.of(returned, given))
+                found.handlers.append((declared.qualified(decorator.func.value), route, payload))
     return found
 
 
@@ -403,6 +457,11 @@ def _is_dependency(node: ast.expr) -> bool:
         return False
     metadata = node.slice.elts[1:] if isinstance(node.slice, ast.Tuple) else []
     return any(isinstance(m, ast.Call) and _DEPENDENCIES.fullmatch(dotted(m.func).rpartition(".")[2]) for m in metadata)
+
+
+def _is_given(node: ast.expr | None) -> bool:
+    """``Depends(current_user)``, ``Security(current_user, scopes=[...])``"""
+    return isinstance(node, ast.Call) and dotted(node.func).rpartition(".")[2] in ("Depends", "Security")
 
 
 def _path(path: str) -> str:

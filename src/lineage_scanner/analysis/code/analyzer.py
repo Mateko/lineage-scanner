@@ -25,6 +25,8 @@ from typing import Final
 from lineage_scanner.analysis.code.application import ApplicationFacts, OrmModel
 from lineage_scanner.analysis.code.dagster_io import DagsterStorage, with_storage
 from lineage_scanner.analysis.code.dataflow import ApplicationContext, DataflowAnalyzer, Handler, LinkContext
+from lineage_scanner.analysis.code.dependencies import DEPENDENCY_DETECTOR, GivenRow
+from lineage_scanner.analysis.code.exchange import mapping
 from lineage_scanner.analysis.code.express_routes import replies
 from lineage_scanner.analysis.code.literals import LiteralClassifier, LiteralKind
 from lineage_scanner.analysis.code.model import MODULE_SCOPE, Assignment, CallSite, CodeModel, FunctionDef
@@ -230,11 +232,36 @@ class CodeAnalyzer:
             handlers[function.scope].append(
                 Handler(endpoint, frozenset(route.inputs), response if not route.reply else None)
             )
+            if response is not None:
+                for row in route.rows:
+                    self._given(row, endpoint, facts.model(row.model, module), function, job, path, result)
             if response is not None and route.reply:
                 for call in model.calls:
                     if call.scope == function.scope and replies(call.callee, route.reply) and not _refuses(call):
                         answers[call.id].append(response)
         return ApplicationContext(handlers, orm.assignments, orm.queries, answers)
+
+    def _given(
+        self, row: GivenRow, endpoint: Dataset, model: OrmModel | None, function: FunctionDef, job: Job, path: str,
+        result: ExtractionResult,
+    ) -> None:  # fmt: skip
+        """A row a handler is given by a dependency and returns: the read behind it, and what the response has of it."""
+        table = self._resolver.table(model.table) if model is not None else None
+        if model is None or table is None:
+            return
+        location = SourceLocation(path, function.line)
+        used = tuple(dict.fromkeys(column for column, _ in row.columns))
+        attributes = {"scope": function.scope, "statement": "SELECT", "model": model.name.rpartition(".")[2]}
+        if used:
+            attributes[COLUMNS_ATTRIBUTE] = ",".join(used)
+        result.accesses.append(Access(
+            table, AccessMode.READ, job, location, DEPENDENCY_DETECTOR, Confidence.MEDIUM,
+            f"{function.name} returns a {attributes['model']} it is given", freeze_attributes(attributes),
+        ))  # fmt: skip
+        result.flows.append(Flow(
+            table, endpoint, job, location, DEPENDENCY_DETECTOR, Confidence.MEDIUM,
+            tuple(mapping(column, name, answers=True) for column, name in row.columns), function.scope,
+        ))  # fmt: skip
 
     def _generic_action(
         self,

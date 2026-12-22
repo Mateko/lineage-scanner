@@ -79,7 +79,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy and SQLModel
   models - `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)`,
   `Item.model_validate(item_in)`, `item.sqlmodel_update(data)` - becomes
-  reads, inserts, updates and deletes of the tables and columns the code names. Django's ORM is read alike:
+  reads, inserts, updates and deletes of the tables and columns the code names. A row a FastAPI dependency gives a
+  handler (`user: User = Depends(get_current_user)`) is followed to the columns of it the endpoint returns. Django's ORM is read alike:
   `Check.objects.filter(project__owner=user)`, `get_object_or_404(...)`, `check.ping_set.create(...)`,
   `check.save(update_fields=[...])`, `order.tags.add(tag)`, with the tables their lookups join. Django's routes are read
   from its URLconfs, as Django resolves them from `ROOT_URLCONF`: function and class-based views, the generic views of
@@ -751,7 +752,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   (`user.orders`) or a Django foreign key (`check.project.name`) are no read of its table; Django's related managers
   (`check.ping_set.all()`) are.
 - Routes: FastAPI, Flask and Django, with literal prefixes (a Django prefix from the settings, `path(settings.BASE_PATH,
-  ...)`, is taken to be empty, as it is by default). Django's URL patterns built by a function (NetBox's
+  ...)`, is taken to be empty, as it is by default). A row a dependency gives a handler is not followed through
+  functions of the code base (`return profile(user)`) nor its relationships, and what `PUT`, `PATCH`, `DELETE` and a
+  changing `POST` return counts as an acknowledgement, not as data. Django's URL patterns built by a function (NetBox's
   `get_model_urls(...)`) are not followed, nor the format suffixes and the API root of a router; the resolvers of
   GraphQL are no routes. A view whose bases are in a module that names neither Django nor Django REST framework is taken
   to be handled by the framework. aiohttp and Spring routes are listed as they are declared, without the flows of their
