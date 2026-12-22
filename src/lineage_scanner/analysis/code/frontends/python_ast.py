@@ -38,6 +38,7 @@ from lineage_scanner.analysis.code.model import (
 from lineage_scanner.analysis.code.modules import import_aliases, is_package, module_name, statements
 from lineage_scanner.analysis.code.orchestration import Dag, placeholder, source_text
 from lineage_scanner.analysis.code.prefect import parse_flows
+from lineage_scanner.analysis.code.python_source import parse_python
 
 _PATH_JOINERS: Final = frozenset(
     {
@@ -107,7 +108,7 @@ class PythonFrontend:
 
     def parse(self, source: str, path: str) -> CodeModel:
         try:
-            tree = ast.parse(source, filename=path)
+            tree = parse_python(source, path)
         except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
             raise FrontendError(f"{path}: cannot parse Python: {error}") from error
         imports = _ImportTable(tree, module_name(path), is_package=is_package(path))

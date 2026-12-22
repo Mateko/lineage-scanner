@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from lineage_scanner.analysis.code.modules import ModuleIndex, import_aliases, is_package, module_name, statements
+from lineage_scanner.analysis.code.python_source import parse_python
 
 _MAX_HOPS: Final = 8
 _PARSED: ContextVar[dict[tuple[str, str], PythonModule | None] | None] = ContextVar("parsed", default=None)
@@ -54,7 +55,7 @@ class PythonModule:
     @classmethod
     def _parse(cls, path: str, source: str) -> PythonModule | None:
         try:
-            tree = ast.parse(source)
+            tree = parse_python(source)
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         name = module_name(path)

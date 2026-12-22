@@ -13,6 +13,8 @@ What a scan knows beyond the standard facets goes to custom ones, which consumer
 * ``ddl_constraints`` of a dataset: nullability, primary and foreign keys, as ddl-harvester sends them;
 * ``lineageScanner_declaration`` of a dataset: where its schema is declared, and which fields only lineage names;
 * ``lineageScanner_evidence`` of a job: where in the code each use of data and each flow is, and how sure it is;
+* ``lineageScanner_diagnostics`` of the first job: the files that could not be read, or not completely, so a consumer
+  can tell "no flow" from "not read";
 * ``lineageScanner_areas`` of the first job: the areas people decided on (``.lineage-areas.yml``).
 """
 
@@ -31,7 +33,17 @@ from lineage_scanner.analysis.code.modules import module_name
 from lineage_scanner.areas import AreaPlan
 from lineage_scanner.discovery.files import is_test_path
 from lineage_scanner.domain.graph import LineageGraph
-from lineage_scanner.domain.models import DATASET_LEVEL, Access, Dataset, DatasetKind, DatasetSchema, Flow, Job
+from lineage_scanner.domain.models import (
+    DATASET_LEVEL,
+    Access,
+    Dataset,
+    DatasetKind,
+    DatasetSchema,
+    Diagnostic,
+    Flow,
+    Job,
+)
+from lineage_scanner.domain.redaction import evidence
 from lineage_scanner.exporters.base import ExportContext, Exporter
 
 PRODUCER: Final = f"{HOMEPAGE}/lineage-scanner/{__version__}"
@@ -103,6 +115,8 @@ class OpenLineageExporter(Exporter):
             job_facets["lineageScanner_evidence"] = _evidence(
                 job, accesses_by_job.get(job_id, ()), flows_by_job.get(job_id, ()), lending
             )
+            if not events and graph.diagnostics:
+                job_facets["lineageScanner_diagnostics"] = _diagnostics(graph.diagnostics)
             if not events and context.areas:
                 job_facets["lineageScanner_areas"] = _areas(context.areas)
             events.append(
@@ -384,6 +398,21 @@ def _found(evidence: Access | Flow, job: Job) -> dict[str, Any]:
     if location.column:
         where["column"] = location.column
     return {**where, "detector": evidence.detector, "confidence": evidence.confidence}
+
+
+def _diagnostics(found: Iterable[Diagnostic]) -> dict[str, Any]:
+    return {
+        **_own_facet("LineageScannerDiagnosticsJobFacet"),
+        "diagnostics": [
+            {
+                "path": d.location.path,
+                **({"line": d.location.line} if d.location.line else {}),
+                "severity": d.severity.value,
+                "message": evidence(d.message),
+            }
+            for d in found
+        ],
+    }
 
 
 def _areas(plan: AreaPlan) -> dict[str, Any]:

@@ -37,6 +37,7 @@ from typing import Final, Protocol
 from lineage_scanner.analysis.code.dagster import FRAMEWORK, NAMESPACE, AssetOutput, asset_outputs
 from lineage_scanner.analysis.code.modules import ModuleIndex, common_prefix, import_aliases, is_package, module_name
 from lineage_scanner.analysis.code.orchestration import AssetRef, Dag, dotted_name, keyword, placeholder, string
+from lineage_scanner.analysis.code.python_source import parse_python
 from lineage_scanner.discovery.files import is_test_path
 from lineage_scanner.domain.models import Dataset, DatasetKind
 from lineage_scanner.domain.naming import DatasetResolver
@@ -688,7 +689,7 @@ class _Builder:
 
 def _parse(path: str, name: str, text: str) -> _Module | None:
     try:
-        return _Module(path, name, ast.parse(text), binds=any(marker in text for marker in _BINDS))
+        return _Module(path, name, parse_python(text), binds=any(marker in text for marker in _BINDS))
     except (SyntaxError, ValueError, RecursionError):
         return None
 

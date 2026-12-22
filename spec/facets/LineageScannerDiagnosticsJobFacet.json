@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Mateko/lineage-scanner/v0.6.0/spec/facets/LineageScannerDiagnosticsJobFacet.json",
+  "$defs": {
+    "LineageScannerDiagnosticsJobFacet": {
+      "allOf": [
+        {
+          "$ref": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/JobFacet"
+        },
+        {
+          "type": "object",
+          "description": "Files of the scan that could not be read, or not completely; sent with the first job.",
+          "properties": {
+            "diagnostics": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "line": {
+                    "type": "integer"
+                  },
+                  "severity": {
+                    "enum": [
+                      "info",
+                      "warning",
+                      "error"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "severity",
+                  "message"
+                ]
+              }
+            }
+          },
+          "required": [
+            "diagnostics"
+          ]
+        }
+      ],
+      "type": "object"
+    }
+  },
+  "type": "object",
+  "properties": {
+    "lineageScanner_diagnostics": {
+      "$ref": "#/$defs/LineageScannerDiagnosticsJobFacet"
+    }
+  }
+}

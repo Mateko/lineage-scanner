@@ -13,6 +13,12 @@
 - A row a FastAPI dependency gives a handler (`user: User = Depends(get_current_user)`, `CurrentUser`) is followed to the
   response, column by column: `GET /me` shows which columns of `users` it returns. A row returned whole has the attributes
   of the response model, or all its columns where none is declared. Detector `web.dependency`, medium confidence.
+- The OpenLineage events name the files that could not be read, or not completely (facet `lineageScanner_diagnostics` of
+  the first job).
+
+### Fixed
+- `except ValueError, TypeError:` (Python 3.14) no longer costs a file its data flow where the scanner runs on an older
+  Python.
 
 ### Changed
 - A scan writes `lineage.ndjson` by default instead of `lineage.entitix.json`.
