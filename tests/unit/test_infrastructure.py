@@ -175,7 +175,9 @@ def test_openlineage_events() -> None:
     (event,) = [json.loads(line) for line in exporter.render(_graph(), context).splitlines()]
     assert event["eventType"] == "COMPLETE"
     assert event["job"] == {**event["job"], "namespace": "proj", "name": "etl.py"}
-    assert event["inputs"][0] == {"namespace": "warehouse", "name": "raw.trades", "facets": {}}
+    source = event["inputs"][0]
+    assert (source["namespace"], source["name"]) == ("warehouse", "raw.trades")
+    assert source["facets"]["datasetType"]["datasetType"] == "TABLE" and "schema" not in source["facets"]
     output = event["outputs"][0]
     assert (output["namespace"], output["name"]) == ("s3://lake", "pnl.parquet")
     field = output["facets"]["columnLineage"]["fields"]["pnl"]["inputFields"][0]
@@ -194,7 +196,7 @@ def test_openlineage_schema_facets_carry_types_and_descriptions() -> None:
     ]  # fmt: skip
     output = event["outputs"][0]["facets"]
     assert output["schema"]["fields"] == [{"name": "desk", "type": "string"}, {"name": "pnl"}], "then lineage fields"
-    assert set(output) == {"schema", "columnLineage"}
+    assert output["lineageScanner_declaration"]["inferred"] == ["pnl"], "no schema declares it"
 
 
 def test_html_escapes_script_injection() -> None:

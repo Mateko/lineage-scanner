@@ -197,6 +197,11 @@ stands for, through the packages that re-export it; `routes(module)` the routes 
 composed from every router above them, and the parameters that carry the request (no `Depends(...)`, no session, no
 `Annotated[..., Depends(...)]` alias of another module).
 
+A dependency may give the handler a row (`user: User = Depends(get_current_user)`). `dependencies.returned_rows` reads
+from the handler what of it is returned: whole, through a constructor, a dict, a variable or `model_validate`. The route
+carries the columns, so the flow (detector `web.dependency`) has them from the code and `exchange` guesses none. Rows that
+are compared, or given to a query or a function, make no flow: nearly every handler is given the current user.
+
 `declarations.Declarations` is what both pre-passes look names up in: what modules declare (classes, models, routers,
 payload models) by qualified name, found by the name a module uses - through its imports, the packages that re-export it,
 and, where a package imports with `*`, the one declaration of that name in its modules. Classes are found by walking
@@ -504,6 +509,9 @@ flowchart LR
   whitelisting codec. Unreadable databases are discarded; errors never fail a scan.
 
 ## Entitix import file
+
+Deprecated (ADR-68): Entitix builds its rows from the OpenLineage events, with a port of this code. Until it is removed
+both have to give the same document. `lineage-scan areas` keeps using the grouping.
 
 `exporters/entitix.py` renders a graph as the JSON document Entitix imports (ADR-34..36): `entitix_document` lists
 the rows of each data type in the order Entitix resolves them, with ids of the file linking entities, columns and

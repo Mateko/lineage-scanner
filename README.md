@@ -7,7 +7,7 @@
 
 **Static data-source discovery and column-level data lineage for polyglot codebases.**
 Developed by [Entitix](https://entitix.tech) - self-hosted data governance, column-level lineage and data modeling.
-Every scan writes `lineage.entitix.json`, which [imports into Entitix](#use-the-results-in-entitix) as data models
+Every scan writes `lineage.ndjson`, [OpenLineage](https://openlineage.io) events any lineage tool reads. It [imports into Entitix](#use-the-results-in-entitix) as data models
 (tables with their typed columns, API endpoints and topics with their attributes), processes and column-level data
 lineage.
 
@@ -79,7 +79,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   (router and blueprint prefixes composed across modules), and what their handlers do through SQLAlchemy and SQLModel
   models - `db.query(User).filter(...)`, `User(name=...)`, `user.name = ...`, `select(User)`, `db.delete(user)`,
   `Item.model_validate(item_in)`, `item.sqlmodel_update(data)` - becomes
-  reads, inserts, updates and deletes of the tables and columns the code names. Django's ORM is read alike:
+  reads, inserts, updates and deletes of the tables and columns the code names. A row a FastAPI dependency gives a
+  handler (`user: User = Depends(get_current_user)`) is followed to the columns of it the endpoint returns. Django's ORM is read alike:
   `Check.objects.filter(project__owner=user)`, `get_object_or_404(...)`, `check.ping_set.create(...)`,
   `check.save(update_fields=[...])`, `order.tags.add(tag)`, with the tables their lookups join. Django's routes are read
   from its URLconfs, as Django resolves them from `ROOT_URLCONF`: function and class-based views, the generic views of
@@ -102,8 +103,8 @@ routing (`placeOrder`, `create_order`, FIX) is modelled as a data sink.
   keep only host/database, evidence snippets are redacted.
 - **Standards-based output.** OpenLineage RunEvents with `schema` and `columnLineage` facets (send them to
   Marquez, DataHub, OpenMetadata, Atlan or Dataplex; the producer is
-  `https://entitix.tech/lineage-scanner/<version>`), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown,
-  and an import file for [Entitix](https://entitix.tech): data models, processes and column-level data flows.
+  `https://entitix.tech/lineage-scanner/<version>`; [Entitix](https://entitix.tech) makes data models, processes and
+  column-level data flows of them), JSON, interactive HTML, Mermaid, Graphviz, CSV, Markdown.
 - **Fast, and incremental.** Parallel extraction across processes (~900 files/2s on a laptop); with `--cache`,
   re-scans only extract files whose content - or whose consulted table schemas and imports - changed
   (about 8x faster warm scans).
@@ -129,7 +130,7 @@ the universal lexer is used - it is less precise but covers every language.
 ## Usage
 
 ```bash
-# Scan and write reports (default: lineage.json, lineage.html, lineage.entitix.json) into ./lineage-report
+# Scan and write reports (default: lineage.json, lineage.html, lineage.ndjson) into ./lineage-report
 lineage-scan scan path/to/repo
 
 # Pick formats, SQL dialect and confidence threshold
@@ -137,6 +138,9 @@ lineage-scan scan . -f html -f openlineage -f mermaid --dialect snowflake --min-
 
 # Expand SELECT * with warehouse schemas (dbt artifacts, information_schema CSV, JSON/YAML, DDL)
 lineage-scan scan . --schema dbt/target/catalog.json --schema exports/columns.csv
+
+# Schemas read from the database by ddl-harvester: also names each table as the database does
+lineage-scan scan . --schema ddl-report/ddl.ndjson
 
 # Incremental: reuse results of unchanged files (per-user cache, or --cache-dir .cache/lineage in CI)
 lineage-scan scan . --cache
@@ -149,10 +153,10 @@ lineage-scan impact lineage-report/lineage.json raw.trades
 lineage-scan impact lineage-report/lineage.json fct_positions --upstream
 
 # Push OpenLineage events to Marquez / DataHub / OpenMetadata
-lineage-scan emit lineage-report/lineage.json --url http://localhost:5000
+lineage-scan emit lineage-report/lineage.ndjson --url http://localhost:5000
 
 # Introspection
-lineage-scan areas .                                   # areas of the Entitix import file, to correct
+lineage-scan areas .                                   # the areas Entitix makes data models of, to correct
 lineage-scan rules --search kafka
 lineage-scan languages
 lineage-scan formats
@@ -545,14 +549,14 @@ Every access and flow carries a confidence score so consumers can choose precisi
 
 | Format | File | Use |
 |---|---|---|
-| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, the declared columns and API attributes of datasets, diagnostics); input for `impact` and `emit` |
-| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` facets with field types and descriptions, `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types |
+| `json` | `lineage.json` | Full graph (datasets, jobs, accesses with evidence, flows with column lineage, the declared columns and API attributes of datasets, diagnostics); input for `impact` |
+| `openlineage` | `lineage.ndjson` | One OpenLineage `RunEvent` per job, deterministic `runId`, `schema` facets with field types and descriptions, `columnLineage` facets (DIRECT/INDIRECT, dataset-level `dataset` list); Airflow tasks carry `parent` + `jobDependencies` run facets and `DAG` / `TASK` job types. Custom facets ([spec/facets](https://github.com/Mateko/lineage-scanner/tree/main/spec/facets)) add keys and nullability, and where in the code each use of data is; tools that do not know them ignore them |
 | `html` | `lineage.html` | Interactive report: lineage graph, click-to-see upstream/downstream impact, searchable inventory |
 | `mermaid` | `lineage.mmd` | Renders natively in GitHub/GitLab Markdown |
 | `dot` | `lineage.dot` | `dot -Tsvg lineage.dot -o lineage.svg` |
 | `csv` | `lineage.csv` | Data-source inventory for spreadsheets / governance tools |
 | `markdown` | `lineage.md` | Summary for pull-request comments |
-| `entitix` | `lineage.entitix.json` | Import file for [Entitix](https://entitix.tech) (*Import*, format JSON): entities with their typed columns and API attributes, data stores, processes with their steps, column-level data flows |
+| `entitix` | `lineage.entitix.json` | **Deprecated**, goes in the next minor version: import `lineage.ndjson` into Entitix instead |
 
 Dataset ids follow OpenLineage naming (`namespace` + `name`): `warehouse://mart.daily_pnl`,
 `postgres://db:5432/research`, `s3://quant-lake/prices/{day}.parquet`, `https://api.vendor.com/v2/eod/{day}`,
@@ -564,8 +568,8 @@ An example generated from the bundled sample repository is in [docs/example-line
 
 lineage-scanner is developed by [Entitix](https://entitix.tech), self-hosted metadata management aligned with
 DAMA-DMBOK: data models, the processes that move data between them and the business glossary in one graph, on your
-own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own import format: on an organization's
-*Import* page choose format *JSON* and upload it. It becomes:
+own servers. It imports OpenLineage events: on an organization's *Import* page choose format *OpenLineage* and upload
+`lineage.ndjson`, or send it with `emit`. It becomes:
 
 - a data model per [area](#areas) of the code base (`Orders`, `Billing`), in a system named after the repository; a
   scan of a few datasets is one data model, named after the repository too;
@@ -596,11 +600,15 @@ own servers. Every scan writes `lineage.entitix.json`, a file in Entitix's own i
   [impact analysis](https://entitix.tech/guides/data-impact-analysis/) across code, SQL, dbt and infrastructure.
 
 ```bash
-lineage-scan scan path/to/repo -o lineage-report       # writes lineage-report/lineage.entitix.json
-lineage-scan scan path/to/repo -f entitix -o out/      # only the Entitix import file
+lineage-scan scan path/to/repo -o lineage-report       # writes lineage-report/lineage.ndjson
+OPENLINEAGE_API_KEY=$TOKEN lineage-scan emit lineage-report/lineage.ndjson --batch \
+  --url https://entitix.example/api/organizations/1/openlineage
 ```
 
-The file documents what the code base does with data, as sure as the scan is of it:
+`--batch` sends the whole scan in one request: Entitix finds the areas of a code base from all of it. The import needs a
+version of Entitix that lists the format *OpenLineage*; for an older one write the deprecated format with `-f entitix`.
+
+Entitix documents what the code base does with data, as sure as the scan is of it:
 
 - the tests are left out (what `tests/`, `e2e/`, `test_*.py`, `*.spec.ts` and the like read and write is no data
   flow of the code base);
@@ -611,15 +619,16 @@ The file documents what the code base does with data, as sure as the scan is of 
   and the catalogs of a database (`information_schema`, `pg_catalog`) are no data;
 - a database is the data source of its tables, not an entity.
 
-Entitix keeps what it already holds, so importing the file of a later scan adds only what is new (a column
-already imported keeps its type and description). A scan skips the reports of the last one: its output directory,
+Entitix keeps what it already holds, so importing a later scan adds only what is new. With the schema of the database
+from [ddl-harvester](https://github.com/Mateko/ddl-harvester), in either order, both meet on the same tables, and the
+types come from the database. A scan skips the reports of the last one: its output directory,
 when it is inside the repository, and `lineage-report/` wherever it is. Entitix keeps
 one target column for each column a step reads, so a step whose column feeds several targets becomes one step per
 target (`<step> → <target>`), and no flow is lost.
 
 ### Areas
 
-A data model of a whole application is a wall of boxes, so the import file divides a code base of more than 20
+A data model of a whole application is a wall of boxes, so Entitix divides a code base of more than 20
 entities into areas, 40 at most, a data model each. What belongs together is read from the code: the tables a process changes
 and the API it serves, foreign keys (but not those to a table most others refer to), the module that declares the tables,
 the folder the code is in (`orders/`, `marts/payments/`, but not layers such as `models/` or `staging/`) and the names
@@ -682,7 +691,7 @@ cross_module: true                 # follow Python data-flow into project module
 cache: false                       # incremental scans (--cache / --no-cache)
 cache_dir: .cache/lineage          # default: per-user cache directory (--cache-dir, implies --cache)
 schema_files: [dbt/target/catalog.json, exports/information_schema_columns.csv]   # --schema PATH
-areas_file: docs/areas.yml         # areas of the Entitix import file (default: .lineage-areas.yml)
+areas_file: docs/areas.yml         # the areas Entitix makes data models of (default: .lineage-areas.yml)
 ```
 
 A complete example lives in [examples/.lineage-scanner.yml](https://github.com/Mateko/lineage-scanner/blob/main/examples/.lineage-scanner.yml).
@@ -743,7 +752,9 @@ Static analysis cannot see everything; the scanner is explicit about what it gue
   (`user.orders`) or a Django foreign key (`check.project.name`) are no read of its table; Django's related managers
   (`check.ping_set.all()`) are.
 - Routes: FastAPI, Flask and Django, with literal prefixes (a Django prefix from the settings, `path(settings.BASE_PATH,
-  ...)`, is taken to be empty, as it is by default). Django's URL patterns built by a function (NetBox's
+  ...)`, is taken to be empty, as it is by default). A row a dependency gives a handler is not followed through
+  functions of the code base (`return profile(user)`) nor its relationships, and what `PUT`, `PATCH`, `DELETE` and a
+  changing `POST` return counts as an acknowledgement, not as data. Django's URL patterns built by a function (NetBox's
   `get_model_urls(...)`) are not followed, nor the format suffixes and the API root of a router; the resolvers of
   GraphQL are no routes. A view whose bases are in a module that names neither Django nor Django REST framework is taken
   to be handled by the framework. aiohttp and Spring routes are listed as they are declared, without the flows of their

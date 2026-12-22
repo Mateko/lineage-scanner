@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from lineage_scanner.analysis.code.dependencies import GivenRow
 from lineage_scanner.analysis.code.payload_models import Fields
 from lineage_scanner.domain.models import unique_fields
 
@@ -47,6 +48,8 @@ class Route:
     saves: tuple[Save, ...] = ()
     reply: str = ""
     """The parameter a handler answers with (Express's ``res``); ``""``: it returns the response."""
+    rows: tuple[GivenRow, ...] = ()
+    """What the handler returns of the rows its dependencies give it (FastAPI's ``Depends(get_current_user)``)."""
 
     @property
     def fields(self) -> Fields:

@@ -81,14 +81,26 @@ def payload_classes(tree: ast.Module, module: str, aliases: Mapping[str, str]) -
 
 def payload_fields(annotation: ast.expr | None, module: str, aliases: Mapping[str, str], find: Find) -> Fields:
     """The fields of what an annotation describes: a model, or a list of one (``()``: no model the code declares)."""
+    model = payload_model(annotation, module, aliases, find)
+    return _model_fields(model, find) if model is not None else ()
+
+
+def payload_model(
+    annotation: ast.expr | None, module: str, aliases: Mapping[str, str], find: Find
+) -> PayloadModel | None:
+    """The model an annotation names, by itself or in a list (``None``: none the code declares)."""
     if annotation is None:
-        return ()
+        return None
     node, _ = _inner(annotation)
     if isinstance(node, ast.Subscript) and _last(node.value) in _COLLECTIONS | _WRAPPERS:
         elements = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-        return payload_fields(elements[0], module, aliases, find) if elements else ()
-    model = find(_named(node, aliases), module)
-    return _model_fields(model, find) if model is not None else ()
+        return payload_model(elements[0], module, aliases, find) if elements else None
+    return find(_named(node, aliases), module)
+
+
+def model_attributes(model: PayloadModel, find: Find) -> dict[str, tuple[PayloadField, str]]:
+    """The fields of a model by name, inherited ones too, each with the module that declares it."""
+    return {field.field.name: (field, owner) for field, owner in _all_fields(model, find, 0)}
 
 
 type Fields = tuple[SchemaField, ...]

@@ -34,6 +34,8 @@ from lineage_scanner.schemas.formats import (
     mapping_relations,
 )
 from lineage_scanner.schemas.infrastructure import InfrastructureSchemaProvider
+from lineage_scanner.schemas.openlineage import SUFFIXES as OPENLINEAGE_SUFFIXES
+from lineage_scanner.schemas.openlineage import openlineage_relations
 from lineage_scanner.schemas.orm import OrmSchemaProvider
 
 _CREATE: Final = re.compile(r"\bcreate\b", re.IGNORECASE)
@@ -175,7 +177,8 @@ def _project(content: str) -> Mapping[str, Any]:
 
 
 def read_schema_file(path: Path, *, origin_label: str | None = None) -> list[RelationSchema]:
-    """Load an explicit schema file: dbt artifact, dbt properties, JSON/YAML mapping or information_schema CSV.
+    """Load an explicit schema file: dbt artifact, dbt properties, JSON/YAML mapping, information_schema CSV, DDL or
+    OpenLineage events.
 
     Raises :class:`OSError` / :class:`SchemaFormatError` for unreadable or unsupported files.
     """
@@ -184,6 +187,8 @@ def read_schema_file(path: Path, *, origin_label: str | None = None) -> list[Rel
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv"}:
         return information_schema_relations(text if suffix == ".csv" else text.replace("\t", ","), label)
+    if suffix in OPENLINEAGE_SUFFIXES:
+        return openlineage_relations(text, label)
     if suffix == ".sql":
         return [
             RelationSchema(d.name, d.columns, SchemaOrigin.DECLARED, label, d.fields)

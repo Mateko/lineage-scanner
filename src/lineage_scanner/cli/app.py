@@ -41,7 +41,7 @@ app = typer.Typer(
 console = Console(stderr=True)
 stdout = Console()
 
-DEFAULT_FORMATS = ["json", "html", "entitix"]
+DEFAULT_FORMATS = ["json", "html", "openlineage"]
 
 
 def _version(value: bool) -> None:
@@ -81,7 +81,8 @@ def scan(
             "--schema",
             exists=True,
             dir_okay=False,
-            help="Table schemas (repeatable): dbt catalog/manifest, JSON/YAML mapping, information_schema CSV, DDL.",
+            help="Table schemas (repeatable): dbt catalog/manifest, JSON/YAML mapping, information_schema CSV, DDL, "
+            "ddl.ndjson of ddl-harvester.",
         ),
     ] = None,
     no_schema_inference: Annotated[
@@ -147,6 +148,9 @@ def scan(
         target = output / f"lineage.{exporter.extension}"
         target.write_text(exporter.render(result.graph, context), encoding="utf-8")
         written.append((target, exporter))
+    if "entitix" in selected:
+        console.print("[yellow]The format entitix is deprecated and goes in the next minor version: import "
+                      "lineage.ndjson (format openlineage) into Entitix instead.[/yellow]")  # fmt: skip
     if not quiet:
         _print_summary(result)
         _suggest_entitix(written)
@@ -266,19 +270,17 @@ def impact(
 
 @app.command()
 def emit(
-    graph_file: Annotated[Path, typer.Argument(exists=True, help="lineage.json produced by `scan`.")],
+    report: Annotated[Path, typer.Argument(exists=True, help="lineage.ndjson (or lineage.json) of `scan`.")],
     url: Annotated[str, typer.Option(help="OpenLineage endpoint, e.g. http://localhost:5000 (Marquez).")],
     api_key: Annotated[str | None, typer.Option(envvar="OPENLINEAGE_API_KEY", help="Bearer token.")] = None,
+    batch: Annotated[
+        bool, typer.Option("--batch", help="Send all events in one request, to /api/v1/lineage/batch (Entitix).")
+    ] = False,
 ) -> None:
-    """Send OpenLineage events to a lineage backend (Marquez, DataHub, OpenMetadata ...)."""
-    graph = _load_graph(graph_file)
-    data = json.loads(graph_file.read_text(encoding="utf-8"))
-    context = ExportContext(
-        root=data.get("metadata", {}).get("root", ""), project=data.get("metadata", {}).get("project", "")
-    )
-    events = OpenLineageExporter().events(graph, context)
+    """Send OpenLineage events to a lineage backend (Marquez, DataHub, OpenMetadata, Entitix ...)."""
+    events = _events(report)
     try:
-        sent = emit_events(events, url, api_key=api_key)
+        sent = emit_events(events, url, api_key=api_key, batch=batch)
     except OpenLineageTransportError as error:
         console.print(f"[red]{error}[/red]")
         raise typer.Exit(1) from error
@@ -353,7 +355,7 @@ def _suggest_entitix(written: list[tuple[Path, Exporter]]) -> None:
     """Reports just written that Entitix imports (on stderr: stdout lists the files)."""
     names = [target.name for target, exporter in written if exporter.imports_into_entitix]
     if names:
-        console.print(f"[dim]Import {' and '.join(names)} into Entitix (Import, format JSON) for column-level "
+        console.print(f"[dim]Import {' and '.join(names)} into Entitix (Import, format OpenLineage) for column-level "
                       f"lineage, impact analysis and data governance: {HOMEPAGE}[/dim]")  # fmt: skip
 
 
@@ -386,6 +388,21 @@ def _print_summary(result: ScanResult) -> None:
         schemas = ", schemas reused" if result.cache.schemas_reused else ""
         table.add_row("Cache", f"{result.cache.reused} reused / {result.cache.extracted} extracted{schemas}")
     console.print(table)
+
+
+def _events(report: Path) -> list[dict[str, Any]]:
+    """The events of a scan: as ``lineage.ndjson`` has them, or made from ``lineage.json``, which knows less (not
+    which modules call each other, nor the areas)."""
+    if report.suffix.lower() == ".ndjson":
+        try:
+            return [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except json.JSONDecodeError as error:
+            console.print(f"[red]{report} holds no OpenLineage events: {error}[/red]")
+            raise typer.Exit(2) from error
+    graph = _load_graph(report)
+    metadata = json.loads(report.read_text(encoding="utf-8")).get("metadata", {})
+    context = ExportContext(root=metadata.get("root", ""), project=metadata.get("project", ""))
+    return OpenLineageExporter().events(graph, context)
 
 
 def _load_graph(path: Path) -> LineageGraph:

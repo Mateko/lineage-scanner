@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+from importlib import import_module
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from lineage_scanner import scan
@@ -242,7 +244,7 @@ def test_a_scan_does_not_read_the_reports_of_the_last_one(tmp_path: Path) -> Non
     assert scanned(tmp_path / "elsewhere") == {"jobs/load.py", "reports/lineage.json"}, "and the default one"
 
 
-def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
+def test_cli_commands(sample_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runner = CliRunner()
     scanned = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path), "-f", "json", "-q"])
     assert scanned.exit_code == 0, scanned.output
@@ -263,13 +265,17 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     for command in (["rules", "--search", "yfinance"], ["languages"], ["formats"], ["--version"]):
         outcome = runner.invoke(app, command)
         assert outcome.exit_code == 0, (command, outcome.output)
-    assert "imports into Entitix" in " ".join(runner.invoke(app, ["formats"]).output.split())
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            import_module("lineage_scanner.cli.app"), "stdout", Console(width=200)
+        )  # wide enough to break no description
+        assert "imports into Entitix" in runner.invoke(app, ["formats"]).output
 
     assert "Entitix" not in scanned.output  # quiet
     hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e")])  # the default formats
     assert hinted.exit_code == 0, hinted.output
-    assert {p.name for p in (tmp_path / "e").iterdir()} == {"lineage.json", "lineage.html", "lineage.entitix.json"}
-    assert "Import lineage.entitix.json into Entitix" in " ".join(hinted.stderr.split())
+    assert {p.name for p in (tmp_path / "e").iterdir()} == {"lineage.json", "lineage.html", "lineage.ndjson"}
+    assert "Import lineage.ndjson into Entitix" in " ".join(hinted.stderr.split())
     assert "Entitix" not in hinted.stdout  # stdout lists the files written
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
 

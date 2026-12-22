@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Mateko/lineage-scanner/v0.6.0/spec/facets/LineageScannerDeclarationDatasetFacet.json",
+  "$defs": {
+    "LineageScannerDeclarationDatasetFacet": {
+      "allOf": [
+        {
+          "$ref": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/DatasetFacet"
+        },
+        {
+          "type": "object",
+          "description": "Where the schema of a dataset is declared in the code base.",
+          "properties": {
+            "source": {
+              "type": "string",
+              "description": "The file that declares it; empty: none does"
+            },
+            "inferred": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Fields of the schema facet no schema declares: only lineage names them"
+            }
+          },
+          "required": [
+            "source",
+            "inferred"
+          ]
+        }
+      ],
+      "type": "object"
+    }
+  },
+  "type": "object",
+  "properties": {
+    "lineageScanner_declaration": {
+      "$ref": "#/$defs/LineageScannerDeclarationDatasetFacet"
+    }
+  }
+}

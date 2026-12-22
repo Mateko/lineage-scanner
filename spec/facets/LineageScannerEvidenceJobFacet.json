@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Mateko/lineage-scanner/v0.6.0/spec/facets/LineageScannerEvidenceJobFacet.json",
+  "$defs": {
+    "LineageScannerEvidenceJobFacet": {
+      "allOf": [
+        {
+          "$ref": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/JobFacet"
+        },
+        {
+          "type": "object",
+          "description": "Where in the code a job uses data, and how sure that is.",
+          "properties": {
+            "language": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "entryPoint": {
+              "type": "boolean",
+              "description": "The code says it is run by itself"
+            },
+            "lends": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Functions of the module that other modules call"
+            },
+            "uses": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Jobs of the same namespace whose code this one calls"
+            },
+            "accesses": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespace": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "enum": [
+                      "read",
+                      "write",
+                      "read_write",
+                      "reference"
+                    ]
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "The file, where it is not the job's"
+                  },
+                  "line": {
+                    "type": "integer"
+                  },
+                  "column": {
+                    "type": "integer"
+                  },
+                  "detector": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "attributes": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "namespace",
+                  "name",
+                  "mode",
+                  "line"
+                ]
+              }
+            },
+            "flows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "type": "object",
+                    "properties": {
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "namespace",
+                      "name"
+                    ]
+                  },
+                  "target": {
+                    "type": "object",
+                    "properties": {
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "namespace",
+                      "name"
+                    ]
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "The file, where it is not the job's"
+                  },
+                  "line": {
+                    "type": "integer"
+                  },
+                  "column": {
+                    "type": "integer"
+                  },
+                  "detector": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "The function the data moves in"
+                  }
+                },
+                "required": [
+                  "source",
+                  "target",
+                  "line"
+                ]
+              }
+            }
+          },
+          "required": [
+            "language",
+            "accesses",
+            "flows"
+          ]
+        }
+      ],
+      "type": "object"
+    }
+  },
+  "type": "object",
+  "properties": {
+    "lineageScanner_evidence": {
+      "$ref": "#/$defs/LineageScannerEvidenceJobFacet"
+    }
+  }
+}
