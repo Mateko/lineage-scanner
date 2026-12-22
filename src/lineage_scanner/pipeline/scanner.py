@@ -28,6 +28,7 @@ from lineage_scanner.domain.models import Diagnostic, ExtractionResult, Severity
 from lineage_scanner.extractors.registry import ExtractorRegistry, build_context
 from lineage_scanner.facts import RepositoryFacts
 from lineage_scanner.schemas.collector import SchemaCollection, SchemaCollector
+from lineage_scanner.schemas.openlineage import located
 
 _HEAD_BYTES: Final = 4096
 _PARALLEL_THRESHOLD: Final = 24
@@ -94,6 +95,7 @@ class Scanner:
         linked = self.link(results, project, schemas.catalog)
         builder = LineageGraphBuilder(infer_cooccurrence=self._config.infer_cooccurrence)
         graph = builder.add_all(results).add_derived(linked).add_diagnostics(schemas.diagnostics).build()
+        graph = located(graph, self._config.schema_files, self._config.sql_namespace)
         if self._config.min_confidence > 0:
             graph = graph.filtered(self._config.min_confidence)
         graph = graph.with_schemas(schemas.catalog.dataset_schemas(graph.datasets.values()))

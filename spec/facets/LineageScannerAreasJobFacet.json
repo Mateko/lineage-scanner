@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Mateko/lineage-scanner/v0.6.0/spec/facets/LineageScannerAreasJobFacet.json",
+  "$defs": {
+    "LineageScannerAreasJobFacet": {
+      "allOf": [
+        {
+          "$ref": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/$defs/JobFacet"
+        },
+        {
+          "type": "object",
+          "description": "The areas people divided the code base into; sent with the first job.",
+          "properties": {
+            "areas": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "members": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Names and patterns of datasets"
+                  }
+                },
+                "required": [
+                  "name",
+                  "members"
+                ]
+              }
+            },
+            "systems": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "areas": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "name",
+                  "areas"
+                ]
+              }
+            }
+          },
+          "required": [
+            "areas",
+            "systems"
+          ]
+        }
+      ],
+      "type": "object"
+    }
+  },
+  "type": "object",
+  "properties": {
+    "lineageScanner_areas": {
+      "$ref": "#/$defs/LineageScannerAreasJobFacet"
+    }
+  }
+}

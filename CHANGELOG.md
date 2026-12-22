@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0 - unreleased
+
+### Added
+- The OpenLineage events say all a scan knows, so Entitix and other tools need no format of their own: what a dataset is
+  (`datasetType`), keys and nullability (`ddl_constraints`, as ddl-harvester sends them), where a schema is declared, where
+  in the code each use of data and each flow is and how sure it is, and the areas of `.lineage-areas.yml`. The custom
+  facets are described in `spec/facets`. A dataset no job reads or writes is a `DatasetEvent`.
+- `--schema ddl.ndjson` reads the OpenLineage file of ddl-harvester. A table named without its database or schema gets the
+  name and namespace it has there, where only one table can be meant.
+- `emit` sends `lineage.ndjson` as it is, and with `--batch` in one request.
+
+### Changed
+- A scan writes `lineage.ndjson` by default instead of `lineage.entitix.json`.
+
+### Deprecated
+- The format `entitix`: import `lineage.ndjson` into Entitix, format *OpenLineage*. It goes in the next minor version.
+
 ## 0.5.0 - 2026-12-21
 
 ### Added

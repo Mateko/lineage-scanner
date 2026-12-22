@@ -505,6 +505,9 @@ flowchart LR
 
 ## Entitix import file
 
+Deprecated (ADR-68): Entitix builds its rows from the OpenLineage events, with a port of this code. Until it is removed
+both have to give the same document. `lineage-scan areas` keeps using the grouping.
+
 `exporters/entitix.py` renders a graph as the JSON document Entitix imports (ADR-34..36): `entitix_document` lists
 the rows of each data type in the order Entitix resolves them, with ids of the file linking entities, columns and
 data models. `_Steps` groups what is done into processes - the requests to an API by its resource (ADR-51), a workflow's

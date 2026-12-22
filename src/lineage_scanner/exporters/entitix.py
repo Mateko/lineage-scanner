@@ -167,8 +167,7 @@ type Row = dict[str, Any]
 class EntitixExporter(Exporter):
     name = "entitix"
     extension = "entitix.json"
-    description = "Entitix import file: data model, processes and column-level data flows (Import, JSON)"
-    imports_into_entitix = True
+    description = "Deprecated (use openlineage): Entitix import file, format JSON"
 
     def render(self, graph: LineageGraph, context: ExportContext) -> str:
         return json.dumps(entitix_document(graph, context), indent=2, ensure_ascii=False) + "\n"

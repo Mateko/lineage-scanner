@@ -524,7 +524,7 @@ def test_long_names_are_cut_to_what_entitix_holds() -> None:
 
 def test_the_import_file_is_deterministic_json() -> None:
     exporter = get_exporter("entitix")
-    assert (exporter.extension, exporter.imports_into_entitix) == ("entitix.json", True)
+    assert (exporter.extension, exporter.imports_into_entitix) == ("entitix.json", False), "deprecated"
     rendered = exporter.render(_scan(), CONTEXT)
     assert rendered == exporter.render(_scan(), ExportContext(project="proj", version="9.9.9"))
     assert json.loads(rendered) == entitix_document(_scan(), CONTEXT)

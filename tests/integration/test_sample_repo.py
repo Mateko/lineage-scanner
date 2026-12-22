@@ -268,8 +268,8 @@ def test_cli_commands(sample_repo: Path, tmp_path: Path) -> None:
     assert "Entitix" not in scanned.output  # quiet
     hinted = runner.invoke(app, ["scan", str(sample_repo), "-o", str(tmp_path / "e")])  # the default formats
     assert hinted.exit_code == 0, hinted.output
-    assert {p.name for p in (tmp_path / "e").iterdir()} == {"lineage.json", "lineage.html", "lineage.entitix.json"}
-    assert "Import lineage.entitix.json into Entitix" in " ".join(hinted.stderr.split())
+    assert {p.name for p in (tmp_path / "e").iterdir()} == {"lineage.json", "lineage.html", "lineage.ndjson"}
+    assert "Import lineage.ndjson into Entitix" in " ".join(hinted.stderr.split())
     assert "Entitix" not in hinted.stdout  # stdout lists the files written
     assert runner.invoke(app, ["scan", str(sample_repo), "-f", "pdf"]).exit_code == 2
 

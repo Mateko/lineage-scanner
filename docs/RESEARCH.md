@@ -1262,3 +1262,11 @@ called on. *Consequences:* a response sent by a helper (`sendOk(res, rows)`) of 
 *Context:* `DELETE FROM posts WHERE user_id IN (${ids})` depends on the rows of `users`, but copies nothing of them.
 *Decision:* a delete has no table as its source, in any language; the request that names the row stays one.
 *Consequences:* the dependency is not in the graph, only both accesses are.
+
+### ADR-68: OpenLineage is the one format for other tools
+*Context:* the Entitix export was a format only Entitix read, and it decided in the scanner how Entitix groups and names
+things; the OpenLineage events lacked what it was built from. *Decision:* the events carry it in custom facets
+(evidence of jobs, declarations and keys of datasets, areas), and Entitix builds its data models from them. `uses` of a job
+skips modules without data, so that no event is needed for them. *Consequences:* on the scanner, the Entitix repository
+and the sample repository both routes give the same entities, columns, processes and mappings, and the events add foreign
+keys. Tools that do not know the facets ignore them. The export stays for one version.
